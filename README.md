@@ -159,7 +159,7 @@ workspace, two repositories and a compose stack; see the Makefile for the images
 
 ## Licence
 
-No licence has been chosen yet; all rights reserved. BelloCode bundles and builds on third-party work under its own
+BelloCode is released under the [MIT License](LICENSE). It bundles and builds on third-party work under its own
 licences (opencode and ripgrep, Swift packages, a seccomp profile from Moby); see Settings ▸ Acknowledgements,
 [Scripts/notices/](Scripts/notices/) and [Containers/browser/README.md](Containers/browser/README.md). Its visual
 language is derived from [T3 Code](https://github.com/pingdotgg/t3code) (MIT). It was created with

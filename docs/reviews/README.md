@@ -74,5 +74,6 @@ The fixes after 1.0.1 are summarised by area in [RELEASE-NOTES.md](../RELEASE-NO
     duplicate, not a loss). A click outside an open review-comment editor still closes it and drops its text (GLM, 1.0.2).
   - On the Mac's own BSD `uniq`, `uniq in.txt -out` writes `-out`; Auto now counts it as a write too (GLM 1.0.2 final
     verification). Commands normally run in Linux containers, where GNU `uniq` does not.
-- **Owner decisions (GLM OD1–OD4):** no licence has been chosen; the history's author identity; whether to publish these
-  review and threat-model documents; the default branch and an explicit push refspec (GF04, GF05, GF07).
+- **Owner decisions (GLM OD1–OD4):** licence: MIT (decided 2026-12-01, `LICENSE`); the history's author identity:
+  rewritten to the owner's GitHub no-reply address (2026-12-01); whether to publish these review and threat-model
+  documents: published; the default branch and an explicit push refspec (GF04, GF05, GF07).

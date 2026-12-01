@@ -1,7 +1,7 @@
 # Contributing
 
-BelloCode is built for one organisation and no licence has been chosen yet (all rights reserved), so outside
-contributions cannot be accepted until one is. These notes are for people working on the code with the owner.
+BelloCode is released under the [MIT License](LICENSE). It is built for one organisation, so changes that only make
+sense elsewhere may be declined; contributions are accepted under the same licence.
 
 ## Rules
 
