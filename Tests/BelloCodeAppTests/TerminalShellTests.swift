@@ -116,6 +116,39 @@ import Testing
         #expect(context.title(for: .splitTerminal) == "Unsplit Terminal")
     }
 
+    /// NEON-10: typed ⌘T / ⌘D act only on a terminal the person can see; split never acts on the drawer behind a
+    /// focused right-panel terminal. Chosen from the menu, New Terminal still works anywhere.
+    @Test func terminalShortcutsAreScopedToAVisibleTerminal() async throws {
+        var context = CommandContext()
+        context.terminalAvailable = true
+        #expect(!context.allowsTypedShortcut(.newTerminal) && !context.allowsTypedShortcut(.splitTerminal), "drawer hidden, no terminal focused")
+        #expect(context.allowsTypedShortcut(.sendMessage))
+        context.isTerminalVisible = true
+        #expect(context.allowsTypedShortcut(.newTerminal) && context.allowsTypedShortcut(.splitTerminal))
+        context.isTerminalVisible = false
+        context.terminalFocused = true
+        #expect(context.allowsTypedShortcut(.newTerminal))
+        #expect(context.isEnabled(.splitTerminal))
+        context.terminalInPanel = true
+        #expect(!context.isEnabled(.splitTerminal), "a focused right-panel terminal is not split")
+        #expect(context.disabledReason(for: .splitTerminal) == "Split works in the terminal drawer")
+
+        // In the window: ⌘T typed from the composer with the drawer hidden is left to the composer; the menu item works.
+        let shell = try await IntegratedShellTests.Shell.start()
+        defer { Task { await shell.stop() } }
+        let controller = shell.controller
+        #expect(await shell.driver.select(.thread(shell.threads[0])))
+        shell.driver.settle()
+        controller.setTerminalDrawer(visible: false, height: nil)
+        try #require(controller.split.contentSplit.drawerItem.isCollapsed)
+        let item = NSMenuItem(title: "New Terminal", action: ShellCommand.newTerminal.selector, keyEquivalent: "t")
+        let typed = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil,
+            characters: "t", charactersIgnoringModifiers: "t", isARepeat: false, keyCode: 17)
+        #expect(!controller.validate(item, event: typed), "typed ⌘T with the drawer hidden")
+        #expect(controller.validate(item, event: nil), "chosen from the menu")
+    }
+
     @MainActor @Test func terminalPreferencesPersist() {
         let suite = "BelloCodeTerminalSettingsTest-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

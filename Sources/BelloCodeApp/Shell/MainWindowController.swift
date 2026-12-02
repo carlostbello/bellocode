@@ -385,7 +385,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                   terminalFocused: terminals?.focusIsInTerminal ?? false)
     }
 
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { validate(menuItem, event: NSApp.currentEvent) }
+
+    /// `event`: what is being handled now; a key-down for the item's key means it is matched as a typed shortcut.
+    func validate(_ menuItem: NSMenuItem, event: NSEvent?) -> Bool {
         if menuItem.action == #selector(toggleSidebar(_:)) || menuItem.action == #selector(toggleInspector(_:)) {
             return split.validateUserInterfaceItem(menuItem)
         }
@@ -399,6 +402,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             menuItem.title = context.title(for: command)
         }
         if let checked = command.isChecked(in: context) { menuItem.state = checked ? .on : .off }
+        // A typed key equivalent whose item validates disabled is not consumed: the focused view keeps the key.
+        if let event, event.type == .keyDown, !menuItem.keyEquivalent.isEmpty,
+            event.charactersIgnoringModifiers?.lowercased() == menuItem.keyEquivalent.lowercased(),
+            !context.allowsTypedShortcut(command)
+        {
+            return false
+        }
         return context.isEnabled(command)
     }
 

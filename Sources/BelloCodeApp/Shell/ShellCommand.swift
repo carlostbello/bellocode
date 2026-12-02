@@ -726,6 +726,16 @@ struct CommandContext: Equatable, Sendable {
     /// Git parity: the displayed checkout's git actions.
     var git = GitCommandState()
 
+    /// Shortcuts that act on a terminal the person can see (NEON-10).
+    static let terminalScopedShortcuts: Set<ShellCommand> = [.newTerminal, .splitTerminal]
+
+    /// Whether a typed shortcut (not a menu choice) may run `command`: ⌘T and ⌘D act only while a terminal has focus
+    /// or the drawer is shown; otherwise the key stays with the focused view (composer, diff, browser) instead of
+    /// opening the hidden drawer. Chosen from the menu or the palette they always work.
+    func allowsTypedShortcut(_ command: ShellCommand) -> Bool {
+        !Self.terminalScopedShortcuts.contains(command) || terminalFocused || isTerminalVisible
+    }
+
     func isEnabled(_ command: ShellCommand) -> Bool {
         if command.conflictsWithTextEditing, textInputFocused { return false }
         switch command {
@@ -748,7 +758,9 @@ struct CommandContext: Equatable, Sendable {
             .previousTurn, .nextTurn, .lastFailure:
             return availableTranscriptCommands.contains(command)
         case .showSettings, .connectProvider, .showWelcome: return true
-        case .newTerminal, .splitTerminal: return terminalAvailable
+        case .newTerminal: return terminalAvailable
+        // Split is the drawer's: a focused right-panel terminal does not split the drawer behind it (NEON-10).
+        case .splitTerminal: return terminalAvailable && !(terminalInPanel && terminalFocused)
         // Clear Terminal owns ⌘K only while a terminal has focus (the palette has it elsewhere).
         case .clearTerminal: return terminalSelected && terminalFocused
         case .closeTerminal, .nextTerminal, .previousTerminal, .renameTerminal, .restartTerminal, .moveTerminal:
@@ -860,7 +872,8 @@ struct CommandContext: Equatable, Sendable {
         case .findInThread, .findNext, .findPrevious, .useSelectionForFind, .copyMessage, .copyAsMarkdown, .copyCode,
             .jumpToLatest, .previousTurn, .nextTurn, .lastFailure:
             return "Open a thread with messages"
-        case .newTerminal, .splitTerminal: return "Open a thread"
+        case .newTerminal: return "Open a thread"
+        case .splitTerminal: return terminalAvailable ? "Split works in the terminal drawer" : "Open a thread"
         case .clearTerminal: return terminalSelected ? "Click in the terminal first (⌘K clears it there)" : "No terminal is open"
         case .closeTerminal, .nextTerminal, .previousTerminal, .renameTerminal, .restartTerminal, .moveTerminal:
             return "No terminal is open"
