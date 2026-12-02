@@ -466,3 +466,64 @@ struct AppToolHostingRealBinaryTests {
         if let pid { #expect(kill(pid, 0) != 0, "server child \(pid) still running") }
     }
 }
+
+/// R11 (1.0.3 Astra re-verification): confirming the app tools fails to "unknown" when the plugin cannot be asked, and a
+/// stalled probe cannot hold the confirmation past its limit or past cancellation.
+@Suite("App tool confirmation is bounded", .timeLimit(.minutes(3)))
+struct AppToolConfirmationTests {
+    /// No server answers: every request fails as a refused connection.
+    struct Refusing: HTTPTransport {
+        func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) { throw URLError(.cannotConnectToHost) }
+    }
+
+    /// The plugin never answers: every request waits until it is cancelled.
+    struct Stalling: HTTPTransport {
+        func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            try await Task.sleep(for: .seconds(3_600))
+            throw URLError(.timedOut)
+        }
+    }
+
+    static func client(_ transport: any HTTPTransport) -> @Sendable () async throws -> OpenCodeClient {
+        let client = OpenCodeClient(
+            connection: ServerConnection(baseURL: URL(string: "http://127.0.0.1:9")!, credentials: ServerCredentials(password: "x")), transport: transport)
+        return { client }
+    }
+
+    @Test func noAnsweringServerIsNotReady() async {
+        let confirmed = await OrchestrationService.confirmAppTools(in: "/repo", limit: .milliseconds(200), client: Self.client(Refusing()))
+        #expect(!confirmed, "a transport error is unknown, never ready")
+    }
+
+    /// Runs the confirmation in a task and reports whether it finished (and with what) within `within`.
+    func finishes(within: Duration, cancelAfter: Duration? = nil, _ limit: Duration) async -> Bool? {
+        let (results, report) = AsyncStream<Bool?>.makeStream()
+        let confirm = Task {
+            report.yield(await OrchestrationService.confirmAppTools(in: "/repo", limit: limit, client: Self.client(Stalling())))
+        }
+        let timer = Task {
+            if let cancelAfter {
+                try? await Task.sleep(for: cancelAfter)
+                confirm.cancel()
+            }
+            try? await Task.sleep(for: within)
+            report.yield(nil)
+        }
+        defer {
+            confirm.cancel()
+            timer.cancel()
+        }
+        for await result in results { return result }
+        return nil
+    }
+
+    @Test func aStalledProbeEndsAtTheLimit() async {
+        let result = await finishes(within: .seconds(5), .milliseconds(200))
+        #expect(result == false, "finished unconfirmed at the limit: \(String(describing: result))")
+    }
+
+    @Test func aStalledProbeEndsWhenCancelled() async {
+        let result = await finishes(within: .seconds(5), cancelAfter: .milliseconds(100), .seconds(3_600))
+        #expect(result == false, "finished unconfirmed once cancelled: \(String(describing: result))")
+    }
+}

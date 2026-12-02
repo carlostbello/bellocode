@@ -121,6 +121,10 @@ actor EngineCore {
     /// Threads whose rules upgrade was written but could not be read back (FV06): not blocked (their rules are their
     /// mode's, old or new), checked again at the next rebuild. Bounded by the sessions the engine knows.
     private(set) var rulesUpgradeUnconfirmed: Set<SessionID> = []
+    /// Threads whose rules upgrade write failed and could not be read back (R12): their old rules may still be in force,
+    /// so they are blocked (`policyUncertain`) until a read shows current rules (the next rebuild) or the person chooses
+    /// the mode again. Bounded by the sessions the engine knows.
+    private var rulesUpgradeRefused: Set<SessionID> = []
     /// Reads of an upgraded thread's rules before the result counts as unconfirmed, and the pause before each retry.
     var rulesConfirmAttempts = 3
     var rulesConfirmPause: Duration = .milliseconds(300)
@@ -2128,7 +2132,11 @@ actor EngineCore {
     private func upgradeOutdatedRules(_ sessions: [SessionInfo]) {
         // A thread whose earlier upgrade could not be confirmed is settled by what the server now shows (FV06).
         for session in sessions where rulesUpgradeUnconfirmed.contains(SessionID(session.id)) {
-            if session.permissions.map({ PermissionModeRules.upgraded($0) == nil }) ?? true { rulesUpgradeUnconfirmed.remove(SessionID(session.id)) }
+            guard session.permissions.map({ PermissionModeRules.upgraded($0) == nil }) ?? true else { continue }
+            let id = SessionID(session.id)
+            rulesUpgradeUnconfirmed.remove(id)
+            // A refused write is settled only by this authoritative read (R12).
+            if rulesUpgradeRefused.remove(id) != nil { policyUncertain.remove(id) }
         }
         let outdated = sessions.filter { $0.permissions.map { PermissionModeRules.upgraded($0) != nil } ?? false }
         guard !outdated.isEmpty else { return }
@@ -2141,7 +2149,9 @@ actor EngineCore {
     /// Rewrites one thread's rules to its mode's current ones, reading them back first (the person may have changed the
     /// mode meanwhile) and confirming the result. The confirmation read is retried (bounded); only a read that shows
     /// other rules blocks sending (FV06). A write whose answer was lost is confirmed the same way. When no read succeeds
-    /// the thread is not blocked (its rules are its mode's, old or new) and is checked again at the next rebuild.
+    /// after a successful write the thread is not blocked (its rules are its mode's, old or new) and is checked again
+    /// at the next rebuild; after a failed write it is blocked until a read confirms its rules (R12): the old rules,
+    /// which the upgrade exists to replace, may still be in force.
     private func upgradeRules(_ gate: PolicyGate) async {
         defer { leavePolicyTransition(gate) }
         await gate.previous?.value
@@ -2172,6 +2182,7 @@ actor EngineCore {
             guard let dto = try? await call({ try await $0.session(id.rawValue) }) else { continue }
             if let rules = dto.permissions { setSessionField(id, \.permissionMode, PermissionModeRules.mode(from: rules)) }
             rulesUpgradeUnconfirmed.remove(id)
+            rulesUpgradeRefused.remove(id)
             if dto.permissions == upgraded {
                 policyUncertain.remove(id)
                 statistics.rulesUpgraded += 1
@@ -2185,6 +2196,12 @@ actor EngineCore {
             return
         }
         rulesUpgradeUnconfirmed.insert(id)
+        if writeError != nil {
+            rulesUpgradeRefused.insert(id)
+            policyUncertain.insert(id)
+            EngineSignposts.log.error("permission rules upgrade failed and unconfirmed: sending is blocked until the rules are read")
+            return
+        }
         EngineSignposts.log.error("permission rules upgrade unconfirmed: the server could not be read; checked again at the next rebuild")
     }
 
@@ -2214,6 +2231,7 @@ actor EngineCore {
                 "The server reports different permission rules than were chosen for this thread, so nothing will be sent until the mode is chosen again.")
         }
         policyUncertain.remove(sessionID)
+        rulesUpgradeRefused.remove(sessionID)
     }
 
     /// Applies the server's agent and rules to the local session. Returns whether they match what is expected (nil
@@ -2577,7 +2595,9 @@ extension EngineCore {
     func knownSession(_ id: SessionID) -> Session? { pipeline.state.sessions[id] }
 
     /// What a session's rules let it do, read from the server (the projection keeps only the recognised mode, which
-    /// cannot tell no rules from custom ones). Falls back to the known mode; nil when neither is available (FV02).
+    /// cannot tell no rules from custom ones). Falls back to the known mode; nil when neither is available (FV02). For
+    /// the calling agent only: a target a ceiling is checked against is read with `serverPermissionBreadth`, so a cached
+    /// narrower mode never stands in for rules that cannot be read (R09).
     func permissionBreadth(_ id: SessionID) async -> PermissionBreadth? {
         if let breadth = await serverPermissionBreadth(id) { return breadth }
         return knownSession(id)?.permissionMode.map(PermissionBreadth.mode)
@@ -2587,6 +2607,12 @@ extension EngineCore {
     func serverPermissionBreadth(_ id: SessionID) async -> PermissionBreadth? {
         guard let client = try? await currentClient(), let info = try? await client.session(id.rawValue) else { return nil }
         return PermissionBreadth(rules: info.permissions)
+    }
+
+    /// The directory a session runs in, read from the server now; nil when it cannot be read (a session can be moved).
+    func serverSessionDirectory(_ id: SessionID) async -> String? {
+        guard let client = try? await currentClient(), let info = try? await client.session(id.rawValue) else { return nil }
+        return info.location.directory
     }
 
     /// Transient text from the session's model and context (`session.generate`); history unchanged.
@@ -2608,13 +2634,24 @@ extension EngineCore {
         let description = hold.map { hold in
             "Held, not started (\(hold.reason)): " + String((text.split(separator: "\n").first.map(String.init) ?? text).prefix(140))
         }
+        // The message itself says it was held (R14): a later check for it (after a lost answer or a relaunch) recovers
+        // the disposition with it instead of taking it for a wake.
+        var stored = metadata
+        if let hold {
+            var object: [String: JSONValue] = if case .object(let existing) = metadata { existing } else { [:] }
+            object[Self.heldWakeMetadataKey] = .string(hold.reason)
+            stored = .object(object)
+        }
         try await call {
             try await $0.postSynthetic(
-                sessionID: sessionID.rawValue, text: text, description: description, metadata: metadata, resume: resume && hold == nil)
+                sessionID: sessionID.rawValue, text: text, description: description, metadata: stored, resume: resume && hold == nil)
         }
         if hold != nil { EngineSignposts.log.info("a wake was posted without starting a run: the thread is held") }
         return hold
     }
+
+    /// A synthetic message's metadata key that marks it as posted into a held thread (its value: the hold's reason).
+    static let heldWakeMetadataKey = "bellocode_held"
 
     /// The hold a thread is under now, read from the server (the plugin writes the interrupt hold; the event may lag),
     /// else from the projection when the server cannot be asked.

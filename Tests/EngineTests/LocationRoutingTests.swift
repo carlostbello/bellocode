@@ -184,6 +184,8 @@ struct SubfolderProjectWorktreeTests {
         #expect(LocationOwnership.projectRepository(project) == LocationOwnership.repository(containing: feature, within: feature))
         // The legacy scan finds the worktree through the repository's common directory.
         #expect(WorkspacePreferences.ownWorktrees(in: legacy, projectDirectory: project) == [old])
+        // Earlier folders are scanned off the main actor before the steps that mount them (W12 R07).
+        await service.refreshEarlierWorktrees()
         #expect(service.workspaceRoots(model, create: false).contains(old), "its earlier worktree is still mounted")
         #expect(service.project(containing: old)?.directory == project)
     }

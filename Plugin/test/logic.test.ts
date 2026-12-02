@@ -242,3 +242,49 @@ describe("permission rules of created threads", () => {
     expect(L.rulesConfirmed(ask, [{ action: "*", resource: "*", effect: "allow" }])).toBe(false)
   })
 })
+
+// R11 (1.0.3 Astra re-verification): a location instance whose probe never answers cannot hold a wait past its deadline
+// or past an abort, and never turns into "ready" afterwards.
+describe("app tool probes are bounded", () => {
+  const held = () => {
+    let release: (count: number) => void = () => undefined
+    const pending = new Promise<number>((resolve) => (release = resolve))
+    return { probe: () => pending, release: (count: number) => release(count) }
+  }
+
+  test("a zero-budget wait aborted while its probe is held returns aborted, not ready once released", async () => {
+    const probes = new L.AppToolProbes()
+    const stalled = held()
+    probes.register("/wt", stalled.probe)
+    const stop = new AbortController()
+    const waiting = probes.wait("/wt", 0, 50, stop.signal)
+    stop.abort()
+    const result = await Promise.race([waiting, Bun.sleep(1_000).then(() => "still pending")])
+    stalled.release(3)
+    expect(result).toBe("aborted")
+  })
+
+  test("an abort during a held probe ends the wait", async () => {
+    const probes = new L.AppToolProbes()
+    const stalled = held()
+    probes.register("/wt", stalled.probe)
+    const stop = new AbortController()
+    const waiting = probes.wait("/wt", 60_000, 50, stop.signal)
+    await Bun.sleep(20)
+    stop.abort()
+    expect(await waiting).toBe("aborted")
+    stalled.release(3)
+  })
+
+  test("a held probe ends at the deadline as unknown, not ready when released later", async () => {
+    const probes = new L.AppToolProbes()
+    const stalled = held()
+    probes.register("/wt", stalled.probe)
+    const started = Date.now()
+    const result = await probes.wait("/wt", 100)
+    expect(result).toBe("unknown")
+    expect(Date.now() - started).toBeLessThan(1_000)
+    stalled.release(3)
+    expect(await probes.count("/wt", Date.now() + 100)).toBe(3)
+  })
+})

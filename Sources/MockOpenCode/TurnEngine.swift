@@ -289,6 +289,7 @@ extension MockOpenCodeServer {
         state.syntheticLog.append(text)
         state.syntheticHeldLog.append(cut)
         state.syntheticDescriptions.append(description)
+        state.syntheticMetadata.append(metadata)
         state.inbox[parentID, default: [:]][inboxID] = json
         var item = InboxItem(
             id: inboxID, text: text, attachments: nil, delivery: "steer",

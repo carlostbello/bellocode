@@ -96,6 +96,7 @@ public final class ExtrasHub {
         schedules.needsApproval = { [weak self] task, caution in _ = await self?.raiseScheduleCard(task, requestedBy: nil, caution: caution) }
         schedules.permissionBreadth = { [weak self] thread in await self?.core.permissionBreadth(thread) }
         schedules.serverPermissionBreadth = { [weak self] thread in await self?.core.serverPermissionBreadth(thread) }
+        schedules.serverThreadDirectory = { [weak self] thread in await self?.core.serverSessionDirectory(thread) }
         schedules.defaultModel = { [weak self] task in await self?.scheduledRunModel(task) }
     }
 
@@ -295,12 +296,13 @@ public final class ExtrasHub {
             destination: try destination(arguments["destination"]?.stringValue, caller), agent: arguments["agent"]?.stringValue,
             model: try Self.model(arguments["model"]?.stringValue), permissionMode: try mode(arguments["permissionMode"]?.stringValue, caller),
             catchUp: arguments["catchUp"]?.boolValue ?? true, createdBy: caller.sessionID, created: schedules.clock.now())
-        let caution = try await checkCeiling(task, caller)
+        let (caution, run) = try await checkCeiling(task, caller)
         // A message into a broader thread is the person's call each time, like thread_send's: the project's "always"
-        // for schedules does not cover it.
+        // for schedules does not cover it, nor a destination whose rules could not be read (it counts as broader).
         let approved = caution == nil && schedules.grantedProjects.contains(caller.projectDirectory)
         task.approval = approved ? .approved : .pending
-        let created = try await schedules.create(task)
+        // Under the grant, the ceiling is the breadth just checked, not a second reading (R09).
+        let created = try await schedules.create(task, run: .shown(run.map(Self.runCeiling)))
         if !approved {
             let shown = await raiseScheduleCard(created, requestedBy: caller.sessionID, caution: caution)
             let reason = caution == nil ? "scheduled tasks for this project" : "it (its destination thread runs with broader permissions than this thread)"
@@ -335,7 +337,7 @@ public final class ExtrasHub {
         if arguments["permissionMode"] != nil { task.permissionMode = try mode(arguments["permissionMode"]?.stringValue, caller) }
         if let catchUp = arguments["catchUp"]?.boolValue { task.catchUp = catchUp }
         if let enabled = arguments["enabled"]?.boolValue { task.enabled = enabled }
-        let caution = try await checkCeiling(task, caller)
+        let caution = try await checkCeiling(task, caller).caution
         // An agent's change never keeps the approval: a changed definition (or turning it back on) waits for the user.
         let waits = try await schedules.update(task, consent: false, editor: caller.sessionID)
         let updated = schedules.task(task.id) ?? task
@@ -389,13 +391,20 @@ public final class ExtrasHub {
             detail = "“\(task.name)”: \(task.summary)\(Self.destinationText(task)); agent \(task.agent ?? "default"), model \(task.model.map { "\($0.providerID)/\($0.modelID)" } ?? "default"), permission mode \(task.permissionMode?.rawValue ?? "default").\(by)\nPrompt: \(String(task.prompt.prefix(300)))"
         }
         if let caution { detail = caution + "\n" + detail }
+        // The run's breadth is read once, shown, and carried by the card: approving binds the ceiling to what was shown
+        // (R09), and a destination that cannot be read is approved without one (it asks again when it runs broader).
+        let run = await runBreadth(task)
+        if case .thread(let thread) = task.destination {
+            detail += "\nEach run acts with the permissions of thread \(thread.rawValue): "
+                + (run.map(\.label) ?? "they could not be read, so approving lets it run only within the asking agent's mode until they can be") + "."
+        }
         let request = AppRequest(
             id: AppRequest.makeID("sch"), sessionID: requestedBy ?? task.createdBy ?? SessionID(""),
             kind: .approval(
                 AppApproval(
                     action: .schedule, title: title, detail: detail, scope: task.directory, subjectID: task.id,
                     allowsAlways: task.approved == nil && caution == nil,
-                    digest: current.digest)),
+                    digest: current.digest, runCeiling: run.map(Self.runCeiling))),
             received: .now)
         // Refused only past the open-request limit (A16): the task still waits for approval, shown in Settings, and its
         // card is raised when a slot frees (R6).
@@ -476,21 +485,26 @@ public final class ExtrasHub {
     }
 
     /// What a run of `task` may do (F09, FV02): a new thread runs with the task's mode, and without one it has no
-    /// rules, so opencode allows it everything; a message into a thread runs under that thread's rules.
+    /// rules, so opencode allows it everything; a message into a thread runs under that thread's rules, read from the
+    /// server now (nil: they cannot be read, never a cached mode; R09).
     private func runBreadth(_ task: ScheduledTask) async -> PermissionBreadth? {
         switch task.destination {
         case .newThread: PermissionBreadth(created: task.permissionMode)
-        case .thread(let thread): await core.permissionBreadth(thread)
+        case .thread(let thread): await core.serverPermissionBreadth(thread)
         }
     }
 
+    /// A run's breadth as the mode it ranks with (a card's `runCeiling`).
+    static func runCeiling(_ breadth: PermissionBreadth) -> PermissionMode { PermissionCeiling.order[PermissionCeiling.targetRank(breadth)] }
+
     /// The ceiling on an agent's task definition, at creation and at every edit (FV02, T3 Code's rule). A new-thread
     /// run broader than the caller is refused, whether the broader mode is named or comes from leaving it out. A message
-    /// into a broader thread needs the person's approval, as thread_send does: returns the card's caution then.
-    private func checkCeiling(_ task: ScheduledTask, _ caller: ExtrasCaller) async throws -> String? {
+    /// into a broader thread (or one whose rules cannot be read) needs the person's approval, as thread_send does:
+    /// returns the card's caution then. `run`: the breadth it was checked against.
+    private func checkCeiling(_ task: ScheduledTask, _ caller: ExtrasCaller) async throws -> (caution: String?, run: PermissionBreadth?) {
         let own = await core.permissionBreadth(caller.sessionID)
         let run = await runBreadth(task)
-        guard PermissionCeiling.isBroader(run, than: own) else { return nil }
+        guard PermissionCeiling.isBroader(run, than: own) else { return (nil, run) }
         let ownLabel = own?.label ?? "unknown"
         switch task.destination {
         case .newThread:
@@ -500,7 +514,10 @@ public final class ExtrasHub {
             }
             throw ExtrasError("A scheduled task cannot get a broader permission mode (\(mode.rawValue)) than this thread's (\(ownLabel)).")
         case .thread(let id):
-            return "⚠︎ The destination thread \(id.rawValue) runs with broader permissions (\(run?.label ?? "unknown")) than the thread that asked (\(ownLabel)): each run's message acts with that thread's permissions."
+            return (
+                "⚠︎ The destination thread \(id.rawValue) runs with broader permissions (\(run?.label ?? "unknown: they could not be read")) than the thread that asked (\(ownLabel)): each run's message acts with that thread's permissions.",
+                run
+            )
         }
     }
 
@@ -687,7 +704,8 @@ public final class ExtrasHub {
             switch (approval.action, response) {
             case (.schedule, .approve(let always)):
                 do {
-                    try await schedules.approve(approval.subjectID, digest: approval.digest, always: always && approval.allowsAlways)
+                    try await schedules.approve(
+                        approval.subjectID, digest: approval.digest, always: always && approval.allowsAlways, run: .shown(approval.runCeiling))
                 } catch {
                     // A stale card (the task changed, or was deleted): it can never apply, so it goes; the current
                     // version has its own card.
@@ -1059,15 +1077,18 @@ extension ExtrasHub: MergeRequestHost {
             sessionID, text: text, metadata: .object(["bellocode": .object(["wake": .string("merge_request"), "url": .string(url)])]))
     }
 
-    /// Looks for the wake's ID in the thread's recent synthetic messages on the server.
-    public func wakeDelivered(_ sessionID: SessionID, wakeID: String) async -> Bool? {
+    /// Looks for the wake's ID in the thread's recent synthetic messages on the server, and whether it was posted into
+    /// a held thread (its metadata says so, R14).
+    public func wakeDelivered(_ sessionID: SessionID, wakeID: String) async -> PostedWake? {
         guard let client = try? await core.currentClient(),
             let page = try? await client.messages(sessionID: sessionID.rawValue, MessageListQuery(limit: 100, order: .descending, type: "synthetic"))
         else { return nil }
-        return page.data.contains { message in
-            guard case .other(_, _, let raw) = message else { return false }
-            return raw["text"]?.stringValue?.contains(wakeID) == true
+        for message in page.data {
+            guard case .other(_, _, let raw) = message, raw["text"]?.stringValue?.contains(wakeID) == true else { continue }
+            if let reason = raw["metadata"]?[EngineCore.heldWakeMetadataKey]?.stringValue { return .held(reason: reason) }
+            return .started
         }
+        return .absent
     }
 
     public func pause(_ sessionID: SessionID) -> MergeRequestPause {

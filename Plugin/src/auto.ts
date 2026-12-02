@@ -19,12 +19,14 @@ export type Rule = { readonly action?: string; readonly resource?: string; reado
 /** `unknown`: the session's rules could not be read, so its mode is not known (never treated as "other", R11). */
 export type Mode = "auto" | "full" | "other" | "unknown"
 
-/** The BelloCode mode a session's rules describe (children inherit their parent's rules, so their mode too). */
+/** The BelloCode mode a session's rules describe (children inherit their parent's rules, so their mode too). Auto and
+ *  Full access are read from the full mode prefix (`recognisedMode`); the Auto marker anywhere also counts as Auto,
+ *  which only ever turns an `allow` into `ask` (the conservative side). */
 export function modeOf(rules: readonly Rule[] | null | undefined): Mode {
   if (!rules?.length) return "other"
-  if (rules.some((rule) => rule.action === AUTO_MARKER_ACTION)) return "auto"
-  const first = rules[0]
-  if (first?.action === "*" && first.resource === "*" && first.effect === "allow") return "full"
+  const mode = recognisedMode(rules)
+  if (mode === "auto" || rules.some((rule) => rule.action === AUTO_MARKER_ACTION)) return "auto"
+  if (mode === "fullAccess") return "full"
   return "other"
 }
 
@@ -55,16 +57,38 @@ export function broaderThreadMessage(metadata: { targetMode?: unknown; callerMod
   return `That thread runs in ${target}, broader than this thread's ${caller}: allowing lets this agent drive it, and it acts with its own permissions.`
 }
 
-/** The mode a session's rules begin with (`PermissionModeRules.mode(from:)` in Swift), or undefined: no rules, or
- *  rules that are not a mode's. */
+/** Each mode's own rules, in order (`PermissionModeRules.rules(for:)` in Swift). A session's rules are that mode's
+ *  when they begin with all of them; what follows (the plugin approvals, the agent's restrictions) does not change it. */
+export const MODE_RULES: Readonly<Record<PermissionMode, readonly Rule[]>> = {
+  ask: [
+    { action: "edit", resource: "*", effect: "ask" },
+    { action: "shell", resource: "*", effect: "ask" },
+    { action: "external_directory", resource: "*", effect: "ask" },
+  ],
+  autoEdit: [
+    { action: "edit", resource: "*", effect: "allow" },
+    { action: "shell", resource: "*", effect: "ask" },
+    { action: "external_directory", resource: "*", effect: "ask" },
+  ],
+  auto: [
+    { action: AUTO_MARKER_ACTION, resource: "*", effect: "ask" },
+    { action: "*", resource: "*", effect: "ask" },
+  ],
+  fullAccess: [{ action: "*", resource: "*", effect: "allow" }],
+}
+
+const sameRule = (rule: Rule | undefined, expected: Rule) =>
+  rule?.action === expected.action && rule?.resource === expected.resource && rule?.effect === expected.effect
+
+/** The mode whose rules `rules` begin with, all of them (`PermissionModeRules.mode(from:)` in Swift; R10: never by the
+ *  first rule or a marker alone), or undefined: no rules, or rules that are not a mode's. The shared vectors in
+ *  `test/permission-mode-vectors.json` hold both implementations to the same answers. */
 export function recognisedMode(rules: readonly Rule[] | null | undefined): PermissionMode | undefined {
-  const first = rules?.[0]
-  if (!first) return undefined
-  if (first.action === "*" && first.resource === "*" && first.effect === "allow") return "fullAccess"
-  if (rules!.some((rule) => rule.action === AUTO_MARKER_ACTION)) return "auto"
-  if (first.action === "edit" && first.resource === "*" && first.effect === "allow") return "autoEdit"
-  if (first.action === "edit" && first.resource === "*" && first.effect === "ask") return "ask"
-  return undefined
+  if (!rules?.length) return undefined
+  return MODE_ORDER.find((mode) => {
+    const base = MODE_RULES[mode]
+    return rules.length >= base.length && base.every((rule, index) => sameRule(rules[index], rule))
+  })
 }
 
 /** The mode a session counts as for the ceiling (FV02; `PermissionCeiling` in Swift), by what opencode lets it do.

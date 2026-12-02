@@ -34,7 +34,9 @@ live (launch before the server is ready, a reconnect). A run that cannot reach o
 refused, 503) keeps its due occurrence (no record, a one-off stays enabled; `SchedulerService.deferred`) and is retried
 30 s later or on the next arm, sending into the thread it already created if it got that far (F12), but only while the task still asks for the same
 project, agent, model and mode and the thread exists; after such an edit the retry creates a new thread and the old one
-receives nothing (1.0.3 V05). Before reusing it the retry reads that thread's rules from the server: the task's
+receives nothing (1.0.3 V05). Before reusing it the retry reads where that thread runs now: moved to another location
+(`/api/session/{id}/move`) or unreadable, a new thread is created in the task's project and the moved one receives
+nothing (1.0.3 W14, V05 moved session). It also reads that thread's rules from the server: the task's
 mode reuses it; other rules (changed while opencode was unreachable) or rules that cannot be read get a new thread, as
 a new dispatch; rules broader than an agent task's approved ceiling send nothing, record why and ask for approval again
 (1.0.3 W12, W11 item 3; `SchedulerDispatchTests`); a rejection, timeout
@@ -45,7 +47,9 @@ and re-decided (enabled, approved as defined, still due) just before it runs, so
 the pass is left alone. A timed run first saves its task moved past the occurrence (a one-off disabled), then sends:
 if that save fails nothing is sent, the task backs off 30 s and Settings shows the save error; a failed save after the
 send cannot make the occurrence due again (at most once). The same save marks the run as pending
-(`ScheduledTask.pendingDispatch`, with the run's ID); the recorded run clears it. A launch that finds a pending run
+(`ScheduledTask.pendingDispatch`, with the run's ID); the recorded run clears it, and only once its history entry is
+saved: a run whose entry cannot be saved keeps the claim, is recorded again 30 s later (Settings shows the storage
+error), and the task claims no later occurrence until then, so every delivery has its entry (1.0.3 W14, R7). A launch that finds a pending run
 whose outcome was never recorded (the app died in between) records it as failed with the reason and does not send it
 again, since it may already have reached opencode (1.0.3 V04). Task edits, claims and run records are serialised, and an edit
 never carries back the scheduler's own next run, last run or anchor. The timer parks while dispatch is disarmed and only
@@ -72,7 +76,15 @@ changed it (`editedBy`), the narrower of the creator's and that agent's (1.0.3 W
 before anything is sent, reads the run's breadth again (the destination thread's rules from the server; for a new
 thread, the task's mode); when it is broader than the ceiling nothing is sent, the run is recorded as failed with the
 reason, the task goes back to pending and a card "Approve a scheduled task again" with the caution is raised (no
-"Always"; Deny pauses the task). Approving records the new breadth. A one-off's claim turns it off, so its refused
+"Always"; Deny pauses the task). Approving records the new breadth. **Verified breadth (1.0.3 W14, R9):** a
+destination thread's rules are always read from the server, never from the cached mode. A timed run whose destination
+cannot be read sends nothing and keeps its occurrence, retried like an unreachable server (not refused, not recorded).
+A schedule card reads the run's breadth once, shows it ("Each run acts with the permissions of thread …") and carries
+it (`AppApproval.runCeiling`); approving binds the ceiling to that, not to a later reading, so a widening between the
+card and the answer asks again at the next run. A task created under the project grant gets the breadth the grant was
+checked against. When the breadth could not be read, approval stores no ceiling (the agents' mode stands in), never
+Full access; under the grant such a destination counts as broader and gets a card. thread queue steering reads its
+target from the server too. A one-off's claim turns it off, so its refused
 occurrence is kept on the task (`refusedOccurrence`): approving runs it once at the next pass, Deny drops it (1.0.3 W12,
 R04). A task approved before 1.0.3 has no recorded
 ceiling and is checked against its agents' current mode (unknown counts as Ask). The person's own tasks and the
@@ -82,7 +94,8 @@ catch-up, Run Now) only while its definition equals it; a mismatch found at run 
 again. Any agent change to those fields, or an agent turning a paused task back on, makes it pending and replaces its
 card with a before/after card naming the asking thread (no "Always"); the card carries the SHA-256 of the definition
 it shows, and approval applies only to exactly that (a stale card approves nothing). Deny on a change card restores
-the approved version. "Always in This Project" covers creation only, never changes. The user's own edits in Settings
+the approved version; when the same change also turned a paused task back on (`enabledByAgent`), Deny pauses it again
+too, so declining never restarts it (1.0.3 W14, R5). "Always in This Project" covers creation only, never changes. The user's own edits in Settings
 keep the approval; Settings' Approve binds to the definition the editor shows. UI: Settings ▸ Scheduled Tasks (Window ▸ Scheduled Tasks… ⌃⌘E): list, switch, next run, last result
 with Open Thread, inline editor, Run Now, Delete with Undo, revoke project grants. Tasks are listed by name
 (case-insensitive), then ID (v1.0.1 NF23). The menu-bar item's Scheduled Tasks… brings BelloCode forward before opening

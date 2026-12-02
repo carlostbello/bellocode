@@ -429,27 +429,60 @@ public final class OrchestrationService {
     func isConfirmingTools(in directory: String) -> Bool { confirming[directory] != nil }
 
     /// Polls the plugin at `directory` until it lists an app tool (true), or `limit` passes (false). A plugin that does
-    /// not report `appTools`, or a server without the plugin, cannot confirm: opencode's request for the list is then
-    /// the best signal there is (true).
+    /// not report `appTools`, or answers the RPC with a refusal of its own, cannot confirm: opencode's request for the
+    /// list is then the best signal there is (true). No answer at all (no server, a transport error, a rejected request)
+    /// is unknown, never ready (R11): it is asked again until `limit`, then false. Each probe is bounded by the same
+    /// deadline and by cancellation, so a stalled plugin cannot hold the confirmation past it.
     nonisolated static func confirmAppTools(
-        in directory: String, limit: Duration, client: @Sendable () async throws -> OpenCodeClient
+        in directory: String, limit: Duration, client: @escaping @Sendable () async throws -> OpenCodeClient
     ) async -> Bool {
         let deadline = ContinuousClock.now + limit
         while !Task.isCancelled {
-            do {
-                let info = try await client().orchestrationInfo(directory: directory, attempts: 1)
-                guard let tools = info.appTools else { return true }
-                if tools.contains(where: { $0.id.hasPrefix(appServerName + "_") }) { return true }
-            } catch let error as BrowserRPCError {
-                // The location is still activating (`rpc.unavailable`): ask again. Anything else: no plugin to ask.
-                guard case .rpc(let type, _) = error, type.hasSuffix("unavailable") else { return true }
-            } catch {
-                return false
+            switch await probeAppTools(in: directory, until: deadline, client: client) {
+            case .listed, .cannotConfirm: return true
+            case .unknown: break
             }
-            guard ContinuousClock.now < deadline else { return false }
+            guard !Task.isCancelled, ContinuousClock.now < deadline else { return false }
             try? await Task.sleep(for: .milliseconds(20))
         }
         return false
+    }
+
+    enum ToolProbe: Sendable {
+        case listed
+        /// The plugin answered without a view of the tools (an older plugin, or one that refuses the request).
+        case cannotConfirm
+        /// Not listed yet, still activating, or no answer.
+        case unknown
+    }
+
+    /// One `bellocode.info` probe, given up at `deadline` or when the caller is cancelled (R11).
+    nonisolated static func probeAppTools(
+        in directory: String, until deadline: ContinuousClock.Instant, client: @escaping @Sendable () async throws -> OpenCodeClient
+    ) async -> ToolProbe {
+        await withTaskGroup(of: ToolProbe?.self) { group in
+            group.addTask {
+                do {
+                    let info = try await client().orchestrationInfo(directory: directory, attempts: 1)
+                    guard let tools = info.appTools else { return .cannotConfirm }
+                    return tools.contains(where: { $0.id.hasPrefix(appServerName + "_") }) ? .listed : .unknown
+                } catch let error as BrowserRPCError {
+                    // The plugin's own refusal: there is no view to ask. Still activating (`rpc.unavailable`), no answer
+                    // (transport), a rejected request or a cancellation: unknown.
+                    if case .rpc(let type, _) = error, !type.hasSuffix("unavailable") { return .cannotConfirm }
+                    return .unknown
+                } catch {
+                    return .unknown
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? .unknown
+        }
     }
 
     /// The host at `directory` lost its socket: opencode dropped the tools there until it lists them again.
@@ -543,7 +576,8 @@ public final class OrchestrationService {
         // broader than the caller's (F05, the plugin's thread_send ceiling).
         if action == "steer", node.id != caller {
             let own = await core.permissionBreadth(caller)
-            let target = await core.permissionBreadth(node.id)
+            // The target is read from the server, never a cached mode: unreadable counts as broadest (R09).
+            let target = await core.serverPermissionBreadth(node.id)
             if PermissionCeiling.isBroader(target, than: own) {
                 return .error(
                     "\"\(node.title)\" runs with broader permissions (\(target?.label ?? "unknown")) than this thread (\(own?.label ?? "unknown")), so only the user can steer its queue.")

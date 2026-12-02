@@ -378,6 +378,30 @@ struct SchedulerDispatchTests {
         }
     }
 
+    /// V05 (1.0.3 Astra re-verification, moved session): the thread a deferred run created is moved to another location
+    /// while opencode is unreachable. The retry reads where it runs now: moved (or unreadable), a new thread is created
+    /// in the task's project and the moved one receives nothing; still in place, it is reused.
+    @Test func aDeferredRetryDoesNotReuseAThreadMovedElsewhere() async throws {
+        for (label, moved, reuses) in [
+            ("in place", String?.some("/r"), true), ("in place, path spelt differently", "/r/./", true), ("moved", "/r-worktree", false),
+            ("unreadable", nil, false),
+        ] {
+            let clock = ManualWallClock(start)
+            let (service, runner, _) = try make(clock)
+            var directories: [SessionID: String] = [:]
+            service.serverThreadDirectory = { directories[$0] }
+            let task = try await service.create(once("Nightly", at: start.addingTimeInterval(60)))
+            await deferAfterCreating(service, runner, clock, task)
+            if let moved { directories[runner.created[0]] = moved }
+            clock.advance(by: service.deferralRetry)
+            await service.tick()
+            #expect(runner.created.count == (reuses ? 1 : 2), "\(label): threads created")
+            #expect(runner.deliveries.count == 1, "\(label): one delivery")
+            #expect(runner.deliveries.first?.thread == runner.created.last, "\(label): delivered to the thread in the task's project")
+            #expect(runner.launches.allSatisfy { $0.directory == "/r" }, "\(label): created in the task's project")
+        }
+    }
+
     /// An agent's task whose deferred thread was widened beyond the approved ceiling while opencode was unreachable: the
     /// retry sends nothing anywhere, records why, and the task asks for the person's approval again (V08's rule).
     @Test func aDeferredRetryIntoAThreadWidenedBeyondTheCeilingIsRefused() async throws {
@@ -446,6 +470,39 @@ struct SchedulerDispatchTests {
         relaunched.shutdown()
         service.shutdown()
         runner.open("Report")
+    }
+
+    /// R07 (1.0.3 Astra re-verification): the run's history entry cannot be saved. Its claim stays (a launch would find
+    /// it), no later occurrence is claimed or delivered meanwhile, and once history can be written the run is recorded
+    /// and the next occurrence follows: every delivery has its entry.
+    @Test func aRunWhoseHistoryCannotBeSavedKeepsItsClaimUntilItIs() async throws {
+        let clock = ManualWallClock(start)
+        let (service, runner, store) = try make(clock)
+        let task = try await service.create(ScheduledTask(name: "Digest", prompt: "p", rule: .interval(minutes: 5), directory: "/r", created: start))
+        try await store.writer.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER refuse_run_history BEFORE INSERT ON app_schedule_run
+                BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END
+                """)
+        }
+        clock.advance(by: 300)
+        await service.tick()
+        #expect(runner.names == ["Digest"])
+        #expect(try await store.scheduleRuns(task.id).isEmpty)
+        let saved = try await store.schedules().first { $0.id == task.id }
+        let claim = try #require(saved?.pendingDispatch, "the claim is kept while its run is not recorded")
+        #expect(service.lastError != nil, "the storage problem is shown")
+        clock.advance(by: 300)
+        await service.tick()
+        #expect(runner.names.count == 1, "no later occurrence is delivered before the first is recorded")
+        try await store.writer.write { db in try db.execute(sql: "DROP TRIGGER refuse_run_history") }
+        clock.advance(by: service.deferralRetry)
+        await service.tick()
+        let history = try await store.scheduleRuns(task.id)
+        #expect(runner.names.count == 2, "the due occurrence follows once the first is recorded")
+        #expect(history.count == runner.names.count, "every delivery has its history entry")
+        #expect(history.contains { $0.id == claim.runID })
+        #expect(try await store.schedules().first { $0.id == task.id }?.pendingDispatch == nil)
     }
 
     /// The run was recorded but the task's own save was lost before a crash: the launch does not record it again.

@@ -146,8 +146,15 @@ public struct AppApproval: Hashable, Sendable, Codable {
     /// The exact content the card shows (a schedule's definition digest). Approving applies only if the subject still
     /// has this content; a card without one (written by an older version) cannot approve anything.
     public var digest: String?
+    /// A scheduled task's card: how broad each run is, as the card shows it (a mode; Full access for no or custom
+    /// rules). Approving binds the task's permission ceiling to this, never to a later reading (R09). nil: it could not
+    /// be read (or an older card), and approving stores no ceiling.
+    public var runCeiling: PermissionMode?
 
-    public init(action: Action, title: String, detail: String, scope: String, subjectID: String, allowsAlways: Bool = true, digest: String? = nil) {
+    public init(
+        action: Action, title: String, detail: String, scope: String, subjectID: String, allowsAlways: Bool = true, digest: String? = nil,
+        runCeiling: PermissionMode? = nil
+    ) {
         self.action = action
         self.title = title
         self.detail = detail
@@ -155,6 +162,7 @@ public struct AppApproval: Hashable, Sendable, Codable {
         self.subjectID = subjectID
         self.allowsAlways = allowsAlways
         self.digest = digest
+        self.runCeiling = runCeiling
     }
 }
 

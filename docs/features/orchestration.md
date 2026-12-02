@@ -64,12 +64,16 @@ Agents panel; the app mounts it as the "Agents" right-panel tab and adds the hea
   on 2.3.2), so a location counts as having them once the plugin's view of it (`bellocode.info` → `appTools`, the
   registry a step's tools come from) lists them; the record is dropped when the host's socket drops. That confirmation
   is bounded (5 s); when it runs out for a hosted location, the next prompt's wait there asks the plugin again for as
-  long as it lasts and ends on its first answer that lists them (1.0.3 W12, R03). Threads the plugin
+  long as it lasts and ends on its first answer that lists them (1.0.3 W12, R03). Only an answer confirms: no
+  answering server, a transport error, a rejected request or a cancellation is unknown (asked again until the bound,
+  then not confirmed), never ready; each probe is cut off at the bound and on cancellation, so a stalled plugin cannot
+  hold it (1.0.3 W14, R11). Threads the plugin
   starts in another location (a `delegate_task` worktree child, a `create_threads` worktree thread) wait the same way
   before their first prompt, through a registry of each location instance's tool view, bounded by 10 s and only while
   the app serves its tools. The tool result says when the other location's instance answered without them, and that
   it could not confirm them when that location never answered; a call stopped during the wait fails with what it
-  created and starts nothing (1.0.3 W12, R01). opencode (2.3.2) loads the plugin module once per location in one
+  created and starts nothing (1.0.3 W12, R01). Each probe of a location instance is itself bounded by the wait's
+  deadline and the Stop, so an instance that never answers ends the wait as unknown, never as ready (1.0.3 W14, R11). opencode (2.3.2) loads the plugin module once per location in one
   JavaScript realm, so module-level state is per location: everything that must span locations (that registry, the
   per-session metadata lock of F08, event de-duplication, cascades in progress, guidance and instruction records, the
   agent-interrupt guard and in-flight interrupts, delegation reservations) lives in one process-wide object on
@@ -124,7 +128,9 @@ run is broader than the caller (orchestration-extras.md). Breadth is what openco
 with no session rules (Move Changes to New Worktree, a scheduled run left at "Project default", and what those start) is
 allowed everything by opencode 2.3.2 and ranks with Full access, as a target and as a caller; BelloCode's opencode
 configuration sets no default rules of its own. Rules that are not a mode's fail closed (broadest as a target, narrowest
-as a caller). Breadth is read from the server's rules (`PermissionBreadth`, `Plugin/src/auto.ts` `ceilingMode`), so a
+as a caller). A mode is recognised only when the rules begin with all of that mode's rules, in Swift and in the plugin
+alike (1.0.3 W14, R10: a single `edit * ask` rule is custom, not Ask); both run the shared vectors in
+`Plugin/test/permission-mode-vectors.json`. Breadth is read from the server's rules (`PermissionBreadth`, `Plugin/src/auto.ts` `ceilingMode`), so a
 mode-less target needs the person's approval like a Full-access one. A delegated child carries its parent's rules, so
 following it up never needs one. opencode 2.3.2 allows an action no rule names, so the Ask and
 Auto-edit rules name both approvals as `ask` (`PermissionModeRules.pluginApprovals`). opencode keeps each thread's
@@ -133,8 +139,11 @@ earlier version wrote up to its mode's current rules (`PermissionModeRules.upgra
 restrictions are kept; saved project grants are not session rules and still apply). Each such thread takes its place in
 the policy chain first, so a send waits for its upgrade. The result is read back up to three times; only a read that
 shows other rules (the write was not applied) makes the thread refuse to send until the mode is chosen again or a
-later rebuild upgrades it. When no read succeeds (the connection dropped after the write), the thread is not blocked,
-since its rules are its mode's, old or new, and the next rebuild settles it (1.0.3 W7, FV06) (1.0.3 W6, `PermissionRulesUpgradeRealBinaryTests`: a thread created with the 1.0.2 Ask rules asks
+later rebuild upgrades it. When no read succeeds after a write that succeeded (the connection dropped after the write),
+the thread is not blocked, since its rules are its mode's, old or new, and the next rebuild settles it (1.0.3 W7, FV06).
+When the write itself failed and no read succeeds, the old rules may still be in force, so the thread refuses to send
+until a read confirms current rules (the next rebuild, which upgrades them again) or the mode is chosen again (1.0.3
+W14, R12) (1.0.3 W6, `PermissionRulesUpgradeRealBinaryTests`: a thread created with the 1.0.2 Ask rules asks
 for `bellocode_other_project` after a relaunch, and a saved "always" for another project still applies). `delegate_task` asserts the native `subagent` permission, and reserves its
 child slot before its first await so concurrent calls never exceed the running-children limit (A17). The slot is held
 for the whole launch, however long the approval or worktree takes, and given back when the call fails or is cancelled;

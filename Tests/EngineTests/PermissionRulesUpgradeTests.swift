@@ -112,6 +112,39 @@ struct PermissionRulesUpgradeConfirmationTests {
         await harness.stop()
     }
 
+    /// R12 (1.0.3 Astra re-verification): the write is refused and then no read of the thread succeeds. Its old rules
+    /// may still be in force, so sending is blocked until a read confirms its rules; the next rebuild upgrades it and
+    /// sending works again.
+    @Test func aRefusedUpgradeThatCannotBeReadBackBlocksSendingUntilConfirmed() async throws {
+        let harness = try await MockHarness.start()
+        let created = try await oldAskThread(harness)
+        let id = SessionID(created.id)
+        let expected = PermissionModeRules.rules(for: .ask, agentRules: [])
+        // The write waits before it is routed; meanwhile it is set to be refused and every read of the thread to fail.
+        await harness.server.injectHTTPFault(HTTPFault(method: "PATCH", pathPrefix: "/api/session/\(created.id)", action: .holdRequest(gate: "patch")))
+        let engine = try makeEngine(harness)
+        await engine.start()
+        try await waitUntil("live") { engine.root.connection == .live }
+        let thread = engine.openThread(id)
+        try await waitUntil("known") { thread.session != nil }
+        await harness.server.injectHTTPFault(.status(500, method: "PATCH", pathPrefix: "/api/session/\(created.id)", count: nil))
+        await harness.server.injectHTTPFault(.status(503, method: "GET", pathPrefix: "/api/session/\(created.id)", count: nil))
+        await harness.server.releaseResponses(gate: "patch")
+        #expect(await waitUntilAsync(timeout: .seconds(15)) { await engine.core.isRulesUpgradeUnconfirmed(id) }, "the read back failed")
+        await harness.server.clearHTTPFaults()
+        #expect(try await harness.client.session(created.id).permissions != expected, "the old rules are still in force")
+        await #expect(throws: (any Error).self, "blocked: the refused upgrade is not confirmed") { _ = try await engine.send("hello", to: id) }
+        // The next rebuild reads the rules, upgrades them and confirms it: sending works again.
+        await harness.server.dropEventStreams()
+        #expect(await waitUntilAsync(timeout: .seconds(15)) { await !engine.core.isRulesUpgradeUnconfirmed(id) })
+        #expect(try await harness.client.session(created.id).permissions == expected)
+        let sent = try await engine.send("hello", to: id)
+        #expect(sent != MessageID(""))
+        thread.close()
+        await engine.stop()
+        await harness.stop()
+    }
+
     @Test func anUpgradeTheServerShowsWasNotAppliedBlocksSendingWithAClearReason() async throws {
         let harness = try await MockHarness.start()
         let created = try await oldAskThread(harness)

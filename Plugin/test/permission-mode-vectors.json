@@ -1,0 +1,314 @@
+{
+  "description": "Permission-mode classification shared by Swift (PermissionModeRules.mode(from:), PermissionCeiling) and the plugin (recognisedMode, ceilingMode): the mode a session's rules begin with, and how it ranks as a caller and as a target. Unknown rules rank narrowest as a caller and broadest as a target; no rules rank as Full access on both sides (1.0.3 W14, R10).",
+  "vectors": [
+    {
+      "name": "Ask",
+      "rules": [
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "shell",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "ask"
+        }
+      ],
+      "mode": "ask",
+      "caller": "ask",
+      "target": "ask"
+    },
+    {
+      "name": "Ask with the plugin approvals and plan's restrictions",
+      "rules": [
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "shell",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "bellocode_other_project",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "bellocode_broader_thread",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "edit",
+          "resource": "~/.opencode/plan/*",
+          "effect": "allow"
+        }
+      ],
+      "mode": "ask",
+      "caller": "ask",
+      "target": "ask"
+    },
+    {
+      "name": "Auto-edit",
+      "rules": [
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "ask"
+        }
+      ],
+      "mode": "autoEdit",
+      "caller": "autoEdit",
+      "target": "autoEdit"
+    },
+    {
+      "name": "Auto",
+      "rules": [
+        {
+          "action": "bellocode_auto",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "ask"
+        }
+      ],
+      "mode": "auto",
+      "caller": "auto",
+      "target": "auto"
+    },
+    {
+      "name": "Full access",
+      "rules": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        }
+      ],
+      "mode": "fullAccess",
+      "caller": "fullAccess",
+      "target": "fullAccess"
+    },
+    {
+      "name": "Full access with plan's restrictions",
+      "rules": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "edit",
+          "resource": "~/.opencode/plan/*",
+          "effect": "allow"
+        }
+      ],
+      "mode": "fullAccess",
+      "caller": "fullAccess",
+      "target": "fullAccess"
+    },
+    {
+      "name": "a single edit-asks rule (R10)",
+      "rules": [
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "ask"
+        }
+      ],
+      "mode": null,
+      "caller": "ask",
+      "target": "fullAccess"
+    },
+    {
+      "name": "Ask's first two rules only",
+      "rules": [
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "shell",
+          "resource": "*",
+          "effect": "ask"
+        }
+      ],
+      "mode": null,
+      "caller": "ask",
+      "target": "fullAccess"
+    },
+    {
+      "name": "a single edit-allows rule",
+      "rules": [
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "allow"
+        }
+      ],
+      "mode": null,
+      "caller": "ask",
+      "target": "fullAccess"
+    },
+    {
+      "name": "the Auto marker alone",
+      "rules": [
+        {
+          "action": "bellocode_auto",
+          "resource": "*",
+          "effect": "ask"
+        }
+      ],
+      "mode": null,
+      "caller": "ask",
+      "target": "fullAccess"
+    },
+    {
+      "name": "the Auto marker after other rules",
+      "rules": [
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "bellocode_auto",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "ask"
+        }
+      ],
+      "mode": null,
+      "caller": "ask",
+      "target": "fullAccess"
+    },
+    {
+      "name": "Ask's rules on a narrower resource",
+      "rules": [
+        {
+          "action": "edit",
+          "resource": "src/*",
+          "effect": "ask"
+        },
+        {
+          "action": "shell",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "ask"
+        }
+      ],
+      "mode": null,
+      "caller": "ask",
+      "target": "fullAccess"
+    },
+    {
+      "name": "Ask's rules in another order",
+      "rules": [
+        {
+          "action": "shell",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "ask"
+        }
+      ],
+      "mode": null,
+      "caller": "ask",
+      "target": "fullAccess"
+    },
+    {
+      "name": "everything allowed on one path",
+      "rules": [
+        {
+          "action": "*",
+          "resource": "src/*",
+          "effect": "allow"
+        }
+      ],
+      "mode": null,
+      "caller": "ask",
+      "target": "fullAccess"
+    },
+    {
+      "name": "a custom deny",
+      "rules": [
+        {
+          "action": "read",
+          "resource": "*",
+          "effect": "deny"
+        }
+      ],
+      "mode": null,
+      "caller": "ask",
+      "target": "fullAccess"
+    },
+    {
+      "name": "no rules (empty)",
+      "rules": [],
+      "mode": null,
+      "caller": "fullAccess",
+      "target": "fullAccess"
+    },
+    {
+      "name": "no rules (absent)",
+      "rules": null,
+      "mode": null,
+      "caller": "fullAccess",
+      "target": "fullAccess"
+    }
+  ]
+}

@@ -62,6 +62,11 @@ struct ThreadAccessTests {
         // FV03: the held wake's transcript note says it was held, not delivered; the other has no such label.
         #expect(await fixture.harness.server.syntheticDescription(containing: "wake-held")?.hasPrefix("Held, not started (it was stopped by") == true)
         #expect(await fixture.harness.server.syntheticDescription(containing: "wake-free") == nil)
+        // R14: the held message records its disposition, so a later check for it recovers it as held, not as a wake.
+        let posted = await fixture.harness.server.syntheticMetadata(containing: "wake-held")
+        #expect(posted?[EngineCore.heldWakeMetadataKey]?.stringValue?.hasPrefix("it was stopped by") == true, "\(String(describing: posted))")
+        #expect(posted?["bellocode"]?["wake"]?.stringValue == "merge_request", "the wake's own metadata is kept")
+        #expect(await fixture.harness.server.syntheticMetadata(containing: "wake-free")?[EngineCore.heldWakeMetadataKey] == nil)
     }
 
     /// The person's Stop holds the app's wakes too: a push result after a stopped run does not restart the thread.
@@ -273,6 +278,32 @@ struct ThreadAccessTests {
         }.first
         #expect(card?.detail.contains("broader permissions") == true, "\(card?.detail ?? "no card")")
         #expect(engine.extras.schedules.task(peerTask.id)?.approval == .pending)
+    }
+
+    /// R09 (1.0.3 Astra re-verification): the card shows the destination's breadth and carries it. The destination is
+    /// widened before the person answers: approving binds the ceiling to what the card showed, not to the new reading.
+    @Test func approvingAScheduleCardBindsTheCeilingToTheBreadthItShowed() async throws {
+        let fixture = try await Fixture.start()
+        defer { Task { await fixture.stop() } }
+        let engine = fixture.engine
+        let ask = try await engine.createThread(in: "/tmp/mock-extras", title: "ask", permissionMode: .ask)
+        let peer = try await engine.createThread(in: "/tmp/mock-extras", title: "peer", permissionMode: .ask)
+        try await waitUntil("graph") { [ask, peer].allSatisfy { engine.orchestration.node($0.id) != nil } }
+        let result = await fixture.call(
+            "schedule_task", ["name": "Into peer", "prompt": "x", "everyMinutes": 60, "destination": .string(peer.id.rawValue)], session: ask.id)
+        #expect(!result.isError, "\(result.text)")
+        let task = try #require(engine.extras.schedules.tasks(inProject: "/tmp/mock-extras").first { $0.destination == .thread(peer.id) })
+        let request = try #require(
+            await engine.core.appRequests().first { request in
+                if case .approval(let approval) = request.kind { approval.subjectID == task.id } else { false }
+            })
+        guard case .approval(let card) = request.kind else { return }
+        #expect(card.runCeiling == .ask)
+        #expect(card.detail.contains("Each run acts with the permissions of thread \(peer.id.rawValue): ask"), "\(card.detail)")
+        try await engine.setPermissionMode(.fullAccess, for: peer.id)
+        try await engine.extras.respond(to: request.id, .approve(always: false))
+        #expect(engine.extras.schedules.task(task.id)?.approval == .approved)
+        #expect(engine.extras.schedules.task(task.id)?.approvedCeiling == .ask, "bound to the breadth the card showed")
     }
 
     /// Run-now of a task whose destination is a broader or mode-less thread is refused; into a thread no broader, it runs.
