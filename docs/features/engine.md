@@ -69,8 +69,14 @@ fail (A16): thread state and projects are one row each, and once more than 256 a
 waiting they become one snapshot of the open app requests (`replaceAllAppRequests`), so answered requests do not pile up.
 The open set is bounded at admission (1.0.3): at most 128 open app requests (`EngineCore.openAppRequestLimit`); a new
 card past that is refused and the agent's tool call says why (nothing is shown or done), while replacing an open card is
-always accepted. 128 is below the 256 threshold, so a snapshot always leaves room and compaction runs at most once per
-128 changes, never on every change. Streamed text is persisted when a block
+always accepted. A card is admitted together with the payload its answer acts on (`ExtrasHub.admitCard`: a pending
+GitLab write, push, secret command or service restart is kept, and an older one past its own cap let go, only once the
+card is shown), so a refused card changes nothing accepted earlier; a babysit request for several merge requests takes
+back the cards it raised when a later one is refused. A scheduled task whose card is refused still waits for approval
+(Settings), the tool says no card could be shown, and the card is raised as soon as an open request is answered
+(`EngineCore.appRequestSlotSignals`). A visual whose network card is refused is reported as shown without those
+resources (1.0.3 R6). 128 is below the 256 threshold, so a snapshot always leaves room and compaction runs at most once
+per 128 changes, never on every change. Streamed text is persisted when a block
 ends, on eviction from the 2,048-message memory cache, and at `stop()` (which retries a failing write three times).
 
 ## Sync and coalescing rules

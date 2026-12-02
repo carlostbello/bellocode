@@ -95,17 +95,16 @@ extension ExtrasHub {
         if caller.permissionMode == .fullAccess, !force, isProtected == false, isDefault == false {
             return ClientMCPResult(text: try await executeGitPush(pending))
         }
-        if pendingGitPushes.count >= Self.maxPendingGitPushes, let oldest = pendingGitPushes.keys.sorted().first { pendingGitPushes[oldest] = nil }
         let subject = AppRequest.makeID("gps")
-        pendingGitPushes[subject] = pending
         let title = force ? "Force push \(plan.branch) (rewrites origin/\(plan.branch))" : "Push \(plan.branch) to origin"
-        try await core.putAppRequest(
+        try await admitCard(
             AppRequest(
                 id: AppRequest.makeID("gps"), sessionID: caller.sessionID,
                 kind: .approval(AppApproval(
                     action: force ? .gitForcePush : .gitPush, title: title, detail: detail, scope: plan.remoteURL, subjectID: subject, allowsAlways: false,
                     digest: digest)),
-                received: .now))
+                received: .now),
+            subject: subject, payload: pending, in: \.pendingGitPushes, limit: Self.maxPendingGitPushes)
         return ClientMCPResult(text: "Asked the user to approve this push (a card shows the remote, branch and commits). Nothing was pushed yet. You are woken with the result; end your turn now.")
     }
 
