@@ -295,6 +295,21 @@ final class RightPanelViewController: NSViewController {
         view.needsLayout = true
     }
 
+    /// The selected tab's view for region cycling (F6): its surface's preferred view, else its first view that takes
+    /// focus (NEON-06).
+    var focusView: NSView? {
+        guard let id = selectedID, let controller = built[id], controller.view.superview != nil else { return nil }
+        if let preferred = (controller as? any FocusableSurface)?.preferredFocusView { return preferred }
+        return Self.firstFocusable(in: controller.view)
+    }
+
+    private static func firstFocusable(in view: NSView) -> NSView? {
+        guard !view.isHidden else { return nil }
+        if view.acceptsFirstResponder { return view }
+        for subview in view.subviews { if let found = firstFocusable(in: subview) { return found } }
+        return nil
+    }
+
     /// Shows a tab by ID (creating its view controller once).
     func select(_ id: String) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }

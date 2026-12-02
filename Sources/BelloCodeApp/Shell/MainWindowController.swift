@@ -749,21 +749,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
     }
 
-    /// F6 / ⇧F6: sidebar → transcript → requests (when any are pending) → composer (regions that exist and are
-    /// visible).
+    /// F6 / ⇧F6: sidebar → transcript → requests (when any are pending) → composer → terminal drawer → right panel
+    /// (regions that exist and are visible). A region that refuses focus is skipped.
     func cycleFocus(forward: Bool) {
         guard let window else { return }
-        var regions: [NSView] = []
-        if !split.sidebarItem.isCollapsed { regions.append(sidebar.outlineView) }
-        if let transcript = container.transcriptFocusView { regions.append(transcript) }
-        if let requests = container.requestFocusView { regions.append(requests) }
-        if let composer = container.composerFocusView { regions.append(composer) }
-        if !split.contentSplit.drawerItem.isCollapsed, let terminal = terminals?.drawerFocusView { regions.append(terminal) }
+        // Each region: the view that holds it (to find where focus is) and the view that takes focus.
+        var regions: [(area: NSView, focus: NSView)] = []
+        func add(_ view: NSView?, in area: NSView? = nil) { if let view { regions.append((area ?? view, view)) } }
+        if !split.sidebarItem.isCollapsed { add(sidebar.outlineView) }
+        add(container.transcriptFocusView)
+        add(container.requestFocusView)
+        add(container.composerFocusView)
+        if !split.contentSplit.drawerItem.isCollapsed { add(terminals?.drawerFocusView) }
+        if !split.panelItem.isCollapsed, rightPanel.isViewLoaded { add(rightPanel.focusView, in: rightPanel.view) }
         guard !regions.isEmpty else { return }
         let responder = window.firstResponder as? NSView
-        let current = regions.firstIndex { region in responder.map { $0 === region || $0.isDescendant(of: region) } ?? false }
-        let next = current.map { (forward ? $0 + 1 : $0 - 1 + regions.count) % regions.count } ?? 0
-        window.makeFirstResponder(regions[next])
+        let current = regions.firstIndex { region in responder.map { $0 === region.area || $0.isDescendant(of: region.area) } ?? false }
+        let count = regions.count
+        let start = current.map { forward ? $0 + 1 : $0 - 1 + count } ?? 0
+        for step in 0..<count {
+            let next = (start + (forward ? step : count - step)) % count
+            if next != current, window.makeFirstResponder(regions[next].focus) { return }
+        }
     }
 
     private func presentAddProjectPanel() {

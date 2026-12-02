@@ -32,6 +32,39 @@ import Testing
         #expect(ShellCommand.revertHunk.shortcut.key.isEmpty && ShellCommand.revertTurn.shortcut.key.isEmpty, "reverting is never one keystroke")
     }
 
+    /// NEON-06: F6 / ⇧F6 reach the open right panel and leave it again.
+    @Test func regionCyclingIncludesTheRightPanel() async throws {
+        let shell = try await IntegratedShellTests.Shell.start()
+        defer { Task { await shell.stop() } }
+        let controller = shell.controller
+        let driver = shell.driver
+        let threads = shell.threads
+        try #require(!threads.isEmpty)
+        let patch = PatchFile(
+            oldPath: "a.swift", newPath: "a.swift", hunks: LineDiff.hunks(old: ["print(1)"], new: ["print(2)"], context: 100)
+        ).render()
+        await shell.server.setTurnDiff(sessionID: threads[0].rawValue, files: [MockVCSRepository.fileDiff("a.swift", patch: patch)])
+        #expect(await driver.select(.thread(threads[0])))
+        driver.settle()
+        driver.perform(.showChanges)
+        driver.settle()
+        #expect(!controller.split.panelItem.isCollapsed)
+        let panel = controller.rightPanel.view
+        func inPanel() -> Bool { (controller.window?.firstResponder as? NSView)?.isDescendant(of: panel) == true }
+        let composer = try #require(controller.container.composerFocusView)
+        controller.window?.makeFirstResponder(composer)
+        var reached = false
+        for _ in 0..<8 where !reached {
+            controller.cycleFocus(forward: true)
+            reached = inPanel()
+        }
+        #expect(reached, "F6 moves focus into the right panel")
+        controller.cycleFocus(forward: true)
+        #expect(!inPanel(), "and F6 leaves it")
+        controller.cycleFocus(forward: false)
+        #expect(inPanel(), "⇧F6 goes back into it")
+    }
+
     @Test func changesTabFollowsTheThreadAndCommentsReachTheComposer() async throws {
         let shell = try await IntegratedShellTests.Shell.start()
         defer { Task { await shell.stop() } }
