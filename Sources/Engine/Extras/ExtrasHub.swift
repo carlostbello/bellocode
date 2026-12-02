@@ -328,7 +328,7 @@ public final class ExtrasHub {
         if let enabled = arguments["enabled"]?.boolValue { task.enabled = enabled }
         let caution = try await checkCeiling(task, caller)
         // An agent's change never keeps the approval: a changed definition (or turning it back on) waits for the user.
-        let waits = try await schedules.update(task, consent: false)
+        let waits = try await schedules.update(task, consent: false, editor: caller.sessionID)
         let updated = schedules.task(task.id) ?? task
         if waits {
             await raiseScheduleCard(updated, requestedBy: caller.sessionID, caution: caution)

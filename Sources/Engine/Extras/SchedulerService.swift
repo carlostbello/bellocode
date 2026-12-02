@@ -298,18 +298,19 @@ public final class SchedulerService {
     ///
     /// `consent`: the user made the change (Settings), so an approved task stays approved with its new definition. An
     /// agent's change (`consent: false`) that alters the definition, or turns the task back on, puts it back to
-    /// pending: it does not run until the user approves the new definition. Returns true when it now waits.
+    /// pending: it does not run until the user approves the new definition. Returns true when it now waits. `editor`:
+    /// the agent thread making the change (recorded as `editedBy`, R05).
     @discardableResult
-    public func update(_ edited: ScheduledTask, consent: Bool = true) async throws -> Bool {
+    public func update(_ edited: ScheduledTask, consent: Bool = true, editor: SessionID? = nil) async throws -> Bool {
         if let problem = edited.rule.problem { throw ExtrasError(problem) }
         // The person's edit approves the task as it is now, at the run's breadth now (V08).
         let ceiling = consent ? await currentCeiling(edited) : nil
-        let waits = try await mutatingThrowing { try await apply(edited, consent: consent, ceiling: ceiling) }
+        let waits = try await mutatingThrowing { try await apply(edited, consent: consent, ceiling: ceiling, editor: editor) }
         reschedule()
         return waits
     }
 
-    private func apply(_ edited: ScheduledTask, consent: Bool, ceiling: PermissionMode?) async throws -> Bool {
+    private func apply(_ edited: ScheduledTask, consent: Bool, ceiling: PermissionMode?, editor: SessionID?) async throws -> Bool {
         guard let old = task(edited.id) else { throw ExtrasError("No scheduled task \(edited.id).") }
         var task = edited
         // The schedule's own bookkeeping is the scheduler's, never an editor's copy of it: an edit based on a copy taken
@@ -323,6 +324,8 @@ public final class SchedulerService {
         task.pendingDispatch = old.pendingDispatch
         task.approvedCeiling = old.approvedCeiling
         task.refusedOccurrence = old.refusedOccurrence
+        // Who last changed it is the scheduler's record too; an agent other than the creator is recorded (R05).
+        if let editor, editor != old.createdBy { task.editedBy = editor } else { task.editedBy = old.editedBy }
         if consent {
             if task.approval == .approved {
                 task.approved = task.definition
@@ -573,24 +576,37 @@ public final class SchedulerService {
         }
     }
 
-    /// The ceiling an agent-created task gets when it is approved now: the broader of its creator's mode (what the
-    /// creator could do itself, the creation-time check) and the run's breadth (what the person accepted). nil for the
+    /// The ceiling an agent-created task gets when it is approved now: the broader of the asking agents' mode (what they
+    /// could do themselves, the creation-time check) and the run's breadth (what the person accepted). nil for the
     /// person's own tasks.
     private func currentCeiling(_ task: ScheduledTask) async -> PermissionMode? {
-        guard let creator = task.createdBy, let permissionBreadth else { return nil }
-        let creatorRank = PermissionCeiling.callerRank(await permissionBreadth(creator))
+        guard let agents = await agentsRank(task) else { return nil }
         let runRank = PermissionCeiling.targetRank(await runBreadth(task))
-        return PermissionCeiling.order[max(creatorRank, runRank)]
+        return PermissionCeiling.order[max(agents.rank, runRank)]
+    }
+
+    /// The mode of the agents behind an agent-created task: its creator's, or (R05) the narrower of its creator's and
+    /// the agent's that last changed it, so an edit by a narrower agent is not approved at its creator's breadth. Read
+    /// now; unknown counts as Ask. nil: the person's own task, or no server.
+    private func agentsRank(_ task: ScheduledTask) async -> (rank: Int, text: String)? {
+        guard let creator = task.createdBy, let permissionBreadth else { return nil }
+        let own = await permissionBreadth(creator)
+        var result = (rank: PermissionCeiling.callerRank(own), text: "the thread that created it (\(own?.label ?? "unknown"))")
+        if let editor = task.editedBy {
+            let edited = await permissionBreadth(editor)
+            let rank = PermissionCeiling.callerRank(edited)
+            if rank < result.rank { result = (rank, "the thread that last changed it (\(edited?.label ?? "unknown"))") }
+        }
+        return result
     }
 
     /// The ceiling a timed run of an agent-created task is held to: the one approved for it, or (a task approved before
-    /// the ceiling was recorded) its creator's current mode, failing closed when that is unknown. nil: no ceiling (the
+    /// the ceiling was recorded) its agents' current mode (`agentsRank`), failing closed when that is unknown. nil: no ceiling (the
     /// person's own task, or no server).
     private func ceiling(_ task: ScheduledTask) async -> (rank: Int, text: String)? {
-        guard let creator = task.createdBy, let permissionBreadth else { return nil }
+        guard task.createdBy != nil, permissionBreadth != nil else { return nil }
         if let ceiling = task.approvedCeiling { return (PermissionCeiling.rank(ceiling), "the \(ceiling.rawValue) approved for it") }
-        let own = await permissionBreadth(creator)
-        return (PermissionCeiling.callerRank(own), "the thread that created it (\(own?.label ?? "unknown"))")
+        return await agentsRank(task)
     }
 
     /// Why a timed run of an agent-created task may not be sent: it is now broader than its approved ceiling. nil: it

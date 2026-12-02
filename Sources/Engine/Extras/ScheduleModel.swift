@@ -139,6 +139,8 @@ public struct ScheduledTask: Hashable, Sendable, Codable, Identifiable {
     public var catchUp: Bool
     /// The agent thread that created it (nil: the user).
     public var createdBy: SessionID?
+    /// The agent thread that last changed it, when not its creator (R05). Its ceiling is the narrower of the two's.
+    public var editedBy: SessionID?
     public var created: Date
     public var updated: Date
     /// Interval anchor (creation or last rule edit).
