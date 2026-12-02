@@ -68,6 +68,13 @@ public final class TerminalPaneView: TerminalView {
         pane?.showFind(useSelection: false)
     }
 
+    // The app's Edit ▸ Find items (⌘F, ⌘G, ⇧⌘G, ⌘E) send these selectors down the responder chain (rule 14), as the
+    // transcript, diff and browser answer them; a focused terminal answers them with its own find bar.
+    @objc public func findInTranscript(_ sender: Any?) { pane?.showFind(useSelection: false) }
+    @objc public func findNextInTranscript(_ sender: Any?) { pane?.findAgain(forward: true) }
+    @objc public func findPreviousInTranscript(_ sender: Any?) { pane?.findAgain(forward: false) }
+    @objc public func useSelectionForTranscriptFind(_ sender: Any?) { pane?.showFind(useSelection: true) }
+
     // MARK: Actions (responder chain)
 
     @objc public func sendTerminalSelectionToComposer(_ sender: Any?) { pane?.sendSelectionToComposer() }
@@ -78,6 +85,8 @@ public final class TerminalPaneView: TerminalView {
         case #selector(sendTerminalSelectionToComposer(_:)): return !(getSelection() ?? "").isEmpty
         case #selector(clearTerminal(_:)): return true
         case #selector(performTextFinderAction(_:)), #selector(performFindPanelAction(_:)): return true
+        case #selector(findInTranscript(_:)), #selector(findNextInTranscript(_:)), #selector(findPreviousInTranscript(_:)): return pane != nil
+        case #selector(useSelectionForTranscriptFind(_:)): return pane != nil && !(getSelection() ?? "").isEmpty
         default: return super.validateUserInterfaceItem(item)
         }
     }
