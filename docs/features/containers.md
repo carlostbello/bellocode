@@ -234,7 +234,11 @@ one (`ExecHelperConfig.resolve`); a deeper root still wins (a project inside the
 or with a custom worktree parent `<parent>/<name>-<hash>` (1.0.3 W10: never the parent itself, which several projects
 may share). Worktrees earlier versions made beside other projects' (directly in a custom parent, or in the old shared
 `~/.bellocode/worktrees/<name>`) are mounted one by one, only those whose `.git` file points into this project's
-`.git/worktrees/<id>` and back (`WorkspacePreferences.ownWorktrees`); they keep working with no migration. The shared
+`.git/worktrees/<id>` and back (`WorkspacePreferences.ownWorktrees`); they keep working with no migration, and the
+cleanup policy still removes them when clean and merged (1.0.3 W12, R07: `cleanupVerdict` accepts a worktree directly in
+an earlier folder when it is the project's own). Those folders are listed off the main actor
+(`EnvironmentService.refreshEarlierWorktrees`), before each helper-configuration write, container start and command, and
+when a lookup finds a project's folders changed; location lookups read the last listing. The shared
 workspace mounts the same folders. Every project's saved worktree folder is read at launch before the environment
 service starts or the helper's configuration is written (`GitService.loadSavedPreferences`), so no container is ever
 created with the default folder in place of a saved one.
