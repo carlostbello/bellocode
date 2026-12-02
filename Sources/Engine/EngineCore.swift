@@ -153,6 +153,8 @@ actor EngineCore {
         var duplicatesDropped = 0
         /// Events fully reduced and committed (after `events`, which counts receipt).
         var eventsApplied = 0
+        /// Threads whose stored permission rules were brought up to their mode's current rules.
+        var rulesUpgraded = 0
     }
 
     private(set) var statistics = Statistics()
@@ -841,6 +843,7 @@ actor EngineCore {
                 guard generation == syncGeneration, !Task.isCancelled else { return }
                 try await reconcile(snapshot, generation: generation)
                 guard generation == syncGeneration, !Task.isCancelled else { return }
+                upgradeOutdatedRules(snapshot.sessions)
                 resyncRetryAttempt = 0
                 setSyncGaps(snapshot.gaps)
                 setConnection(.live)
@@ -1541,6 +1544,10 @@ actor EngineCore {
     /// Runs before a new turn's prompt is delivered (not for queued follow-ups): the engine captures a checkpoint.
     var turnWillStart: (@Sendable (SessionID, MessageID, String) async -> Void)?
     func setTurnWillStart(_ hook: (@Sendable (SessionID, MessageID, String) async -> Void)?) { turnWillStart = hook }
+    /// Runs before a new turn (a prompt or command to an idle thread) is delivered, with the thread's location: the
+    /// engine waits, bounded, until opencode has the app tools there, so a first step in a new location has them.
+    var locationWillStart: (@Sendable (String) async -> Void)?
+    func setLocationWillStart(_ hook: (@Sendable (String) async -> Void)?) { locationWillStart = hook }
 
     func sendPrompt(
         _ sessionID: SessionID, text: String, attachments: PromptAttachments = .none, delivery: PromptDelivery?
@@ -1586,6 +1593,7 @@ actor EngineCore {
         do { try await store.saveOutbox(entry) } catch {
             EngineSignposts.log.error("outbox write failed: \(String(describing: type(of: error)), privacy: .public)")
         }
+        if !busy, let locationWillStart { await locationWillStart(session.directory) }
         // Git parity: a checkpoint of the working tree before the turn starts (rewind "Revert Files Too").
         if !busy, let turnWillStart { await turnWillStart(sessionID, id, session.directory) }
         switch await deliver(request, id: id, sessionID: sessionID) {
@@ -1850,6 +1858,7 @@ actor EngineCore {
             agents: attachments.agents.map { .init(name: $0.name, mention: $0.mention.map(Mapping.promptMention)) },
             skills: attachments.skills.map { .init(id: $0.id, mention: $0.mention.map(Mapping.promptMention)) },
             delivery: busy ? InboxDelivery(rawValue: (delivery ?? .queue).rawValue) : nil)
+        if !busy, let locationWillStart { await locationWillStart(session.directory) }
         try await call { try await $0.runCommand(sessionID: sessionID.rawValue, body) }
     }
 
@@ -2064,18 +2073,70 @@ actor EngineCore {
         }
     }
 
-    /// Runs one policy transition for the session after any earlier one has finished. Sends wait for it too.
-    private func withPolicyTransition<T: Sendable>(_ sessionID: SessionID, _ body: () async throws -> T) async throws -> T {
+    /// One policy transition's place in its session's chain: sends and later transitions wait until it is left.
+    private struct PolicyGate: Sendable {
+        let sessionID: SessionID
+        let previous: Task<Void, Never>?
+        let marker: Task<Void, Never>
+        let open: AsyncStream<Void>.Continuation
+    }
+
+    /// Takes the next place in the session's policy chain at once (before any suspension).
+    private func enterPolicyTransition(_ sessionID: SessionID) -> PolicyGate {
         let previous = policyChains[sessionID]
         let (gate, open) = AsyncStream<Void>.makeStream()
         let marker = Task { for await _ in gate {} }
         policyChains[sessionID] = marker
-        defer {
-            open.finish()
-            if policyChains[sessionID] == marker { policyChains[sessionID] = nil }
-        }
-        await previous?.value
+        return PolicyGate(sessionID: sessionID, previous: previous, marker: marker, open: open)
+    }
+
+    private func leavePolicyTransition(_ gate: PolicyGate) {
+        gate.open.finish()
+        if policyChains[gate.sessionID] == gate.marker { policyChains[gate.sessionID] = nil }
+    }
+
+    /// Runs one policy transition for the session after any earlier one has finished. Sends wait for it too.
+    private func withPolicyTransition<T: Sendable>(_ sessionID: SessionID, _ body: () async throws -> T) async throws -> T {
+        let gate = enterPolicyTransition(sessionID)
+        defer { leavePolicyTransition(gate) }
+        await gate.previous?.value
         return try await body()
+    }
+
+    /// Threads whose stored rules an earlier BelloCode wrote get their mode's current rules after every rebuild (launch,
+    /// reconnect, server restart; `PermissionModeRules.upgraded`). The chosen mode and the agent's restrictions are kept,
+    /// and saved project grants ("always") are separate from session rules, so they still apply. Every such thread takes
+    /// its place in the policy chain before this returns, so a send waits for its upgrade; one the server does not
+    /// confirm blocks sending (S2) until a later rebuild upgrades it or the person chooses the mode again.
+    private func upgradeOutdatedRules(_ sessions: [SessionInfo]) {
+        let outdated = sessions.filter { $0.permissions.map { PermissionModeRules.upgraded($0) != nil } ?? false }
+        guard !outdated.isEmpty else { return }
+        let gates = outdated.map { enterPolicyTransition(SessionID($0.id)) }
+        spawn { core in
+            for gate in gates { await core.upgradeRules(gate) }
+        }
+    }
+
+    /// Rewrites one thread's rules to its mode's current ones, reading them back first (the person may have changed the
+    /// mode meanwhile) and confirming the result.
+    private func upgradeRules(_ gate: PolicyGate) async {
+        defer { leavePolicyTransition(gate) }
+        await gate.previous?.value
+        guard !Task.isCancelled else { return }
+        let id = gate.sessionID
+        do {
+            let dto = try await call { try await $0.session(id.rawValue) }
+            guard let rules = dto.permissions, let upgraded = PermissionModeRules.upgraded(rules) else { return }
+            try await call { try await $0.updateSession(id.rawValue, SessionUpdateRequest(permissions: upgraded)) }
+            try await confirmPolicy(id, expectedAgent: nil, expectedRules: upgraded)
+            statistics.rulesUpgraded += 1
+        } catch EngineError.notFound {
+            return
+        } catch {
+            guard !Task.isCancelled else { return }
+            policyUncertain.insert(id)
+            EngineSignposts.log.error("permission rules upgrade failed: \(EngineError.logSummary(error), privacy: .public)")
+        }
     }
 
     /// Policy-transition gates open now (tests).

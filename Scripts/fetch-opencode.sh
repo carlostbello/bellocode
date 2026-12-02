@@ -11,7 +11,8 @@
 # pin and its binary SHA-256 matches the recorded one. Verified archives are cached in
 # ~/Library/Caches/BelloCode/downloads so parallel checkouts download once. Each run downloads into a file of its own
 # there and renames it to the shared name only once verified, so concurrent cold checkouts never share a partial
-# download. Safe to run repeatedly.
+# download. Temporary files carry the run's process ID in their name; a run removes those an earlier run left when it
+# was killed (only names this script makes, only when that process is gone). Safe to run repeatedly.
 
 set -euo pipefail
 
@@ -29,13 +30,41 @@ case "${1:-}" in
   *) echo "usage: $0 [--local]" >&2; exit 2 ;;
 esac
 
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+TMP="${TMPDIR:-/tmp}"
+TMP="${TMP%/}"
 
 say() { echo "fetch-opencode: $*"; }
 warn() { echo "fetch-opencode: warning: $*" >&2; }
 die() { echo "fetch-opencode: error: $*" >&2; exit 1; }
 sha256() { shasum -a 256 "$1" | awk '{print $1}'; }
+
+# Removes what an earlier run left behind when it was killed: the entries of directory $1 whose whole name matches the
+# extended regular expression $2, whose first group is the process ID of the run that made it, when that process no
+# longer exists. $3 is "file" or "dir": the kind removed (never a symbolic link). Nothing else is touched.
+remove_stale() { # directory pattern kind
+  local dir="$1" pattern="$2" kind="$3" path name pid
+  [[ -d "$dir" ]] || return 0
+  for path in "$dir"/* "$dir"/.*; do
+    name="${path##*/}"
+    [[ "$name" =~ $pattern ]] || continue
+    pid="${BASH_REMATCH[1]}"
+    [[ "$pid" != "$$" ]] || continue
+    ps -p "$pid" > /dev/null 2>&1 && continue
+    [[ -L "$path" ]] && continue
+    if [[ "$kind" == "dir" && -d "$path" ]]; then
+      rm -rf "$path"
+    elif [[ "$kind" == "file" && -f "$path" ]]; then
+      rm -f "$path"
+    fi
+  done
+}
+remove_stale "$CACHE" '^\.opencode-[0-9A-Za-z._-]+\.([0-9]+)\.[0-9A-Za-z]{6}$' file
+remove_stale "$CACHE" '^\.ripgrep-[0-9A-Za-z._-]+\.([0-9]+)\.[0-9A-Za-z]{6}$' file
+remove_stale "$TMP" '^bellocode-fetch\.([0-9]+)\.[0-9A-Za-z]{6}$' dir
+remove_stale "$DEST" '^opencode\.partial\.([0-9]+)$' file
+
+WORK="$(mktemp -d "$TMP/bellocode-fetch.$$.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
 
 case "$(uname -m)" in
   arm64) PLATFORM="darwin-arm64" ;;
@@ -57,9 +86,9 @@ binary_ok() {
 
 install_binary() { # source
   mkdir -p "$DEST"
-  cp -f "$1" "$BIN.partial"
-  chmod 755 "$BIN.partial"
-  mv -f "$BIN.partial" "$BIN"
+  cp -f "$1" "$BIN.partial.$$"
+  chmod 755 "$BIN.partial.$$"
+  mv -f "$BIN.partial.$$" "$BIN"
 }
 
 fetch_release() {
@@ -73,7 +102,7 @@ fetch_release() {
     # A download file of this run's own in the cache folder (other checkouts may be fetching at the same time):
     # verified, then renamed into place in one step, so the shared name only ever holds a complete, verified archive.
     local partial got
-    partial="$(mktemp "$CACHE/.opencode-$VERSION-$PLATFORM.XXXXXX")" || return 1
+    partial="$(mktemp "$CACHE/.opencode-$VERSION-$PLATFORM.$$.XXXXXX")" || return 1
     curl -fL --retry 3 --connect-timeout 20 --progress-bar -o "$partial" "$url" || { rm -f "$partial"; return 1; }
     got="$(sha256 "$partial")"
     if [[ "$got" != "$ARCHIVE_SHA" ]]; then
@@ -142,7 +171,7 @@ fetch_ripgrep() {
   if [[ ! -f "$archive" || "$(sha256 "$archive")" != "$RG_SHA" ]]; then
     # Same as the opencode archive: a private download file, verified before it takes the shared name.
     local partial got
-    partial="$(mktemp "$CACHE/.$name.XXXXXX")" || return 1
+    partial="$(mktemp "$CACHE/.$name.$$.XXXXXX")" || return 1
     curl -fsSL --retry 2 -o "$partial" "https://github.com/BurntSushi/ripgrep/releases/download/$RG_VERSION/$name.tar.gz" \
       || { rm -f "$partial"; return 1; }
     got="$(sha256 "$partial")"
@@ -153,8 +182,8 @@ fetch_ripgrep() {
     fi
     mv -f "$partial" "$archive"
   fi
-  local work
-  work="$(mktemp -d)"
+  local work="$WORK/ripgrep"
+  rm -rf "$work" && mkdir -p "$work"
   tar -xzf "$archive" -C "$work" "$name/rg" "$name/COPYING" "$name/LICENSE-MIT" "$name/UNLICENSE" || { rm -rf "$work"; return 1; }
   [[ "$(sha256 "$work/$name/rg")" == "$RG_BINARY_SHA" ]] || { warn "rg in the archive does not match the pinned binary SHA-256"; rm -rf "$work"; return 1; }
   mkdir -p "$(dirname "$RG_DEST")" "$RG_LICENCES"

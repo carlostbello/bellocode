@@ -69,6 +69,84 @@ struct AppToolHostingTests {
     }
 }
 
+/// W6: a thread's first step in a location the app has not hosted yet (a new worktree) could start before opencode had
+/// the app tools there, as hosting follows the thread's creation asynchronously. The first prompt now waits, bounded and
+/// shown on the thread, until opencode has listed the tools in its location.
+@Suite("First prompt and app tools", .serialized, .timeLimit(.minutes(3)))
+@MainActor
+struct FirstPromptAppToolsTests {
+    struct Fixture {
+        let root: URL
+        let project: String
+        let worktree: String
+        let harness: MockHarness
+        let engine: Engine
+
+        func stop() async {
+            await harness.server.clearHTTPFaults()
+            await engine.stop()
+            await harness.stop()
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    func start() async throws -> Fixture {
+        let root = FileManager.default.temporaryDirectory.appending(path: "bellocode-first-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let project = root.appending(path: "project", directoryHint: .isDirectory).path
+        let worktree = root.appending(path: "project-wt", directoryHint: .isDirectory).path
+        for directory in [project, worktree] { try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true) }
+        let harness = try await MockHarness.start(.empty(directory: project))
+        let engine = try makeEngine(harness)
+        await engine.start()
+        try await waitUntil("live") { engine.root.connection == .live }
+        await engine.addProject(directory: project)
+        try await waitUntil("project hosted") { engine.orchestration.hasAppTools(in: project) }
+        // From here opencode's client-MCP sockets are held at the door: the new location cannot get its tools yet.
+        await harness.server.injectHTTPFault(
+            HTTPFault(pathPrefix: "/api/experimental/client-mcp", action: .holdRequest(gate: "client-mcp"), count: nil))
+        return Fixture(root: root, project: project, worktree: worktree, harness: harness, engine: engine)
+    }
+
+    @Test func theFirstPromptInANewLocationWaitsForTheAppTools() async throws {
+        let fixture = try await start()
+        let engine = fixture.engine
+        let session = try await engine.createThread(in: fixture.worktree, title: "new worktree")
+        let thread = engine.openThread(session.id)
+        try await waitUntil("known") { thread.session != nil }
+        let send = Task { await thread.send("hello") }
+        try await waitUntil("waiting for the tools") { thread.isWaitingForAppTools }
+        #expect(await fixture.harness.server.promptBodies().isEmpty, "nothing is delivered before the tools are there")
+        await fixture.harness.server.clearHTTPFaults()
+        await fixture.harness.server.releaseResponses(gate: "client-mcp")
+        let id = await send.value
+        #expect(id != nil, "\(String(describing: thread.lastError))")
+        #expect(engine.orchestration.hasAppTools(in: fixture.worktree), "the tools were listed before the prompt went")
+        #expect(!thread.isWaitingForAppTools)
+        #expect(await fixture.harness.server.promptBodies().count == 1)
+        thread.close()
+        await fixture.stop()
+    }
+
+    @Test func aPromptIsSentAfterTheBoundedWait() async throws {
+        let fixture = try await start()
+        let engine = fixture.engine
+        engine.orchestration.appToolsWait = .milliseconds(200)
+        let session = try await engine.createThread(in: fixture.worktree, title: "tools never come")
+        let thread = engine.openThread(session.id)
+        try await waitUntil("known") { thread.session != nil }
+        let id = await thread.send("hello")
+        #expect(id != nil, "\(String(describing: thread.lastError))")
+        #expect(!thread.isWaitingForAppTools)
+        #expect(await fixture.harness.server.promptBodies().count == 1, "the prompt goes without the tools after the wait")
+        // A later prompt in the project folder, whose tools are there, does not wait.
+        let other = try await engine.createThread(in: fixture.project, title: "project")
+        #expect(engine.orchestration.hasAppTools(in: fixture.project))
+        #expect(try await engine.send("again", to: other.id) != MessageID(""))
+        thread.close()
+        await fixture.stop()
+    }
+}
+
 /// F01 on the pinned opencode with the bundled plugin, no model prompt: a git worktree thread and the ninth project see
 /// the app's tools in their own location (`bellocode.info` → `appTools`), as the project root does. HOME and XDG live in
 /// a temporary directory; the server is stopped before the test returns.

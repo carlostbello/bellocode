@@ -219,6 +219,12 @@ public final class ThreadModel: Identifiable {
     /// The user asked to stop and the server has not confirmed yet.
     public var isStopping: Bool { status?.status == .stopping }
 
+    /// A first prompt here waits until opencode has BelloCode's tools in this thread's folder (a new worktree).
+    public var isWaitingForAppTools: Bool {
+        guard let directory = session?.directory, let engine else { return false }
+        return engine.orchestration.isAwaitingTools(in: directory)
+    }
+
     /// What Return does in the composer: send now when idle, queue (or steer) while running.
     public var sendMode: PromptDelivery? { isRunning ? .queue : nil }
 

@@ -66,6 +66,8 @@ public actor BrowserAttachment {
     private var running: [String: Task<Void, Never>] = [:]
     /// Requests the person (or our deadline) cancelled: these are answered with a failure; server cancels are not.
     private var locallyCancelled: Set<String> = []
+    /// Requests whose command was retrieved and is being performed (a local cancel stops these at once).
+    private var performing: Set<String> = []
     private var outboxTail: Task<Void, Never>?
     private var stateInFlight = false
     private var stateDirty = false
@@ -179,6 +181,7 @@ public actor BrowserAttachment {
         attachTask?.cancel()
         for task in running.values { task.cancel() }
         running.removeAll()
+        performing.removeAll()
         resumeAttachedWaiters(false)
         observer(.ended(outcome))
     }
@@ -219,11 +222,13 @@ public actor BrowserAttachment {
 
     // MARK: Commands
 
-    /// Cancels a running request on our side (the person pressed Stop). It is answered with `cancelled`.
+    /// Cancels a running request on our side (the person pressed Stop). It is answered with `cancelled`. A command not
+    /// retrieved yet is not interrupted mid-retrieval (that would end the request without an answer, and the agent would
+    /// wait for the server's timeout): it is answered `cancelled` once retrieved, without being performed.
     public func cancel(requestID: String) {
         guard let task = running[requestID] else { return }
         locallyCancelled.insert(requestID)
-        task.cancel()
+        if performing.contains(requestID) { task.cancel() }
     }
 
     /// Cancels every running request on our side.
@@ -258,6 +263,7 @@ public actor BrowserAttachment {
             }
             guard let self else { return }
             let operation = command.type
+            guard await self.beginPerforming(requestID, operation: operation) else { return }
             self.observer(.commandStarted(requestID: requestID, operation: operation))
             let outcome = await Self.withDeadline(deadlineFor(command), operation: operation) { await perform(command) }
             await self.settle(requestID, operation: operation, outcome: outcome)
@@ -285,12 +291,24 @@ public actor BrowserAttachment {
         }
     }
 
+    /// Marks a retrieved command as being performed, or answers it `cancelled` if it was cancelled locally meanwhile.
+    private func beginPerforming(_ requestID: String, operation: String) -> Bool {
+        guard end == nil, running[requestID] != nil else { return false }
+        if locallyCancelled.contains(requestID) {
+            settle(requestID, operation: operation, outcome: .failure(BrowserFailure(.cancelled, "browser.\(operation) was cancelled.")))
+            return false
+        }
+        performing.insert(requestID)
+        return true
+    }
+
     private func settle(_ requestID: String, operation: String, outcome: BrowserOutcome) {
         let cancelledHere = locallyCancelled.remove(requestID) != nil
         let task = running[requestID]
         if task?.isCancelled == true, !cancelledHere {
             // The server cancelled (its timeout, or the agent's turn was interrupted): it already settled the request.
             running[requestID] = nil
+            performing.remove(requestID)
             note("command \(requestID.prefix(8)) cancelled by server")
             observer(.commandCancelled(requestID: requestID))
             return
@@ -304,12 +322,14 @@ public actor BrowserAttachment {
 
     private func completed(_ requestID: String, note line: String) {
         running[requestID] = nil
+        performing.remove(requestID)
         locallyCancelled.remove(requestID)
         note(line)
     }
 
     private func reply(_ requestID: String, _ outcome: BrowserOutcome, operation: String) {
         running[requestID] = nil
+        performing.remove(requestID)
         let outcome = Self.bounded(outcome, operation: operation)
         var fields = identity
         fields["requestID"] = .string(requestID)

@@ -41,7 +41,7 @@ Since the spike: screenshots of background tabs work (parking window); suspended
 - The agent sees only shared tabs: tabs it opened (marked ✦) and tabs the person shares (person icon). Private tabs
   (lock) are never published, saved or shareable. Unpublished tabs are unknown to the server; the host checks again.
 - A real click or key in a tab the agent drove in the last 8 s pauses the agent there (`user_control`; reading still
-  works) until Resume. Stop cancels running commands (`cancelled`); Take Over = Stop + pause. A bar names the running
+  works) until Resume. Stop cancels running commands (`cancelled`; a command still being retrieved is answered `cancelled` once retrieved and is not performed, 1.0.3 W6); Take Over = Stop + pause. A bar names the running
   action; the agent cursor and an element outline show clicks. User input is told apart by an app event monitor that
   ignores the agent's synthesized events.
 - Agent control can be turned off per thread (footer switch, Browser menu): detaches at once, removes the guidance.

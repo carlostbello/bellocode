@@ -68,9 +68,14 @@ struct ProjectMCPTests {
 /// opencode's MCP endpoints, scripted: servers per location, and DELETEs that fail (server kept) while `failing` > 0.
 final class FakeMCPTransport: HTTPTransport {
     struct State {
-        var servers: [String: String] = [:]  // name → status
+        /// location → name → status.
+        var locations: [String: [String: String]] = [:]
+        /// location → name → the registered config's working directory.
+        var cwds: [String: [String: String]] = [:]
         var failing = 0
         var deletes = 0
+        /// Every location's servers merged (name → status).
+        var servers: [String: String] { locations.values.reduce(into: [:]) { $0.merge($1) { first, _ in first } } }
     }
 
     let state = Mutex(State())
@@ -89,16 +94,21 @@ final class FakeMCPTransport: HTTPTransport {
         defer { changed.yield() }
         let path = request.url?.path ?? ""
         let method = request.httpMethod ?? "GET"
+        let location = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems?
+            .first { $0.name == "location[directory]" }?.value ?? ""
         var status = 200
         var body = "{}"
         state.withLock { state in
             if method == "GET", path == "/api/mcp" {
-                let data = state.servers.sorted { $0.key < $1.key }.map { #"{"name":"\#($0.key)","status":{"status":"\#($0.value)"}}"# }
-                body = #"{"location":{"directory":"/p"},"data":[\#(data.joined(separator: ","))]}"#
+                let servers = state.locations[location] ?? [:]
+                let data = servers.sorted { $0.key < $1.key }.map { #"{"name":"\#($0.key)","status":{"status":"\#($0.value)"}}"# }
+                body = #"{"location":{"directory":"\#(location)"},"data":[\#(data.joined(separator: ","))]}"#
             } else if path.hasPrefix("/api/experimental/mcp/") {
                 let name = String(path.dropFirst("/api/experimental/mcp/".count))
                 if method == "PUT" {
-                    state.servers[name] = "connected"
+                    state.locations[location, default: [:]][name] = "connected"
+                    let config = request.httpBody.flatMap { try? JSONValue.parse($0) }?["config"]
+                    state.cwds[location, default: [:]][name] = config?["cwd"]?.stringValue ?? ""
                 } else if method == "DELETE" {
                     state.deletes += 1
                     if state.failing > 0 {
@@ -106,7 +116,8 @@ final class FakeMCPTransport: HTTPTransport {
                         status = 500
                         body = #"{"message":"busy"}"#
                     } else {
-                        state.servers[name] = nil
+                        state.locations[location]?[name] = nil
+                        state.cwds[location]?[name] = nil
                     }
                 }
             }
@@ -116,61 +127,124 @@ final class FakeMCPTransport: HTTPTransport {
     }
 }
 
-/// R30: turning a server off keeps it "removing" until opencode confirms it is gone; failed removals are retried.
+/// A project service with a fake runtime and the scripted MCP endpoints, and a barrier wait on the transport's progress.
 @MainActor
-@Suite("Project MCP server removal", .timeLimit(.minutes(1)))
-struct ProjectMCPRemovalTests {
-    @Test func aRefusedRemovalStaysPendingAndIsRetriedUntilOpencodeConfirms() async throws {
-        let start = ContinuousClock.now
-        let base = NSTemporaryDirectory() + "bc-mcprm-\(UUID().uuidString.prefix(8))"
-        let project = base + "/project"
+struct MCPServiceFixture {
+    let base: String
+    let project: String
+    let service: EnvironmentService
+    let transport = FakeMCPTransport()
+    let deadline: ContinuousClock.Instant
+    private let watchdog: Task<Void, Never>
+
+    init() async throws {
+        deadline = ContinuousClock.now + .seconds(45)
+        base = NSTemporaryDirectory() + "bc-mcp-\(UUID().uuidString.prefix(8))"
+        project = base + "/project"
         try FileManager.default.createDirectory(atPath: project, withIntermediateDirectories: true)
         let runtime = FakeWorkspaceRuntime()
         runtime.state.withLock { $0.images = ["own:1"] }
         let configuration = ContainerConfiguration(
             helperURL: URL(filePath: "/Applications/BelloCode.app/Contents/Helpers/bellocode-exec"),
             execConfigURL: URL(filePath: base + "/exec.json"), opencodeDataDirectory: nil, runtime: runtime, registryVault: InMemorySecretVault())
-        let service = EnvironmentService(configuration: configuration, store: try ProjectionStore(location: .inMemory))
+        service = EnvironmentService(configuration: configuration, store: try ProjectionStore(location: .inMemory))
+        let base = self.base
         service.worktreeParent = { directory in base + "/worktrees/" + (directory as NSString).lastPathComponent }
-        let transport = FakeMCPTransport()
         let connection = ServerConnection(baseURL: URL(string: "http://127.0.0.1:4096")!, credentials: ServerCredentials(password: "p"))
+        let transport = self.transport
         service.isolationContext = IsolationCheck.Context(client: { OpenCodeClient(connection: connection, transport: transport) },
                                                           helperPath: "/Applications/BelloCode.app/Contents/Helpers/bellocode-exec", terminalEnvironment: [:])
         service.mcpRemovalRetryDelay = { _ in .milliseconds(50) }
-        await service.start()
-        defer { service.stop() }
-        var settings = ProjectEnvironmentSettings(image: "own:1", executionMode: .projectContainer)
-        settings.mcpServers = [MCPServerSetting(name: "tools", command: ["node", "mcp.js"])]
-        await service.update(project, settings: settings)
-        let model = service.environment(for: project)
-        // Barrier waits (no wall-clock polling): the condition is re-checked whenever the transport answers a request or
-        // a model property it read changes. A watchdog well inside the suite's limit turns a hang into a failure.
-        var wakeups = transport.changes.makeAsyncIterator()
-        let deadline = start + .seconds(45)
-        let watchdog = Task { [transport] in
+        // A watchdog well inside the suite's limit turns a hang into a failure.
+        let deadline = self.deadline
+        watchdog = Task { [transport] in
             try? await Task.sleep(until: deadline, clock: .continuous)
             transport.poke()
         }
-        defer { watchdog.cancel() }
-        func waitFor(_ condition: @escaping @MainActor () -> Bool) async -> Bool {
-            while true {
-                if withObservationTracking({ condition() }, onChange: { [transport] in transport.poke() }) { return true }
-                if ContinuousClock.now >= deadline { return false }
-                _ = await wakeups.next(isolation: #isolation)
-            }
+        await service.start()
+    }
+
+    func stop() {
+        watchdog.cancel()
+        service.stop()
+        try? FileManager.default.removeItem(atPath: base)
+    }
+
+    /// Barrier wait (no wall-clock polling): the condition is re-checked whenever the transport answers a request or a
+    /// model property it read changes.
+    func waitFor(_ condition: @escaping @MainActor () -> Bool) async -> Bool {
+        var wakeups = transport.changes.makeAsyncIterator()
+        while true {
+            if withObservationTracking({ condition() }, onChange: { [transport] in transport.poke() }) { return true }
+            if ContinuousClock.now >= deadline { return false }
+            _ = await wakeups.next(isolation: #isolation)
         }
+    }
+
+    /// Saves one enabled project server and waits until it is connected at the project folder.
+    func startServer(named name: String = "tools") async throws -> ProjectEnvironmentSettings {
+        var settings = ProjectEnvironmentSettings(image: "own:1", executionMode: .projectContainer)
+        settings.mcpServers = [MCPServerSetting(name: name, command: ["node", "mcp.js"])]
+        await service.update(project, settings: settings)
         // activate() is a no-op until the runtime is known to be ready (detected in the background after start).
         #expect(await waitFor { service.runtime?.isReady == true }, "\(String(describing: service.runtime))")
         service.activate(project)
-        #expect(await waitFor { transport.state.withLock { $0.servers["tools"] } == "connected" }, "\(model.phase)")
+        let project = self.project
+        #expect(await waitFor { transport.state.withLock { $0.locations[project]?[name] } == "connected" })
+        return settings
+    }
+}
+
+/// W6 (F01's second half): opencode attaches a runtime MCP server to one location, so a project's servers are
+/// registered at the worktree locations its threads run in too (the app tools' ranking and limit), run there in the
+/// project's container, and removed from a location the app stops serving.
+@MainActor
+@Suite("Project MCP servers in worktrees", .timeLimit(.minutes(1)))
+struct ProjectMCPWorktreeTests {
+    @Test func projectServersFollowTheProjectsThreadLocations() async throws {
+        let fixture = try await MCPServiceFixture()
+        defer { fixture.stop() }
+        let service = fixture.service
+        let transport = fixture.transport
+        _ = try await fixture.startServer()
+        let worktree = fixture.base + "/worktrees/project/feature"
+        let elsewhere = fixture.base + "/unrelated"
+        service.setThreadLocations([worktree, fixture.project, elsewhere])
+        #expect(await fixture.waitFor { transport.state.withLock { $0.locations[worktree]?["tools"] } == "connected" },
+                "the worktree location has the project's server")
+        let cwd = transport.state.withLock { $0.cwds[worktree]?["tools"] }
+        #expect(cwd == worktree, "it runs in the worktree folder")
+        #expect(transport.state.withLock { $0.locations[elsewhere] } == nil, "a folder of no project gets nothing")
+        #expect(service.registeredMCPNames(worktree) == ["tools"])
+
+        // The location is no longer served (the thread was archived, or more active locations took its place).
+        service.setThreadLocations([fixture.project])
+        #expect(await fixture.waitFor { transport.state.withLock { $0.locations[worktree]?["tools"] } == nil }, "removed there")
+        #expect(transport.state.withLock { $0.locations[fixture.project]?["tools"] } == "connected", "kept at the project folder")
+        #expect(service.environment(for: fixture.project).mcpPendingRemoval.isEmpty)
+    }
+}
+
+/// R30: turning a server off keeps it "removing" until opencode confirms it is gone; failed removals are retried.
+@MainActor
+@Suite("Project MCP server removal", .timeLimit(.minutes(1)))
+struct ProjectMCPRemovalTests {
+    @Test func aRefusedRemovalStaysPendingAndIsRetriedUntilOpencodeConfirms() async throws {
+        let fixture = try await MCPServiceFixture()
+        defer { fixture.stop() }
+        let service = fixture.service
+        let transport = fixture.transport
+        let project = fixture.project
+        var settings = try await fixture.startServer()
+        let model = service.environment(for: project)
 
         // opencode refuses the first two removals: the server stays listed, BelloCode keeps it pending and retries.
         transport.state.withLock { $0.failing = 2 }
         settings.mcpServers[0].enabled = false
         await service.update(project, settings: settings)
-        #expect(await waitFor { model.mcpPendingRemoval.contains("tools") }, "shown as removing while opencode still lists it")
-        #expect(await waitFor { transport.state.withLock { $0.servers["tools"] } == nil }, "retried until removed")
-        #expect(await waitFor { model.mcpPendingRemoval.isEmpty }, "cleared only once opencode confirms")
+        #expect(await fixture.waitFor { model.mcpPendingRemoval.contains("tools") }, "shown as removing while opencode still lists it")
+        #expect(await fixture.waitFor { transport.state.withLock { $0.servers["tools"] } == nil }, "retried until removed")
+        #expect(await fixture.waitFor { model.mcpPendingRemoval.isEmpty }, "cleared only once opencode confirms")
         #expect(transport.state.withLock { $0.deletes } >= 3)
         #expect(!service.registeredMCPNames(project).contains("tools"))
     }

@@ -51,9 +51,14 @@ Agents panel; the app mounts it as the "Agents" right-panel tab and adds the hea
   changes and when a thread appears in, moves to or starts in a location without the tools; thread folders that no longer
   exist are skipped. Hosts are replaced when the server connection changes (a supervised restart has a new port and
   password); v1.0.1 NF01, `AppToolHostingTests`, `AppToolHostingRealBinaryTests` (a git worktree thread and a ninth
-  project each see all 39 app tools on 2.3.2), `OrchestrationRealBinaryTests`. A thread's very first step in a brand-new
-  location can start before its host has connected (not measured); later steps have the tools. Project MCP servers
-  (containers.md) still register for project roots only.
+  project each see all 39 app tools on 2.3.2), `OrchestrationRealBinaryTests`. Hosting follows a thread's creation
+  asynchronously, so a prompt sent at once could start a first step in a brand-new location (a new worktree) before
+  opencode had the tools there. A new turn (prompt or command to an idle thread) in a location whose tools opencode has
+  not listed yet now waits for that listing, at most 10 s: the location is ranked with the running ones meanwhile, the
+  message shows as sending and the composer's hint reads "Connecting BelloCode tools…"; after the bound it is sent
+  without them (a degraded step, never a lost prompt). Folders that would not be hosted (a thread folder that does not
+  exist) do not wait (1.0.3 W6, `FirstPromptAppToolsTests`). Project MCP servers follow the same locations
+  (containers.md).
 
 ## Lifecycle, verified on 2.3.0 (10 prompts on `opencode/big-pickle`)
 - Wake once: a child created via `parentID` (plugin or API) posts exactly one `<subagent … state="completed">` report and
@@ -90,8 +95,13 @@ would show another project's threads (`thread_search` searches the caller's proj
 (`bellocode_broader_thread`, never saved: the plugin's evaluate hook turns any allow into ask, and Auto always escalates
 it). `bellocode_app_queue` refuses to steer a broader thread's queue, and `run_scheduled_task_now` refuses a task whose
 run is broader than the caller (orchestration-extras.md). opencode 2.3.2 allows an action no rule names, so the Ask and
-Auto-edit rules name both approvals as `ask` (`PermissionModeRules.pluginApprovals`; threads keep the rules they were
-created with until their mode is set again). `delegate_task` asserts the native `subagent` permission, and reserves its
+Auto-edit rules name both approvals as `ask` (`PermissionModeRules.pluginApprovals`). opencode keeps each thread's
+rules, so after every rebuild (launch, reconnect, server restart) the engine brings a thread whose stored rules an
+earlier version wrote up to its mode's current rules (`PermissionModeRules.upgraded`: the mode and the agent's
+restrictions are kept; saved project grants are not session rules and still apply). Each such thread takes its place in
+the policy chain first, so a send waits for its upgrade, and one the server does not confirm refuses to send until the
+mode is chosen again (1.0.3 W6, `PermissionRulesUpgradeRealBinaryTests`: a thread created with the 1.0.2 Ask rules asks
+for `bellocode_other_project` after a relaunch, and a saved "always" for another project still applies). `delegate_task` asserts the native `subagent` permission, and reserves its
 child slot before its first await so concurrent calls never exceed the running-children limit (A17). App tools: same
 project only.
 

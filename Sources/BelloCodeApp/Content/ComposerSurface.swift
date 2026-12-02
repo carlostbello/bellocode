@@ -135,7 +135,9 @@ final class ComposerSurfaceController: NSViewController, ComposerSurface {
         if composer.configuration.sendKey != sendKey { composer.configuration.sendKey = sendKey }
         let style = AppStyle.composer(hero: context.isDraft)
         if composer.style.font != style.font { composer.style = style }
-        contextLine.hint = Self.sendHint(sendKey: sendKey, running: context.thread?.isRunning ?? false)
+        // A first prompt in a new folder (a worktree) waits until BelloCode's tools are there (bounded; W6).
+        contextLine.hint = context.thread?.isWaitingForAppTools == true
+            ? "Connecting BelloCode tools…" : Self.sendHint(sendKey: sendKey, running: context.thread?.isRunning ?? false)
     }
 
     /// The strip's trailing hint: what Return does now (UX rule 5: queue and steer are distinct and labelled).

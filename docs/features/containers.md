@@ -70,9 +70,12 @@ Isolated.
 opencode spawns a local server's `command` on the Mac, so BelloCode never gives it one that runs there. **Project
 servers** (Project Settings ▸ Environment ▸ MCP servers: a command run *in the container*, non-secret variables) are
 registered per location (`PUT /api/experimental/mcp/{name}?location[directory]=…`; 2.3.0: that location only, connects
-at once) as `bellocode-exec --stdio --project <dir> -- <command>`: a non-TTY exec whose wrapper gives it the real stdin,
+at once): the project folder and the project's thread locations (worktrees and subfolders) that the app tools are hosted
+for, with the same ranking and limit (orchestration.md; 1.0.3 W6). A location no longer served has BelloCode's servers
+removed (confirmed as below). Each is `bellocode-exec --stdio --project <dir> -- <command>` with the location as
+working directory (the helper runs it there when the project's container mounts that folder, as it does worktrees): a non-TTY exec whose wrapper gives it the real stdin,
 records its process group, passes TERM/INT/HUP on; bytes unchanged, one 64 KiB chunk in flight, EOF and exit code kept.
-One sync per location at a time (requests coalesce; each registration is recorded as made, so removals are never
+One sync per project at a time, location by location (requests coalesce; each registration is recorded as made, so removals are never
 lost; a removal counts only once opencode's list no longer has the server: until then the row shows Removing…, it stays
 recorded and the sync is retried with backoff): when the container is ready, after a reconnect, on every change. Relayed execs do not keep a container awake.
 
@@ -80,7 +83,7 @@ recorded and the sync is retried with backoff): when the container is ready, aft
 
 Registered for each project in use (a thread or new-thread draft of it is shown: the window marks the project in use
 when it builds the view's context, or, for a thread shown before its session has loaded, as soon as the session
-arrives; v1.0.1 NF03), per location; Project Settings ▸ Environment turns all
+arrives; v1.0.1 NF03), per location (the project folder and its served thread locations, as project servers); Project Settings ▸ Environment turns all
 or single ones off; a project server of the same name wins. List in `mcp.global`; secret values only in the Keychain
 (`app.bellocode.mcp`, `<id>/header|env/<name>`), read at registration, sent only in opencode's runtime registration (never
 a file, the store, the helper configuration or a log; the editor shows "Saved in Keychain"; missing: not registered).
@@ -287,7 +290,7 @@ Undo. Not exercised: VoiceOver walk-through, two windows, Reduce Motion (nothing
 
 ## Known gaps
 
-MCP servers register for project roots, not worktrees. Isolated-config edits apply at the next launch. Service images
+Isolated-config edits apply at the next launch. Service images
 keep their user and default capabilities. Shared image containers need `/bin/sh`; stack relays need a relay tool in the
 endpoint image; stack builds get certificates only where the Dockerfile copies `bellocode-ca`; PAC proxies are not
 read; a selection change reaches opencode at its next start. Narrow thread headers can overlap (pre-existing).
