@@ -158,6 +158,34 @@ struct FirstPromptAppToolsTests {
         await fixture.stop()
     }
 
+    /// R03: opencode listed the tools while the location's plugin was still activating, and the confirmation ran out.
+    /// No later listing comes, so the next prompt's wait asks the plugin again and ends as soon as it lists them, instead
+    /// of waiting out its limit and sending without them.
+    @Test func aConfirmationThatRanOutIsAskedAgainByTheNextWait() async throws {
+        let fixture = try await start()
+        let engine = fixture.engine
+        engine.orchestration.appToolsConfirmLimit = .milliseconds(200)
+        engine.orchestration.appToolsWait = .seconds(20)
+        let session = try await engine.createThread(in: fixture.worktree, title: "new worktree")
+        let thread = engine.openThread(session.id)
+        try await waitUntil("known") { thread.session != nil }
+        let listings = engine.orchestration.appToolListings
+        await fixture.harness.server.setOrchestrationPlugin(false)
+        await fixture.harness.server.clearHTTPFaults()
+        await fixture.harness.server.releaseResponses(gate: "client-mcp")
+        try await waitUntil("opencode listed the tools and the confirmation ran out", timeout: .seconds(20)) {
+            engine.orchestration.appToolListings > listings && !engine.orchestration.isConfirmingTools(in: fixture.worktree)
+        }
+        #expect(!engine.orchestration.hasAppTools(in: fixture.worktree))
+        await fixture.harness.server.setOrchestrationPlugin(true)
+        let id = await thread.send("hello")
+        #expect(id != nil, "\(String(describing: thread.lastError))")
+        #expect(engine.orchestration.hasAppTools(in: fixture.worktree), "the wait confirmed the tools before the prompt went")
+        #expect(await fixture.harness.server.promptBodies().count == 1)
+        thread.close()
+        await fixture.stop()
+    }
+
     @Test func aPromptIsSentAfterTheBoundedWait() async throws {
         let fixture = try await start()
         let engine = fixture.engine
