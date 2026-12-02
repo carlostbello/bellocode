@@ -224,25 +224,38 @@ public struct ExecHelperConfig: Codable, Sendable, Equatable {
     }
 
     /// The workspace whose root containing `path` is the longest; two different workspaces at that length are
-    /// ambiguous, and so is a longest root that is conflicted (another project's folder contains it, R3).
+    /// ambiguous, and so is a path inside a conflicted root (another project's folder contains it, R3) unless a
+    /// workspace root deeper than that conflicted root contains it (a project opened inside it owns it explicitly).
+    /// The conflicted roots are checked on their own, not only among the workspace roots: the shared workspace's
+    /// roots omit folders a code root already covers, so a conflicted worktree root there is never a workspace root
+    /// and the containing project's shorter root would otherwise win (B2).
     /// `resolvingRoots`: compare with each root's resolved form (the root itself is returned).
     private func match(_ path: String, resolvingRoots: Bool) -> Match {
         let conflicted = Set((conflictedRoots ?? []).map { ($0 as NSString).standardizingPath })
+        func contains(_ root: String) -> (Bool, Int) {
+            let compared = resolvingRoots ? (root as NSString).resolvingSymlinksInPath : root
+            return (path == compared || path.hasPrefix(compared.hasSuffix("/") ? compared : compared + "/"), compared.count)
+        }
+        let deepestConflict = conflicted.compactMap { root -> Int? in
+            let (inside, length) = contains(root)
+            return inside ? length : nil
+        }.max()
         var best: [(workspace: Workspace, root: String)] = []
         var length = -1
         for workspace in workspaces {
             for root in workspace.roots {
-                let compared = resolvingRoots ? (root as NSString).resolvingSymlinksInPath : root
-                guard path == compared || path.hasPrefix(compared.hasSuffix("/") ? compared : compared + "/") else { continue }
-                if compared.count > length {
-                    length = compared.count
+                let (inside, rootLength) = contains(root)
+                guard inside else { continue }
+                if rootLength > length {
+                    length = rootLength
                     best = [(workspace, root)]
-                } else if compared.count == length, !best.contains(where: { $0.workspace == workspace }) {
+                } else if rootLength == length, !best.contains(where: { $0.workspace == workspace }) {
                     best.append((workspace, root))
                 }
             }
         }
         if best.contains(where: { conflicted.contains(($0.root as NSString).standardizingPath) }) { return .ambiguous }
+        if let deepestConflict, deepestConflict >= length { return .ambiguous }
         switch best.count {
         case 0: return .none
         case 1: return .one(best[0].workspace, root: best[0].root)

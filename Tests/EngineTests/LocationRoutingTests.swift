@@ -148,6 +148,122 @@ struct ConflictingWorktreeClaimTests {
         #expect(config.resolve(directory: other + "/src")?.workspace.roots.first == other)
         #expect(service.project(containing: project)?.directory == project)
         #expect(config.resolve(directory: project)?.workspace.roots.first == project)
+        // B2: the real helper, from the configuration the service installs, refuses a command there.
+        await service.writeConfigNow()
+        let run = try ExecHelperRun(config: fixture.base + "/exec.json", directory: checkout)
+        #expect(run.status == 126 && run.stderr.contains("more than one project"), "\(run.status) \(run.stderr)")
+        #expect(!run.ran)
+    }
+}
+
+/// 1.0.3 B2 (Astra V09/R3 follow-up): project A uses the shared workspace and its custom worktree folder is inside
+/// project B, which has its own project container; both are under the code root. The shared workspace's mounts omit A's
+/// worktree folder (the code root covers it), so the helper used to see only B's project root around A's checkout and
+/// ran commands there in B's container while the app refused the checkout. The helper now refuses any path inside a
+/// conflicted root unless a deeper root claims it: a project opened inside that folder keeps its own container.
+@MainActor
+@Suite("Conflicting worktree claims in mixed execution modes", .serialized, .timeLimit(.minutes(3)))
+struct MixedModeConflictTests {
+    @Test func aSharedProjectsWorktreeInsideAProjectContainerProjectIsRefusedByAppAndHelper() async throws {
+        // A scratch folder whose path is already canonical, as a person's code root is (the temporary folders are under
+        // `/var` → `/private/var`, spelled differently by the code roots and the workspace roots), and that code roots
+        // accept (not in ~/Library). Removed at the end.
+        let base = NSHomeDirectory() + "/.bellocode-test-b2-\(UUID().uuidString.prefix(8))"
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        let codeRoot = base + "/Repos", projectA = codeRoot + "/a", projectB = codeRoot + "/b"
+        let nested = projectB + "/wt", deeper = nested + "/own"
+        for path in [projectA, projectB + "/src", deeper] { try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true) }
+        let runtime = FakeWorkspaceRuntime()
+        runtime.state.withLock { $0.images = ["default:1", "own:1"] }
+        let configuration = ContainerConfiguration(
+            helperURL: URL(filePath: "/Applications/BelloCode.app/Contents/Helpers/bellocode-exec"),
+            execConfigURL: URL(filePath: base + "/exec.json"), opencodeDataDirectory: nil, runtime: runtime, registryVault: InMemorySecretVault())
+        let store = try ProjectionStore(location: .inMemory)
+        try await store.setPreference(EnvironmentDefaults.preferenceKey, EnvironmentDefaults(defaultImage: "default:1"))
+        let service = EnvironmentService(configuration: configuration, store: store)
+        service.worktreeParent = { $0 == projectA ? nested : base + "/elsewhere/" + ($0 as NSString).lastPathComponent }
+        await service.start()
+        defer { service.stop() }
+        await service.setCodeRoots([codeRoot])
+        let runner = GitRunner(environment: TempRepo.testRunner.environment, writableRoots: [base])
+        func git(_ arguments: String..., in directory: String) async throws {
+            _ = try await runner.run(arguments, in: directory)
+        }
+        for repository in [projectA, projectB] {
+            try Data("x\n".utf8).write(to: URL(filePath: repository + "/README.md"))
+            try await git("init", "-q", "-b", "main", in: repository)
+            try await git("add", "-A", in: repository)
+            try await git("commit", "-q", "-m", "initial", in: repository)
+        }
+        let checkout = nested + "/feature"
+        try await git("worktree", "add", "-q", "-b", "feature", checkout, in: projectA)
+        let items = [projectA, projectB, deeper].map { ProjectItem(entry: ProjectEntry(directory: $0, sortOrder: 0, added: .now), project: nil) }
+        service.projectsChanged(items)
+        var own = ProjectEnvironmentSettings(image: "own:1")
+        own.executionMode = .projectContainer
+        await service.update(projectB, settings: own)
+        await service.update(deeper, settings: own)
+        #expect(service.mode(forDirectory: projectA) == .sharedWorkspace)
+        #expect(service.mode(forDirectory: projectB) == .projectContainer)
+        #expect(service.mode(forDirectory: deeper) == .projectContainer)
+        #expect(service.codeRootsValidation.roots == [codeRoot])
+
+        // The app refuses the checkout.
+        #expect(service.project(containing: checkout) == nil)
+        guard case .ambiguous = service.owner(of: checkout + "/README.md") else {
+            Issue.record("two projects claim the checkout: refused, never B's by folder")
+            return
+        }
+        // The installed configuration: A's worktree folder is conflicted but is no workspace root (the code root covers
+        // it in the shared workspace), so B's project root is the deepest workspace root around the checkout.
+        await service.writeConfigNow()
+        let config = try JSONDecoder().decode(ExecHelperConfig.self, from: Data(contentsOf: URL(filePath: base + "/exec.json")))
+        #expect(config.runtimeBlocked == nil)
+        #expect(config.conflictedRoots == [nested])
+        #expect(!config.workspaces.contains { $0.roots.contains(nested) }, "the shared workspace omits the covered folder")
+        #expect(config.resolve(directory: checkout) == nil, "not B's container")
+        #expect(config.resolve(directory: checkout + "/src") == nil)
+        #expect(config.isAmbiguous(directory: checkout))
+        let run = try ExecHelperRun(config: base + "/exec.json", directory: checkout)
+        #expect(run.status == 126 && run.stderr.contains("more than one project"), "\(run.status) \(run.stderr)")
+        #expect(!run.ran, "nothing ran in B's container")
+
+        // Explicitly deeper ownership is kept: a project opened inside that folder owns it in the app and the helper.
+        #expect(service.project(containing: deeper + "/x")?.directory == deeper)
+        #expect(config.resolve(directory: deeper + "/x")?.workspace.container == WorkspaceSpec.containerName(for: deeper))
+        // Everything else routes as before.
+        #expect(service.project(containing: projectB + "/src")?.directory == projectB)
+        #expect(config.resolve(directory: projectB + "/src")?.workspace.container == WorkspaceSpec.containerName(for: projectB))
+        #expect(config.resolve(directory: projectA)?.workspace.container == WorkspaceSpec.sharedContainerName)
+    }
+}
+
+/// Runs the built `bellocode-exec` once in `directory` with an installed configuration (its requirement beside it): a
+/// command that would create a marker file. Fails the test when the helper is not built.
+struct ExecHelperRun {
+    let status: Int32
+    let stderr: String
+    let ran: Bool
+
+    init(config: String, directory: String) throws {
+        let helper = try #require(HostGitIsolationTests.helper, "bellocode-exec is not built")
+        let marker = NSTemporaryDirectory() + "bc-exec-ran-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: marker) }
+        let process = Process()
+        process.standardInput = FileHandle.nullDevice
+        process.executableURL = URL(filePath: helper)
+        process.arguments = ["-c", "touch \(marker)"]
+        process.currentDirectoryURL = URL(filePath: directory)
+        process.environment = ["BELLOCODE_EXEC_CONFIG": config, "PATH": "/usr/bin:/bin"]
+        let pipe = Pipe()
+        process.standardError = pipe
+        process.standardOutput = FileHandle.nullDevice
+        try process.run()
+        let output = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        status = process.terminationStatus
+        stderr = String(decoding: output, as: UTF8.self)
+        ran = FileManager.default.fileExists(atPath: marker)
     }
 }
 

@@ -232,7 +232,11 @@ one (`ExecHelperConfig.resolve`); a deeper root still wins (a project inside the
 worktree root of one project inside another project's folder (a custom worktree parent placed in another project) is
 claimed by both: a location whose deepest root is such a root belongs to neither, in the app and in the helper, which
 the app's configuration tells which roots these are (`conflictedRoots`), so the two never pick different projects for
-one folder (1.0.3 R3).
+one folder (1.0.3 R3). The helper checks every conflicted root on its own, not only among the workspace roots it
+matched: the shared workspace's roots omit a folder a code root already covers, so a shared project's worktree folder
+inside a project-container project is no workspace root there, and the other project's shorter root would otherwise
+win. Any path inside a conflicted root is refused unless a workspace root deeper than it contains the path (a project
+opened inside that folder keeps it), in every execution mode (1.0.3 B2).
 
 **Worktree mounts.** A project's container mounts its own worktree folder whole: `~/.bellocode/worktrees/<name>-<hash>`,
 or with a custom worktree parent `<parent>/<name>-<hash>` (1.0.3 W10: never the parent itself, which several projects
