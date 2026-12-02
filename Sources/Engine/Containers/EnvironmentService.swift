@@ -230,6 +230,8 @@ public final class EnvironmentService {
     /// Global MCP servers (Settings ▸ MCP Servers) and what BelloCode knows of each.
     public internal(set) var globalMCP = GlobalMCPList()
     public internal(set) var globalMCPStates: [String: GlobalMCPState] = [:]
+    /// The last change to `globalMCP` queued: changes run one at a time, each on the list the previous left (A11).
+    @ObservationIgnored var globalMCPTurn: Task<Void, Never>?
     /// Image servers from `docker run` entries of the isolated configuration files (`cfg-<name>`).
     @ObservationIgnored var configImageServers: [ImageMCPSpec] = []
     /// Projects whose threads were shown (global servers are registered for them) and those stopped when idle.
