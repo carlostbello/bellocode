@@ -167,9 +167,14 @@ struct MixedModeConflictTests {
     @Test func aSharedProjectsWorktreeInsideAProjectContainerProjectIsRefusedByAppAndHelper() async throws {
         // A scratch folder whose path is already canonical, as a person's code root is (the temporary folders are under
         // `/var` → `/private/var`, spelled differently by the code roots and the workspace roots), and that code roots
-        // accept (not in ~/Library). Removed at the end.
+        // accept (not in ~/Library). Removed at the end, after the service's last configuration write; the helper's
+        // configuration and the other projects' worktree folders are in the temporary folder.
         let base = NSHomeDirectory() + "/.bellocode-test-b2-\(UUID().uuidString.prefix(8))"
-        defer { try? FileManager.default.removeItem(atPath: base) }
+        let scratch = NSTemporaryDirectory() + "bc-b2-\(UUID().uuidString.prefix(8))"
+        defer {
+            try? FileManager.default.removeItem(atPath: scratch)
+            try? FileManager.default.removeItem(atPath: base)
+        }
         let codeRoot = base + "/Repos", projectA = codeRoot + "/a", projectB = codeRoot + "/b"
         let nested = projectB + "/wt", deeper = nested + "/own"
         for path in [projectA, projectB + "/src", deeper] { try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true) }
@@ -177,13 +182,28 @@ struct MixedModeConflictTests {
         runtime.state.withLock { $0.images = ["default:1", "own:1"] }
         let configuration = ContainerConfiguration(
             helperURL: URL(filePath: "/Applications/BelloCode.app/Contents/Helpers/bellocode-exec"),
-            execConfigURL: URL(filePath: base + "/exec.json"), opencodeDataDirectory: nil, runtime: runtime, registryVault: InMemorySecretVault())
+            execConfigURL: URL(filePath: scratch + "/exec.json"), opencodeDataDirectory: nil, runtime: runtime, registryVault: InMemorySecretVault())
         let store = try ProjectionStore(location: .inMemory)
         try await store.setPreference(EnvironmentDefaults.preferenceKey, EnvironmentDefaults(defaultImage: "default:1"))
         let service = EnvironmentService(configuration: configuration, store: store)
-        service.worktreeParent = { $0 == projectA ? nested : base + "/elsewhere/" + ($0 as NSString).lastPathComponent }
+        service.worktreeParent = { $0 == projectA ? nested : scratch + "/elsewhere/" + ($0 as NSString).lastPathComponent }
         await service.start()
-        defer { service.stop() }
+        var failure: (any Error)?
+        do {
+            try await checkMixedModes(service, base: base, scratch: scratch)
+        } catch {
+            failure = error
+        }
+        service.stop()
+        await service.lastConfigWrite?.value
+        try? FileManager.default.removeItem(atPath: base)
+        #expect(!FileManager.default.fileExists(atPath: base), "nothing is left in the home folder")
+        if let failure { throw failure }
+    }
+
+    private func checkMixedModes(_ service: EnvironmentService, base: String, scratch: String) async throws {
+        let codeRoot = base + "/Repos", projectA = codeRoot + "/a", projectB = codeRoot + "/b"
+        let nested = projectB + "/wt", deeper = nested + "/own"
         await service.setCodeRoots([codeRoot])
         let runner = GitRunner(environment: TempRepo.testRunner.environment, writableRoots: [base])
         func git(_ arguments: String..., in directory: String) async throws {
@@ -217,14 +237,14 @@ struct MixedModeConflictTests {
         // The installed configuration: A's worktree folder is conflicted but is no workspace root (the code root covers
         // it in the shared workspace), so B's project root is the deepest workspace root around the checkout.
         await service.writeConfigNow()
-        let config = try JSONDecoder().decode(ExecHelperConfig.self, from: Data(contentsOf: URL(filePath: base + "/exec.json")))
+        let config = try JSONDecoder().decode(ExecHelperConfig.self, from: Data(contentsOf: URL(filePath: scratch + "/exec.json")))
         #expect(config.runtimeBlocked == nil)
         #expect(config.conflictedRoots == [nested])
         #expect(!config.workspaces.contains { $0.roots.contains(nested) }, "the shared workspace omits the covered folder")
         #expect(config.resolve(directory: checkout) == nil, "not B's container")
         #expect(config.resolve(directory: checkout + "/src") == nil)
         #expect(config.isAmbiguous(directory: checkout))
-        let run = try ExecHelperRun(config: base + "/exec.json", directory: checkout)
+        let run = try ExecHelperRun(config: scratch + "/exec.json", directory: checkout)
         #expect(run.status == 126 && run.stderr.contains("more than one project"), "\(run.status) \(run.stderr)")
         #expect(!run.ran, "nothing ran in B's container")
 

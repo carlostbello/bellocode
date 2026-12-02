@@ -199,6 +199,9 @@ public final class EnvironmentService {
     @ObservationIgnored let configEpoch = UUID().uuidString
     /// Serialised writes: each queued write awaits the previous one, so files land in generation order (S4).
     @ObservationIgnored private var writeChain: Task<Void, Never>?
+    /// The last configuration write queued or in flight (tests wait for it after `stop()` before removing folders: a
+    /// write already past its cancellation check still makes the mounted folders).
+    var lastConfigWrite: Task<Void, Never>? { writeChain }
     @ObservationIgnored private var queuedWrite: Task<Void, Never>?
     @ObservationIgnored private var configGeneration = 0
     /// The configuration (without epoch and generation) known to be on disk, and its generation.
