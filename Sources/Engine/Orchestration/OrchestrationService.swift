@@ -101,6 +101,14 @@ public final class OrchestrationService {
     @ObservationIgnored var wantedLocations: Set<String> = []
     /// Asks the engine for a hosting pass (a thread appeared in, moved to or started in a location without app tools).
     @ObservationIgnored var locationsNeeded: (@MainActor () -> Void)?
+    /// Locations whose app-tool host opencode has listed the tools of since the host started: a step there has them.
+    @ObservationIgnored private var listedLocations: Set<String> = []
+    @ObservationIgnored private var toolWaiters: [String: [UUID: AsyncStream<Void>.Continuation]] = [:]
+    /// Locations a first prompt is waiting on (their tools are not listed yet), with the number of prompts waiting.
+    /// Hosted first, as if a thread ran there; the composer shows the wait.
+    public private(set) var awaitingTools: [String: Int] = [:]
+    /// How long a first prompt waits for the tools in its location before it is sent without them.
+    @ObservationIgnored var appToolsWait: Duration = .seconds(10)
 
     /// The client-MCP server name: tools appear to the agent as `bellocode_app_<tool>`.
     public static let appServerName = "bellocode_app"
@@ -203,10 +211,14 @@ public final class OrchestrationService {
     func toolLocations(projects: [String]) -> [String] {
         Self.toolLocations(
             projects: projects, sessions: Array(graph.sessions.values),
-            active: Set(graph.nodes.values.filter { $0.ownStatus.isActive }.map(\.id)), limit: Self.maxHostedLocations)
+            active: Set(graph.nodes.values.filter { $0.ownStatus.isActive }.map(\.id)), starting: Set(awaitingTools.keys),
+            limit: Self.maxHostedLocations)
     }
 
-    nonisolated static func toolLocations(projects: [String], sessions: [Session], active: Set<SessionID>, limit: Int) -> [String] {
+    /// `starting`: locations a first prompt waits on, ranked with the running ones (their thread is about to run).
+    nonisolated static func toolLocations(
+        projects: [String], sessions: [Session], active: Set<SessionID>, starting: Set<String> = [], limit: Int
+    ) -> [String] {
         struct Candidate {
             var active = false
             var latest = -Double.infinity
@@ -222,6 +234,7 @@ public final class OrchestrationService {
             if active.contains(session.id) || session.isRunning { candidate.active = true }
             candidates[session.directory] = candidate
         }
+        for directory in starting where !directory.isEmpty { candidates[directory, default: Candidate()].active = true }
         let ranked = candidates.sorted { lhs, rhs in
             if lhs.value.active != rhs.value.active { return lhs.value.active }
             if lhs.value.latest != rhs.value.latest { return lhs.value.latest > rhs.value.latest }
@@ -336,6 +349,7 @@ public final class OrchestrationService {
         let wanted = Array(directories.prefix(Self.maxHostedLocations))
         for (directory, host) in hosts where !wanted.contains(directory) {
             hosts[directory] = nil
+            listedLocations.remove(directory)
             await host.stop()
         }
         guard let client = try? await core.currentClient() else { return }
@@ -343,6 +357,7 @@ public final class OrchestrationService {
         if hostsConnection != client.connection {
             let stale = hosts
             hosts = [:]
+            listedLocations.subtract(stale.keys)
             hostsConnection = client.connection
             for host in stale.values { await host.stop() }
         }
@@ -357,7 +372,52 @@ public final class OrchestrationService {
 
     public var hostedDirectories: [String] { Array(hosts.keys).sorted() }
 
-    func appToolsListed() { appToolListings += 1 }
+    /// opencode listed the app tools at `directory`: steps there have them; prompts waiting for them go.
+    func appToolsListed(directory: String) {
+        appToolListings += 1
+        guard hosts[directory] != nil else { return }
+        listedLocations.insert(directory)
+        for waiter in (toolWaiters[directory] ?? [:]).values { waiter.yield() }
+    }
+
+    /// Whether opencode has the app tools at `directory` (listed since its host started).
+    public func hasAppTools(in directory: String) -> Bool { listedLocations.contains(directory) }
+
+    /// Whether a first prompt in `directory` is waiting for the app tools there (the composer says so).
+    public func isAwaitingTools(in directory: String) -> Bool { awaitingTools[directory] != nil }
+
+    /// Waits until opencode has listed the app tools at `directory`, at most `appToolsWait`, so a thread's first step in
+    /// a location the app has not hosted yet (a new worktree) does not run without them (W6). The location is hosted
+    /// first meanwhile (`toolLocations` ranks it with the running ones) and a hosting pass is requested. True when the
+    /// tools are there; false after the wait (the prompt is then sent anyway: a missing tool set is a degraded step, a
+    /// prompt that never goes is worse).
+    public func waitForAppTools(in directory: String) async -> Bool {
+        if directory.isEmpty || listedLocations.contains(directory) { return true }
+        let (listed, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let key = UUID()
+        toolWaiters[directory, default: [:]][key] = signal
+        awaitingTools[directory, default: 0] += 1
+        defer {
+            toolWaiters[directory]?[key] = nil
+            if toolWaiters[directory]?.isEmpty == true { toolWaiters[directory] = nil }
+            if let count = awaitingTools[directory] { awaitingTools[directory] = count > 1 ? count - 1 : nil }
+        }
+        locationsNeeded?()
+        let wait = appToolsWait
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                for await _ in listed { return true }
+                return false
+            }
+            group.addTask {
+                try? await Task.sleep(for: wait)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+    }
 
     /// Runs one app tool call. Calls must be attributed to a session; targets must be in the caller's project.
     public func handleAppTool(_ call: ClientMCPCall) async -> ClientMCPResult {
@@ -463,7 +523,7 @@ struct AppToolProvider: ClientMCPToolProvider {
     let service: OrchestrationService
 
     func tools(directory: String) async -> [ClientMCPTool] {
-        await service.appToolsListed()
+        await service.appToolsListed(directory: directory)
         return AppTools.definitions + ExtrasTools.definitions + ContainerTools.definitions
     }
     func call(_ call: ClientMCPCall) async -> ClientMCPResult { await service.handleAppTool(call) }

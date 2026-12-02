@@ -1544,6 +1544,10 @@ actor EngineCore {
     /// Runs before a new turn's prompt is delivered (not for queued follow-ups): the engine captures a checkpoint.
     var turnWillStart: (@Sendable (SessionID, MessageID, String) async -> Void)?
     func setTurnWillStart(_ hook: (@Sendable (SessionID, MessageID, String) async -> Void)?) { turnWillStart = hook }
+    /// Runs before a new turn (a prompt or command to an idle thread) is delivered, with the thread's location: the
+    /// engine waits, bounded, until opencode has the app tools there, so a first step in a new location has them.
+    var locationWillStart: (@Sendable (String) async -> Void)?
+    func setLocationWillStart(_ hook: (@Sendable (String) async -> Void)?) { locationWillStart = hook }
 
     func sendPrompt(
         _ sessionID: SessionID, text: String, attachments: PromptAttachments = .none, delivery: PromptDelivery?
@@ -1589,6 +1593,7 @@ actor EngineCore {
         do { try await store.saveOutbox(entry) } catch {
             EngineSignposts.log.error("outbox write failed: \(String(describing: type(of: error)), privacy: .public)")
         }
+        if !busy, let locationWillStart { await locationWillStart(session.directory) }
         // Git parity: a checkpoint of the working tree before the turn starts (rewind "Revert Files Too").
         if !busy, let turnWillStart { await turnWillStart(sessionID, id, session.directory) }
         switch await deliver(request, id: id, sessionID: sessionID) {
@@ -1853,6 +1858,7 @@ actor EngineCore {
             agents: attachments.agents.map { .init(name: $0.name, mention: $0.mention.map(Mapping.promptMention)) },
             skills: attachments.skills.map { .init(id: $0.id, mention: $0.mention.map(Mapping.promptMention)) },
             delivery: busy ? InboxDelivery(rawValue: (delivery ?? .queue).rawValue) : nil)
+        if !busy, let locationWillStart { await locationWillStart(session.directory) }
         try await call { try await $0.runCommand(sessionID: sessionID.rawValue, body) }
     }
 

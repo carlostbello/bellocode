@@ -339,6 +339,7 @@ public final class Engine {
         // environment (S3 in docs/reviews/deep-review-1.md); the service also refuses until then.
         await environments.start()
         await installCheckpoints()
+        await core.setLocationWillStart { [weak self] directory in await self?.awaitAppTools(in: directory) }
         await git.loadGlobalPreferences()
         subscribeRoot()
         if let snapshot = try? await core.loadCache() { applyLaunchSnapshot(snapshot) }
@@ -592,6 +593,15 @@ public final class Engine {
         }
         clientToolsPass = pass
         track(pass)
+    }
+
+    /// A new turn in `directory` waits (bounded) until opencode has the app tools there (`waitForAppTools`). Only while
+    /// connected, and only for a location the hosting pass would serve: a project folder, or a thread folder that
+    /// exists (a missing one is never hosted, so waiting would only delay the prompt).
+    func awaitAppTools(in directory: String) async {
+        guard root.connection.isLive, let orchestration, !orchestration.hasAppTools(in: directory) else { return }
+        if !root.projects.contains(where: { $0.directory == directory }), await Self.existingDirectories([directory]).isEmpty { return }
+        _ = await orchestration.waitForAppTools(in: directory)
     }
 
     /// The directories of `paths` that exist, in order (file-system checks, off the main actor).
