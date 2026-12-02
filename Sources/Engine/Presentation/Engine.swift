@@ -188,6 +188,8 @@ public final class Engine {
     private var clientToolsQueued = false
     private var clientToolsCheckPlugin = false
     private var openThreads: [SessionID: ThreadModel] = [:]
+    /// Steer Now requests in flight, per thread: outlive the thread models that show them (V12).
+    let steerRequests = SteerRequests()
     private var trackedTasks: [Int: Task<Void, Never>] = [:]
     private var nextTrackedID = 0
     private var defaultDirectory: String?

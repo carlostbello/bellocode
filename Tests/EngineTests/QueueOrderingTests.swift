@@ -169,6 +169,40 @@ struct QueueOrderingTests {
         await harness.stop()
     }
 
+    /// V12: Steer Now is held at the server, the thread's last model lease is released, and the thread is opened again.
+    /// The new model shows the request as still waiting (never "Steering" before the server answers) until the PATCH
+    /// returns, and the request leaves nothing behind.
+    @Test func aReopenedThreadKeepsRequestingSteerUntilTheServerAnswers() async throws {
+        let (harness, engine, thread, session) = try await runningThread()
+        let second = try #require(await thread.send("second"))
+        try await waitUntil("queued") { thread.queue.first?.state == .queued }
+        await harness.server.injectHTTPFault(
+            HTTPFault(method: "PATCH", pathPrefix: "/api/session/\(session.id.rawValue)/inbox", action: .holdRequest(gate: "steer")))
+        thread.requestSteer(second)
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(15)
+        while await harness.server.heldResponseCount(gate: "steer") == 0 {
+            guard clock.now < deadline else { Issue.record("the PATCH never arrived"); return }
+            await Task.yield()
+        }
+        thread.close()  // the last lease: the model is released
+        let reopened = engine.openThread(session.id)
+        #expect(reopened !== thread, "a new model")
+        try await waitUntil("reopened shows the queue") { reopened.queue.contains { $0.id == second } }
+        #expect(reopened.queue.first { $0.id == second }?.delivery == .steer, "the delivery is shown optimistically")
+        #expect(reopened.steerRequestIDs == [second], "so the row must say Requesting steer…, not Steering")
+        #expect(await harness.server.heldResponseCount(gate: "steer") == 1)
+        await harness.server.releaseResponses(gate: "steer")
+        try await waitUntil("answered") { reopened.steerRequestIDs.isEmpty }
+        #expect(engine.steerRequests.count == 0, "nothing kept once answered")
+        #expect(reopened.queue.first { $0.id == second }?.delivery == .steer)
+
+        await reopened.stop()
+        reopened.close()
+        await engine.stop()
+        await harness.stop()
+    }
+
     /// The user withdraws an item, the server delivers it before the DELETE reaches it, and the DELETE fails (the
     /// connection drops; 2.3.0 answers a DELETE of a delivered item with 204, so a failure is the only refusal). The
     /// rollback must not put the delivered item back in the queue, where it would stay until the next resync.
