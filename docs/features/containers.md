@@ -256,7 +256,10 @@ given or the physical spelling (`ExecHelperConfig.decide`).
 or with a custom worktree parent `<parent>/<name>-<hash>` (1.0.3 W10: never the parent itself, which several projects
 may share). Worktrees earlier versions made beside other projects' (directly in a custom parent, or in the old shared
 `~/.bellocode/worktrees/<name>`) are mounted one by one, only those whose `.git` file points into the `worktrees/<id>`
-of this project's repository and back (`WorkspacePreferences.ownWorktrees`); they keep working with no migration, and
+of this project's repository and back (`WorkspacePreferences.ownWorktrees`; either link may be relative, as `git
+worktree repair --relative-paths` or `worktree.useRelativePaths` writes it, and is resolved as Git does, against the
+checkout for its `.git` file and against the admin folder for its `gitdir`, so a relative-linked earlier checkout keeps
+its project's claim in the app and the helper, 1.0.3 W17); they keep working with no migration, and
 the cleanup policy still removes them when clean and merged (1.0.3 W12, R07: `cleanupVerdict` accepts a worktree
 directly in an earlier folder when it is the project's own). The project's repository is its common git directory,
 found at or above the project folder, so a project opened at a subfolder of its repository (`repo/sample`) owns its

@@ -333,6 +333,60 @@ struct HelperOwnershipParityTests {
         }
     }
 
+    /// W17 (Astra's final re-check): project A's earlier custom worktree folder is inside project B, and A's checkout
+    /// there was made by an earlier version (A's own, found only by the earlier-worktree scan). Git then converts its
+    /// links to relative ones (`git worktree repair --relative-paths`). The scan must still find it, so A's claim stays:
+    /// the app and the real helper decide exactly as with absolute links (two projects claim it: refused, R3), and
+    /// never route it to B's container and home as B's by folder alone.
+    @Test(arguments: [false, true])
+    func aRelativeLinkedEarlierCheckoutKeepsItsProjectsClaim(_ relative: Bool) async throws {
+        try await withService { service, base, scratch in
+            let codeRoot = base + "/Repos", projectA = codeRoot + "/a", projectB = codeRoot + "/b"
+            let earlier = projectB + "/old-wt", checkout = earlier + "/feature"
+            try FileManager.default.createDirectory(atPath: projectA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(atPath: projectB + "/src", withIntermediateDirectories: true)
+            service.worktreeParent = { scratch + "/elsewhere/" + ($0 as NSString).lastPathComponent }
+            service.earlierWorktreeFolders = { $0 == projectA ? [earlier] : [] }
+            await service.setCodeRoots([codeRoot])
+            try await Self.makeRepositories([projectA, projectB], base: base)
+            try await Self.git(["worktree", "add", "-q", "-b", "feature", checkout], in: projectA, base: base)
+            if relative {
+                try await Self.git(["worktree", "repair", "--relative-paths", checkout], in: projectA, base: base)
+                let link = try String(contentsOfFile: checkout + "/.git", encoding: .utf8)
+                #expect(link.hasPrefix("gitdir: ../"), "the checkout links to its admin folder relatively: \(link)")
+                let admin = projectA + "/.git/worktrees/feature"
+                #expect(!(try String(contentsOfFile: admin + "/gitdir", encoding: .utf8)).hasPrefix("/"), "and back")
+            }
+            // The shared scan both callers use.
+            #expect(WorkspacePreferences.isOwnWorktree(checkout, projectDirectory: projectA))
+            #expect(!WorkspacePreferences.isOwnWorktree(checkout, projectDirectory: projectB))
+            #expect(WorkspacePreferences.ownWorktrees(in: earlier, projectDirectory: projectA) == [checkout])
+            service.projectsChanged([projectA, projectB].map { ProjectItem(entry: ProjectEntry(directory: $0, sortOrder: 0, added: .now), project: nil) })
+            await service.update(projectA, settings: Self.settings(.projectContainer))
+            await service.update(projectB, settings: Self.settings(.projectContainer))
+            await service.refreshEarlierWorktrees()
+            let modelA = try #require(service.environments.first { $0.directory == projectA })
+            #expect(service.workspaceRoots(modelA, create: false).contains(checkout), "A's claim on its earlier checkout")
+
+            // The app: not B's by folder.
+            guard case .ambiguous = service.owner(of: checkout + "/README.md") else {
+                Issue.record("A's checkout inside B is not B's")
+                return
+            }
+            // The real helper, from the configuration the service installs.
+            let config = try await Self.installedConfig(service, scratch: scratch)
+            #expect(config.resolve(directory: checkout) == nil, "never B's container")
+            #expect(config.isAmbiguous(directory: checkout))
+            let run = try ExecHelperRun(config: scratch + "/exec.json", directory: checkout)
+            #expect(run.status == 126 && run.stderr.contains("more than one project"), "\(run.status) \(run.stderr)")
+            #expect(!run.stderr.contains(Self.route(WorkspaceSpec.containerName(for: projectB))), "never B's container")
+            #expect(!run.ran)
+            // B's own folder still runs in B's container.
+            let own = try ExecHelperRun(config: scratch + "/exec.json", directory: projectB + "/src")
+            #expect(own.status == 125 && own.stderr.contains(Self.route(WorkspaceSpec.containerName(for: projectB))), "\(own.stderr)")
+        }
+    }
+
     // MARK: Fixture
 
     /// The marker a workspace reports instead of running (`installedConfig`).
