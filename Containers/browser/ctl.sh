@@ -3,7 +3,7 @@
 #   status          one JSON line: sandbox, relay, extension, CA count, Chromium restarts, profile and download bytes
 #   verify-sandbox  waits for a renderer and checks it runs in its own PID namespace under seccomp-BPF; records ok|failed
 #   vnc-password    reads the per-launch VNC password from stdin (never argv) into the VncAuth password file
-#   downloads       one JSON line per file in /data/downloads (name, bytes, mtime)
+#   downloads       one JSON line per file in /data/downloads (name, bytes, mtime; tooLarge over the export limit)
 #   download NAME   writes that file (≤ 256 MiB, plain file only) to stdout
 set -eu
 RUN=/tmp/bellocode
@@ -47,36 +47,61 @@ vnc-password)
   printf '%s\n' "$pw" | vncpasswd -f >"$RUN/vncpass.new" && mv "$RUN/vncpass.new" "$RUN/vncpass"
   echo ok
   ;;
-downloads)
-  # JSON-encoded by Python (a name may hold quotes, backslashes or control characters); names that are not UTF-8 are
-  # skipped, as are links and partial downloads.
+downloads|download)
+  # One eligibility rule for the list and for export (A19), so the shelf never offers a file export refuses: a plain
+  # UTF-8 name (no "/", not "." or "..", not a partial ".crdownload"), a regular file (never a link). Files over the
+  # export limit are listed with "tooLarge" so the shelf can say why they cannot be saved. JSON-encoded by Python (a
+  # name may hold quotes, backslashes or control characters). BELLOCODE_DOWNLOADS is a test seam only.
   python3 -I -c '
 import json, os, stat, sys
-d = "/data/downloads"
-try:
-    names = os.listdir(d)
-except OSError:
-    sys.exit(0)
-for n in sorted(names):
-    if n.endswith(".crdownload"):
-        continue
+D = os.environ.get("BELLOCODE_DOWNLOADS", "/data/downloads")
+MAX = 268435456
+
+def eligible(n):
+    if not n or "/" in n or "\0" in n or n in (".", "..") or n.endswith(".crdownload"):
+        return None
     try:
         n.encode("utf-8")
-        st = os.lstat(os.path.join(d, n))
-    except (UnicodeEncodeError, OSError):
-        continue
-    if not stat.S_ISREG(st.st_mode):
-        continue
-    print(json.dumps({"name": n, "bytes": st.st_size, "mtime": int(st.st_mtime)}, ensure_ascii=False))
-' 2>/dev/null
-  ;;
-download)
-  name=${2:?name}
-  case "$name" in */*|.*) echo "bad name" >&2; exit 2 ;; esac
-  f="/data/downloads/$name"
-  [ -f "$f" ] && [ ! -L "$f" ] || { echo "no such download" >&2; exit 3; }
-  [ "$(stat -c %s "$f")" -le 268435456 ] || { echo "too large" >&2; exit 4; }
-  cat "$f"
+        st = os.lstat(os.path.join(D, n))
+    except (UnicodeEncodeError, OSError, ValueError):
+        return None
+    return st if stat.S_ISREG(st.st_mode) else None
+
+if sys.argv[1] == "downloads":
+    try:
+        names = os.listdir(D)
+    except OSError:
+        sys.exit(0)
+    for n in sorted(names):
+        st = eligible(n)
+        if st is None:
+            continue
+        entry = {"name": n, "bytes": st.st_size, "mtime": int(st.st_mtime)}
+        if st.st_size > MAX:
+            entry["tooLarge"] = True
+        print(json.dumps(entry, ensure_ascii=False))
+    sys.exit(0)
+n = sys.argv[2] if len(sys.argv) > 2 else ""
+st = eligible(n)
+if st is None:
+    sys.stderr.write("no such download\n")
+    sys.exit(3)
+if st.st_size > MAX:
+    sys.stderr.write("too large\n")
+    sys.exit(4)
+fd = os.open(os.path.join(D, n), os.O_RDONLY | os.O_NOFOLLOW)
+with os.fdopen(fd, "rb") as f:
+    if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+        sys.stderr.write("no such download\n")
+        sys.exit(3)
+    left = MAX
+    while left > 0:
+        chunk = f.read(min(1 << 20, left))
+        if not chunk:
+            break
+        sys.stdout.buffer.write(chunk)
+        left -= len(chunk)
+' "$@"
   ;;
 *) echo "unknown command" >&2; exit 2 ;;
 esac

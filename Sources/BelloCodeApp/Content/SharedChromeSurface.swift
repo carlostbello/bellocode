@@ -1,6 +1,7 @@
 import AppKit
 import BelloCore
 import BrowserKit
+import ContainerKit
 import DesignSystem
 import Engine
 import SwiftUI
@@ -576,8 +577,16 @@ struct SharedChromeToolbar: View {
         Menu {
             if service.downloads.isEmpty { Text("No downloads") }
             ForEach(service.downloads.prefix(20)) { download in
-                Button("Save “\(download.name)” to Downloads (\(ByteCountFormatter.string(fromByteCount: download.bytes, countStyle: .file)))") {
-                    actions.exportDownload(download.name)
+                let size = ByteCountFormatter.string(fromByteCount: download.bytes, countStyle: .file)
+                if download.isExportable {
+                    Button("Save “\(download.name)” to Downloads (\(size))") {
+                        actions.exportDownload(download.name)
+                    }
+                } else {
+                    // Listed so it is not a mystery; export refuses it (A19).
+                    let limit = ByteCountFormatter.string(fromByteCount: BrowserDownload.maxExportBytes, countStyle: .file)
+                    Button("“\(download.name)” (\(size)) is over \(limit) and cannot be saved here") {}
+                        .disabled(true)
                 }
             }
             Divider()

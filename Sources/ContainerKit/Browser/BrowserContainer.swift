@@ -135,12 +135,19 @@ public struct BrowserRuntimeStatus: Codable, Sendable, Equatable {
     public var isReady: Bool { sandbox == "ok" && relay == "up" && self.extension == "connected" }
 }
 
-/// One file in the browser's download folder (`bellocode-browser-ctl downloads`).
+/// One file in the browser's download folder (`bellocode-browser-ctl downloads`). The list and the export apply the same
+/// eligibility rule (A19); a file listed is one export accepts, unless `tooLarge` says why it cannot be saved.
 public struct BrowserDownload: Codable, Sendable, Equatable, Hashable, Identifiable {
+    /// The most bytes `bellocode-browser-ctl download` copies to the Mac.
+    public static let maxExportBytes: Int64 = 256 << 20
+
     public var name: String
     public var bytes: Int64
     public var mtime: Double
+    /// Over `maxExportBytes`: listed so the shelf can say why, never offered for saving.
+    public var tooLarge: Bool?
     public var id: String { name }
+    public var isExportable: Bool { tooLarge != true }
 
     public static func parseList(_ text: String) -> [BrowserDownload] {
         text.split(separator: "\n").compactMap { try? JSONDecoder().decode(BrowserDownload.self, from: Data($0.utf8)) }
