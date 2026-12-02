@@ -228,13 +228,19 @@ under worktree folders only, the project whose repository the checkout is (`.git
 the longest path. A location that no single project owns (a plain folder several projects' worktree folders contain,
 or a checkout of a repository two projects share) is refused with the reason, never given to either; it never becomes
 an environment of its own. The exec helper refuses a directory two workspaces claim equally deep instead of picking
-one (`ExecHelperConfig.resolve`); a deeper root still wins (a project inside the shared workspace's code roots).
+one (`ExecHelperConfig.resolve`); a deeper root still wins (a project inside the shared workspace's code roots). A
+worktree root of one project inside another project's folder (a custom worktree parent placed in another project) is
+claimed by both: a location whose deepest root is such a root belongs to neither, in the app and in the helper, which
+the app's configuration tells which roots these are (`conflictedRoots`), so the two never pick different projects for
+one folder (1.0.3 R3).
 
 **Worktree mounts.** A project's container mounts its own worktree folder whole: `~/.bellocode/worktrees/<name>-<hash>`,
 or with a custom worktree parent `<parent>/<name>-<hash>` (1.0.3 W10: never the parent itself, which several projects
 may share). Worktrees earlier versions made beside other projects' (directly in a custom parent, or in the old shared
-`~/.bellocode/worktrees/<name>`) are mounted one by one, only those whose `.git` file points into this project's
-`.git/worktrees/<id>` and back (`WorkspacePreferences.ownWorktrees`); they keep working with no migration. The shared
+`~/.bellocode/worktrees/<name>`) are mounted one by one, only those whose `.git` file points into the `worktrees/<id>`
+of this project's repository and back (`WorkspacePreferences.ownWorktrees`); they keep working with no migration. The
+project's repository is its common git directory, found at or above the project folder, so a project opened at a
+subfolder of its repository (`repo/sample`) owns its worktrees, here and in the ownership rule above (1.0.3 R4). The shared
 workspace mounts the same folders. Every project's saved worktree folder is read at launch before the environment
 service starts or the helper's configuration is written (`GitService.loadSavedPreferences`), so no container is ever
 created with the default folder in place of a saved one.

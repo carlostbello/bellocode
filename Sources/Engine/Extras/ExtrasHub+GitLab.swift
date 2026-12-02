@@ -288,14 +288,7 @@ extension ExtrasHub {
         if caller.permissionMode == .fullAccess, ownProject, !isPlay {
             return ClientMCPResult(text: try await executeGitLabWrite(pending))
         }
-        if pendingGitLabWrites.count >= Self.maxPendingGitLabWrites, let oldest = pendingGitLabWrites.keys.sorted().first { pendingGitLabWrites[oldest] = nil }
-        let subject = AppRequest.makeID("glw")
-        pendingGitLabWrites[subject] = pending
-        try await core.putAppRequest(
-            AppRequest(
-                id: AppRequest.makeID("glw"), sessionID: caller.sessionID,
-                kind: .approval(AppApproval(action: .gitlabWrite, title: title, detail: detail, scope: "\(instanceURL) · \(projectPath)", subjectID: subject, allowsAlways: false, digest: digest)),
-                received: .now))
+        try await raiseGitLabCard(pending, title: title, detail: detail, scope: "\(instanceURL) · \(projectPath)")
         return ClientMCPResult(
             text: "Asked the user to approve this exact GitLab request (a card shows it). Nothing was sent yet. You are woken with the result (or the refusal); end your turn now.")
     }
@@ -348,15 +341,15 @@ extension ExtrasHub {
     }
 
     /// Puts a pending write on its card (no "Always"): host, project, MR, SHA and the exact request are in `detail`.
+    /// The payload and its card are admitted together (R6): a refused card evicts no earlier payload.
     func raiseGitLabCard(_ pending: PendingGitLabWrite, title: String, detail: String, scope: String) async throws {
-        if pendingGitLabWrites.count >= Self.maxPendingGitLabWrites, let oldest = pendingGitLabWrites.keys.sorted().first { pendingGitLabWrites[oldest] = nil }
         let subject = AppRequest.makeID("glw")
-        pendingGitLabWrites[subject] = pending
-        try await core.putAppRequest(
+        try await admitCard(
             AppRequest(
                 id: AppRequest.makeID("glw"), sessionID: pending.sessionID,
                 kind: .approval(AppApproval(action: .gitlabWrite, title: title, detail: detail, scope: scope, subjectID: subject, allowsAlways: false, digest: pending.digest)),
-                received: .now))
+                received: .now),
+            subject: subject, payload: pending, in: \.pendingGitLabWrites, limit: Self.maxPendingGitLabWrites)
     }
 
     func respondGitLabWrite(_ approval: AppApproval, _ response: AppRequestResponse) async throws {
@@ -385,21 +378,30 @@ extension ExtrasHub {
             for ref in refs { try await mergeRequests.setWatching(ref, for: caller.sessionID, true) }
             return "Babysitting \(refs.map(\.description).joined(separator: ", ")). You will be woken once per event (pipeline result, new comments, approvals, merged/closed), within the user's wake budget. Do not poll; end your turn."
         }
+        // One request: when a later card is refused, the cards this call raised are taken back (R6).
+        var raised: [String] = []
         for ref in refs {
             let subject = caller.sessionID.rawValue + "|" + ref.url
             let existing = await core.appRequests().contains { request in
                 if case .approval(let approval) = request.kind { approval.action == .gitlabBabysit && approval.subjectID == subject } else { false }
             }
             guard !existing else { continue }
-            try await core.putAppRequest(
+            let id = AppRequest.makeID("gbs")
+            do {
+                try await core.putAppRequest(
                 AppRequest(
-                    id: AppRequest.makeID("gbs"), sessionID: caller.sessionID,
+                    id: id, sessionID: caller.sessionID,
                     kind: .approval(
                         AppApproval(
                             action: .gitlabBabysit, title: "Babysit \(ref)",
                             detail: "The agent asks to be woken on \(ref.url): pipeline results, new comments, approvals, merge or close. \(mergeRequests.babysitPolicy.summary)",
                             scope: caller.projectDirectory, subjectID: subject, allowsAlways: true)),
                     received: .now))
+            } catch {
+                for id in raised { await core.resolveAppRequest(id) }
+                throw error
+            }
+            raised.append(id)
         }
         return "Asked the user to allow babysitting \(refs.map(\.description).joined(separator: ", ")) (a card is shown; the MR is linked meanwhile). If allowed, you are woken once per event. End your turn."
     }

@@ -84,12 +84,16 @@ extension GitLabProvider {
     /// Whether a branch that does not exist on GitLab yet would be protected when pushed: matched against the
     /// project's protected-branch rules (`GET /projects/:P/protected_branches`; names may use `*` wildcards). Throws
     /// when the rules cannot be read completely (for example a 403 for a token without access to them): the caller
-    /// then treats protection as unknown (F06).
+    /// then treats protection as unknown (F06). A rule without a name cannot be matched, so unless another rule
+    /// matches, the answer is unknown too (it throws), never "not protected" (R15).
     @concurrent
     public func matchesProtectedBranchRule(_ instance: GitLabInstance, project: String, branch: String) async throws -> Bool {
         let page = try await getPaged("projects/\(Self.encode(project))/protected_branches?per_page=100", instance, maxPages: 5)
         if page.truncated { throw ForgeError.unexpected("Too many protected-branch rules to check.") }
-        return page.items.compactMap { $0["name"] as? String }.contains { Self.protectedBranchRule($0, matches: branch) }
+        let names = page.items.map { $0["name"] as? String }
+        if names.contains(where: { $0.map { Self.protectedBranchRule($0, matches: branch) } == true }) { return true }
+        if names.contains(where: { $0 == nil }) { throw ForgeError.unexpected("GitLab returned a protected-branch rule without a name.") }
+        return false
     }
 
     /// GitLab's wildcard rule match: `*` stands for any run of characters (slashes included); the rest is literal.

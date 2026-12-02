@@ -101,6 +101,93 @@ struct LocationRoutingTests {
     }
 }
 
+/// 1.0.3 W13 (Astra R3): project A's custom worktree parent is inside project B's folder, and A has a linked checkout
+/// there. B's folder contains it directly and A's deeper worktree root contains it too. The app used to choose B (the
+/// folder) while the helper chose A (the longest root), so B's MCP servers and environment could serve A's checkout.
+/// Both now refuse the conflicting claim; everything else in both projects still routes as before.
+@MainActor
+@Suite("Conflicting worktree claims", .serialized, .timeLimit(.minutes(3)))
+struct ConflictingWorktreeClaimTests {
+    @Test func theAppAndTheHelperRefuseAWorktreeTwoProjectsClaim() async throws {
+        let fixture = try await MCPServiceFixture()
+        defer { fixture.stop() }
+        let service = fixture.service
+        let project = fixture.project, other = fixture.base + "/web"
+        let nested = other + "/wt"
+        service.worktreeParent = { $0 == project ? nested : fixture.base + "/elsewhere/" + ($0 as NSString).lastPathComponent }
+        try FileManager.default.createDirectory(atPath: other + "/src", withIntermediateDirectories: true)
+        func git(_ arguments: String..., in directory: String) async throws {
+            _ = try await TempRepo.testRunner.run(arguments, in: directory)
+        }
+        for repository in [project, other] {
+            try Data("x\n".utf8).write(to: URL(filePath: repository + "/README.md"))
+            try await git("init", "-q", "-b", "main", in: repository)
+            try await git("add", "-A", in: repository)
+            try await git("commit", "-q", "-m", "initial", in: repository)
+        }
+        let checkout = nested + "/feature"
+        try await git("worktree", "add", "-q", "-b", "feature", checkout, in: project)
+        _ = service.environment(for: project)
+        _ = service.environment(for: other)
+
+        // The app: neither project owns it (it is not attributed by folder alone).
+        #expect(service.project(containing: checkout) == nil)
+        guard case .ambiguous = service.owner(of: checkout + "/README.md") else {
+            Issue.record("two projects claim the checkout: refused, never B's by folder")
+            return
+        }
+        #expect(await LocationOwnership.owners([try #require(service.ownershipClaim(checkout))]).isEmpty, "no project MCP servers there")
+        // The helper, from the configuration the same service generates, decides the same.
+        let config = service.helperConfig()
+        #expect(config.conflictedRoots == [nested])
+        #expect(config.resolve(directory: checkout) == nil)
+        #expect(config.isAmbiguous(directory: checkout + "/sub"))
+        // Each project's own folder still routes to it, in the app and in the helper.
+        #expect(service.project(containing: other + "/src")?.directory == other)
+        #expect(config.resolve(directory: other + "/src")?.workspace.roots.first == other)
+        #expect(service.project(containing: project)?.directory == project)
+        #expect(config.resolve(directory: project)?.workspace.roots.first == project)
+    }
+}
+
+/// 1.0.3 W13 (Astra R4): a project opened at a subfolder of its repository (`repo/sample`). Its repository is found above
+/// its folder, so its linked worktrees in a worktree folder are its own (they used to be nobody's), and its worktrees an
+/// earlier version made in the legacy folder are still mounted (the scan assumed `.git/worktrees` in the project folder).
+@MainActor
+@Suite("Project at a repository subfolder", .serialized, .timeLimit(.minutes(3)))
+struct SubfolderProjectWorktreeTests {
+    @Test func aProjectAtARepositorySubfolderOwnsItsWorktrees() async throws {
+        let fixture = try await MCPServiceFixture()
+        defer { fixture.stop() }
+        let service = fixture.service
+        let repository = fixture.base + "/repo", project = repository + "/sample"
+        let parent = fixture.base + "/wt", legacy = fixture.base + "/legacy"
+        service.worktreeParent = { $0 == project ? parent : fixture.base + "/elsewhere/" + ($0 as NSString).lastPathComponent }
+        service.earlierWorktreeFolders = { $0 == project ? [legacy] : [] }
+        try FileManager.default.createDirectory(atPath: project, withIntermediateDirectories: true)
+        func git(_ arguments: String..., in directory: String) async throws {
+            _ = try await TempRepo.testRunner.run(arguments, in: directory)
+        }
+        try Data("x\n".utf8).write(to: URL(filePath: project + "/README.md"))
+        try await git("init", "-q", "-b", "main", in: repository)
+        try await git("add", "-A", in: repository)
+        try await git("commit", "-q", "-m", "initial", in: repository)
+        let feature = parent + "/feature", old = legacy + "/old"
+        try await git("worktree", "add", "-q", "-b", "feature", feature, in: repository)
+        try await git("worktree", "add", "-q", "-b", "old", old, in: repository)
+        let model = service.environment(for: project)
+
+        // The owner lookup, with this project as the only candidate.
+        #expect(service.project(containing: feature)?.directory == project)
+        #expect(service.project(containing: feature + "/sample")?.directory == project)
+        #expect(LocationOwnership.projectRepository(project) == LocationOwnership.repository(containing: feature, within: feature))
+        // The legacy scan finds the worktree through the repository's common directory.
+        #expect(WorkspacePreferences.ownWorktrees(in: legacy, projectDirectory: project) == [old])
+        #expect(service.workspaceRoots(model, create: false).contains(old), "its earlier worktree is still mounted")
+        #expect(service.project(containing: old)?.directory == project)
+    }
+}
+
 /// 1.0.3 W10 (V09 follow-up): a custom worktree parent shared by two projects. Each project's new worktrees go in its own
 /// subfolder (`<parent>/<name>-<hash>`) and its container mounts only that subfolder plus its own worktrees made
 /// directly in the parent by earlier versions, one by one: never the parent, so it never sees the other project's.

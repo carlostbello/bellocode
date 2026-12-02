@@ -225,6 +225,28 @@ struct GitPushToolTests {
         #expect(pushed.text.contains("Pushed feat/unlisted"), "\(pushed.text)")
     }
 
+    /// 1.0.3 W13 (Astra R15): a successful rules page with an entry that has no string name cannot say the new branch is
+    /// unprotected (that entry may be the rule that matches it). Full access shows the card instead of pushing; a
+    /// complete matching rule beside the incomplete one is still a yes.
+    @Test func anIncompleteProtectedBranchRuleIsUnknownNotUnprotected() async throws {
+        let fixture = try await Fixture.start()
+        defer { Task { await fixture.stop() } }
+        try await fixture.setup.repo.git("switch", "-q", "-c", "feat/incomplete")
+        let session = try await fixture.thread(.fullAccess)
+        func rules(_ json: String) {
+            fixture.fake.fail("protected_branches", ForgeResponse(status: 200, headers: ["content-type": "application/json"], body: Data(json.utf8)))
+        }
+        rules(#"[{"id":1,"name":"main"},{"id":2,"name":null},{"id":3}]"#)
+        let result = await fixture.push(session)
+        #expect(result.text.contains("Asked the user"), "\(result.text)")
+        #expect(await fixture.cards(.gitPush).contains { $0.1.detail.contains("Could not check whether feat/incomplete is a protected branch") })
+        #expect(!fixture.setup.server.recorded().contains { $0.path.hasSuffix("git-receive-pack") && $0.authorized }, "nothing was pushed")
+
+        rules(#"[{"id":1,"name":"feat/*"},{"id":2}]"#)
+        #expect(await fixture.push(session).text.contains("Asked the user"))
+        #expect(await fixture.cards(.gitPush).contains { $0.1.detail.contains("feat/incomplete matches a protected-branch rule") })
+    }
+
     @Test func protectedBranchRulesMatchLikeGitLab() {
         #expect(GitLabProvider.protectedBranchRule("main", matches: "main"))
         #expect(!GitLabProvider.protectedBranchRule("main", matches: "main2"))

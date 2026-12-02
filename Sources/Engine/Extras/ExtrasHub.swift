@@ -72,6 +72,9 @@ public final class ExtrasHub {
     @ObservationIgnored var babysitGrants: Set<String> = []
     /// Agents' `run_scheduled_task_now` calls per calling thread (F09).
     @ObservationIgnored var runNowLimiter = RunNowLimiter()
+    /// Scheduled tasks waiting for approval whose card the open-request limit refused (R6), with what their card
+    /// carries: raised as soon as a slot frees. At most one entry per scheduled task.
+    @ObservationIgnored var missingScheduleCards: [String: (requestedBy: SessionID?, caution: String?)] = [:]
 
     init(core: EngineCore, store: ProjectionStore, engine: Engine, configuration: EngineConfiguration) {
         self.core = core
@@ -90,7 +93,7 @@ public final class ExtrasHub {
         schedules.runner = self
         mergeRequests.host = self
         gitLabWork.host = self
-        schedules.needsApproval = { [weak self] task, caution in await self?.raiseScheduleCard(task, requestedBy: nil, caution: caution) }
+        schedules.needsApproval = { [weak self] task, caution in _ = await self?.raiseScheduleCard(task, requestedBy: nil, caution: caution) }
         schedules.permissionBreadth = { [weak self] thread in await self?.core.permissionBreadth(thread) }
         schedules.defaultModel = { [weak self] task in await self?.scheduledRunModel(task) }
     }
@@ -109,6 +112,15 @@ public final class ExtrasHub {
                 for await change in lineage {
                     guard let self else { return }
                     await self.applyLineage(change)
+                }
+            })
+        let slots = await core.appRequestSlotSignals()
+        tasks.set(
+            "card-slots",
+            Task { [weak self] in
+                for await _ in slots {
+                    guard let self else { return }
+                    await self.raiseMissingScheduleCards()
                 }
             })
         let outputs = store.observe(.commandOutputs)
@@ -135,10 +147,7 @@ public final class ExtrasHub {
                 })
             await schedules.start(armed: engine?.root.connection == .live)
             // Every agent task waiting for approval has a card (after a relaunch, a migration or a crash in between).
-            let cards = Set(await scheduleCards().map(\.subjectID))
-            for task in schedules.tasks where task.approval == .pending && task.createdBy != nil && !cards.contains(task.id) {
-                await raiseScheduleCard(task, requestedBy: nil)
-            }
+            await raiseMissingScheduleCards()
         }
     }
 
@@ -167,7 +176,7 @@ public final class ExtrasHub {
     }
 
     /// Finished push commands whose output names an MR are auto-linked. After a dropped batch the messages are
-    /// scanned again from the store (the newest `rescanLimit` that may name an MR) and the engine's cache, so a push
+    /// scanned again from the store (every one that may name an MR, `rescanLimit` at a time, R8) and the engine's cache, so a push
     /// output in the lost batch is still seen even when it was evicted from the cache meanwhile (A14); a part already
     /// seen, an MR already linked and one the person unlinked are skipped, so the rescan changes nothing else.
     func applyCommandOutputs(_ change: ChangeSet) async {
@@ -185,7 +194,7 @@ public final class ExtrasHub {
         }
     }
 
-    /// Stored messages a rescan after a dropped batch reads at most (the newest ones that may name an MR).
+    /// Stored messages a rescan after a dropped batch reads per page (newest first, until none are left).
     static let rescanLimit = 512
 
     func stop() {
@@ -292,10 +301,10 @@ public final class ExtrasHub {
         task.approval = approved ? .approved : .pending
         let created = try await schedules.create(task)
         if !approved {
-            await raiseScheduleCard(created, requestedBy: caller.sessionID, caution: caution)
+            let shown = await raiseScheduleCard(created, requestedBy: caller.sessionID, caution: caution)
             let reason = caution == nil ? "scheduled tasks for this project" : "it (its destination thread runs with broader permissions than this thread)"
             return ClientMCPResult(
-                text: "Created “\(created.name)” (\(created.id)), paused until the user approves \(reason) (a card is shown). Do not wait for it.")
+                text: "Created “\(created.name)” (\(created.id)), paused until the user approves \(reason) (\(shown ? "a card is shown" : Self.cardNotShown)). Do not wait for it.")
         }
         return ClientMCPResult(text: "Scheduled “\(created.name)” (\(created.id)): \(created.summary). Next run: \(Self.dateText(created.nextRun)).")
     }
@@ -330,9 +339,9 @@ public final class ExtrasHub {
         let waits = try await schedules.update(task, consent: false)
         let updated = schedules.task(task.id) ?? task
         if waits {
-            await raiseScheduleCard(updated, requestedBy: caller.sessionID, caution: caution)
+            let shown = await raiseScheduleCard(updated, requestedBy: caller.sessionID, caution: caution)
             return ClientMCPResult(
-                text: "Changed “\(updated.name)”. It does not run until the user approves the change (a card shows the before and after). Do not wait for it.")
+                text: "Changed “\(updated.name)”. It does not run until the user approves the change (\(shown ? "a card shows the before and after" : Self.cardNotShown)). Do not wait for it.")
         }
         return ClientMCPResult(text: "Updated “\(updated.name)”: \(updated.summary); \(updated.isActive ? "next \(Self.dateText(updated.nextRun))" : updated.approval == .pending ? "waiting for approval" : "paused").")
     }
@@ -348,8 +357,10 @@ public final class ExtrasHub {
     /// before/after for a change to an approved one. The card carries the definition's digest; approving applies only
     /// to exactly that content.
     /// `caution`: the run is broader than the agent that asked (a message into a broader thread, FV02); shown first,
-    /// and the card cannot be answered "always".
-    func raiseScheduleCard(_ task: ScheduledTask, requestedBy: SessionID?, caution: String? = nil) async {
+    /// and the card cannot be answered "always". Returns whether the card is shown: past the open-request limit it is
+    /// not, and it is raised as soon as a slot frees (R6); the task waits meanwhile, approvable in Settings.
+    @discardableResult
+    func raiseScheduleCard(_ task: ScheduledTask, requestedBy: SessionID?, caution: String? = nil) async -> Bool {
         for request in await core.appRequests() {
             if case .approval(let approval) = request.kind, approval.action == .schedule, approval.subjectID == task.id {
                 await core.resolveAppRequest(request.id)
@@ -385,8 +396,50 @@ public final class ExtrasHub {
                     allowsAlways: task.approved == nil && caution == nil,
                     digest: current.digest)),
             received: .now)
-        // Refused only past the open-request limit (A16): the task still waits for approval, shown in Settings.
-        do { try await core.putAppRequest(request) } catch { log.error("the approval card for a scheduled task was refused: too many open requests") }
+        // Refused only past the open-request limit (A16): the task still waits for approval, shown in Settings, and its
+        // card is raised when a slot frees (R6).
+        do {
+            try await core.putAppRequest(request)
+            missingScheduleCards[task.id] = nil
+            return true
+        } catch {
+            log.error("the approval card for a scheduled task was refused: too many open requests")
+            missingScheduleCards[task.id] = (requestedBy, caution)
+            return false
+        }
+    }
+
+    /// What a tool says when a card could not be shown (R6): the request is not lost, and how the person can still act.
+    static let cardNotShown = "\(EngineCore.openAppRequestLimit) requests are already waiting for the user, so no card could be shown yet: it appears when one is answered, and the user can approve it in Settings ▸ Scheduled Tasks"
+
+    /// Raises the card of every agent task waiting for approval that has none (a refused card, a relaunch, a crash in
+    /// between), with what its refused card carried. Stops at the first refusal (the limit is reached again).
+    func raiseMissingScheduleCards() async {
+        let cards = Set(await scheduleCards().map(\.subjectID))
+        let waiting = schedules.tasks.filter { $0.approval == .pending && $0.createdBy != nil && !cards.contains($0.id) }
+        let ids = Set(waiting.map(\.id))
+        for id in missingScheduleCards.keys where !ids.contains(id) { missingScheduleCards[id] = nil }
+        for task in waiting {
+            let carried = missingScheduleCards[task.id]
+            guard await raiseScheduleCard(task, requestedBy: carried?.requestedBy ?? nil, caution: carried?.caution ?? nil) else { return }
+        }
+    }
+
+    /// Admits one approval card together with the payload its answer acts on (R6). The payload is kept only once the card
+    /// is shown, and the oldest one past `limit` is let go only then: a refused card changes nothing accepted before.
+    func admitCard<Payload>(
+        _ request: AppRequest, subject: String, payload: Payload, in map: ReferenceWritableKeyPath<ExtrasHub, [String: Payload]>, limit: Int
+    ) async throws {
+        self[keyPath: map][subject] = payload
+        do {
+            try await core.putAppRequest(request)
+        } catch {
+            self[keyPath: map][subject] = nil
+            throw error
+        }
+        while self[keyPath: map].count > limit, let oldest = self[keyPath: map].keys.filter({ $0 != subject }).sorted().first {
+            self[keyPath: map][oldest] = nil
+        }
     }
 
     private func projectTask(_ arguments: JSONValue, _ caller: ExtrasCaller) throws -> ScheduledTask {
@@ -600,7 +653,12 @@ public final class ExtrasHub {
                         detail: "The visual asks to load content from: \(result.needsApproval.joined(separator: ", ")). Until you allow it, it shows without those resources.",
                         scope: result.needsApproval.joined(separator: ", "), subjectID: result.id)),
                 received: .now)
-            try await core.putAppRequest(request)
+            // The visual exists already: a refused card does not undo it, and the agent is told what happened (R6).
+            do {
+                try await core.putAppRequest(request)
+            } catch {
+                return ClientMCPResult(text: result.text + "\nIts network access could not be asked for (\(EngineCore.openAppRequestLimit) requests are already waiting for the user), so it shows without those resources.")
+            }
         }
         return ClientMCPResult(text: result.text)
     }
@@ -852,9 +910,7 @@ extension ExtrasHub {
             let text = try await runSecretCommand(pending)
             return ClientMCPResult(text: text)
         }
-        if pendingSecretCommands.count >= 16, let oldest = pendingSecretCommands.keys.sorted().first { pendingSecretCommands[oldest] = nil }
         let id = AppRequest.makeID("scmd")
-        pendingSecretCommands[id] = pending
         var access = [policy.network ? "network ON" : "no network", policy.writesProject ? "can write the project" : "project read-only"]
         access.append(policy.mounts.isEmpty
             ? "no extra folders"
@@ -867,7 +923,7 @@ extension ExtrasHub {
                     detail: "Secret: “\(entry.label)” as $\(name)\nRuns in: \(caller.directory) (one-shot container: \(access.joined(separator: ", ")))\nCommand:\n\(command)",
                     scope: caller.projectDirectory, subjectID: id, allowsAlways: true, digest: digest)),
             received: .now)
-        try await core.putAppRequest(request)
+        try await admitCard(request, subject: id, payload: pending, in: \.pendingSecretCommands, limit: 16)
         return ClientMCPResult(
             text: "Asked the user to approve this exact command for “\(entry.label)” (a card shows it). If they allow it, it runs and you are woken with its output; if not, you are told. End your turn now.")
     }

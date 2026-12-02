@@ -395,6 +395,7 @@ public final class Engine {
         await terminals.shutdown()
         environments.stop()
         git.shutdown()
+        gitProjects.stop()
         await browser.shutdown()
         await orchestration.shutdown()
         auto.shutdown()

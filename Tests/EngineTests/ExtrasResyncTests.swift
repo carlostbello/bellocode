@@ -196,3 +196,41 @@ struct ExtrasResyncTests {
         #expect(list.last == "u10" && list.filter { $0 == "u10" }.count == 1)
     }
 }
+
+/// 1.0.3 W13 (Astra R8): the rescan after a dropped batch reads the store in pages until none are left, so an evicted
+/// push output stays discoverable behind any number of newer messages that merely mention merge requests.
+@Suite("Merge request rescan paging", .serialized, .timeLimit(.minutes(3)))
+@MainActor
+struct MergeRequestRescanPagingTests {
+    static func message(_ id: String, session: String, created: Double, output: String) -> Message {
+        let messageID = MessageID(id)
+        let call = ToolCall(
+            callID: "c", name: "bash", status: .completed, input: RawJSON(#"{"command":"git push"}"#), output: [.text(output)])
+        return Message(
+            id: messageID, sessionID: SessionID(session), kind: .assistant(AssistantInfo(isOpen: false)), created: Timestamp(milliseconds: created),
+            parts: [Part(id: Part.makeID(message: messageID, .tool(callID: "c")), index: 0, content: .tool(call))])
+    }
+
+    /// Astra's case: one persisted actionable push, then 512 newer messages containing `merge_requests`, none cached.
+    @Test func anOlderPushBehindAFullPageOfNewerMatchesIsStillFound() async throws {
+        let engine = try makeOfflineEngine()
+        await engine.start()
+        defer { Task { await engine.stop() } }
+        let push = Self.message(
+            "msg_push", session: "ses_push", created: 1_000,
+            output: "remote:   \(GitLabFixtures.instance.baseURL)/platform/rocket/-/merge_requests/41\n")
+        var batch = StoreBatch()
+        batch.messages = [push] + (0..<ExtrasHub.rescanLimit).map { index in
+            Self.message("msg_newer\(index)", session: "ses_noise", created: 2_000 + Double(index), output: "see merge_requests in the docs")
+        }
+        try await engine.store.apply(batch)
+        #expect(await !engine.core.cachedMessages(where: MergeRequestHints.mayContain).contains { $0.id == push.id })
+
+        let found = await engine.core.rescanMessages(containing: "merge_requests", limit: ExtrasHub.rescanLimit, where: MergeRequestHints.mayContain)
+        #expect(found.map(\.id) == [push.id], "the push is found; the newer messages name no merge request")
+        // The paging also works at a page boundary and with several pages.
+        let small = await engine.core.rescanMessages(containing: "merge_requests", limit: 7, where: { _ in true })
+        #expect(small.count == ExtrasHub.rescanLimit + 1)
+        #expect(small.first?.id == push.id)
+    }
+}

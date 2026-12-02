@@ -3,7 +3,9 @@ import Foundation
 /// Which project a location belongs to: for its project MCP servers (V09), its container and the commands run for it
 /// (1.0.3 W10).
 ///
-/// A location inside a project folder belongs to that project (the deepest one when projects nest). A location under
+/// A location inside a project folder belongs to that project (the deepest one when projects nest), unless another
+/// project's worktree root inside that folder contains it at least as deeply: two projects then claim it, and it is
+/// nobody's (R3), as the helper also decides (`ExecHelperConfig.conflictedRoots`). A location under
 /// a worktree folder (the worktree parent, opencode's worktree folder, a legacy folder) belongs to a project only when
 /// the checkout there is one of that project's repository: two projects may share a custom worktree parent, and a path
 /// prefix cannot tell their worktrees apart. A location no single project owns is nobody's: callers refuse, never
@@ -41,14 +43,22 @@ enum LocationOwnership {
     private static func owner(_ claim: Claim, repositories projectRepositories: inout [String: String?]) -> String? {
         let location = standardized(claim.location)
         let direct = claim.candidates.filter { location == $0.project || location.hasPrefix($0.project + "/") }
-        if let owner = direct.max(by: { $0.project.count < $1.project.count }) { return owner.project }
+        if let owner = direct.max(by: { $0.project.count < $1.project.count }) {
+            // Another project's worktree root as deep as the folder's own deepest root (R3: a custom worktree parent
+            // inside this project's folder). The helper picks by the longest root, so a direct answer here would
+            // disagree with it: neither project owns it.
+            let ownRoot = standardized(owner.root)
+            let rivals = claim.candidates.filter { $0.project != owner.project && standardized($0.root).count >= ownRoot.count }
+            return rivals.isEmpty ? owner.project : nil
+        }
         var verified: Set<String> = []
         var identified = false
         for candidate in claim.candidates {
             guard let checkout = repository(containing: location, within: candidate.root) else { continue }
             identified = true
             let own = projectRepositories[candidate.project] ?? {
-                let value = repository(containing: candidate.project, within: candidate.project)
+                // The project's own repository may be above its folder (a project opened at `repo/sample`, R4).
+                let value = projectRepository(candidate.project)
                 projectRepositories[candidate.project] = .some(value)
                 return value
             }()
@@ -87,6 +97,10 @@ enum LocationOwnership {
         }
         return nil
     }
+
+    /// The git common directory of the repository a project folder is in: its own `.git`, or the nearest one above it
+    /// (a project opened at a subfolder of its repository, R4). nil when it is in no repository.
+    static func projectRepository(_ project: String) -> String? { repository(containing: project, within: "/") }
 
     private static func standardized(_ path: String) -> String { (path as NSString).standardizingPath }
 

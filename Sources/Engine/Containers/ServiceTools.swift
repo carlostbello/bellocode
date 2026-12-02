@@ -118,7 +118,6 @@ extension Engine {
                 return await restartNow(model.directory, service: service)
             }
             let id = AppRequest.makeID("svc")
-            if pendingServiceRestarts.count >= 16, let oldest = pendingServiceRestarts.keys.sorted().first { pendingServiceRestarts[oldest] = nil }
             pendingServiceRestarts[id] = PendingServiceRestart(sessionID: caller, projectDirectory: model.directory, service: service)
             let request = AppRequest(
                 id: AppRequest.makeID("svr"), sessionID: caller,
@@ -132,6 +131,10 @@ extension Engine {
             } catch {
                 pendingServiceRestarts[id] = nil
                 return .error(ExtrasError.message(error))
+            }
+            // An older payload is let go only once this card is shown: a refused card evicts nothing (R6).
+            while pendingServiceRestarts.count > 16, let oldest = pendingServiceRestarts.keys.filter({ $0 != id }).sorted().first {
+                pendingServiceRestarts[oldest] = nil
             }
             return ClientMCPResult(text: "Asked the user to approve restarting “\(service)” (a card shows it). If they allow it, it restarts and you are woken with the result. End your turn now.")
         default:

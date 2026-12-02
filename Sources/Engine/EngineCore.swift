@@ -102,6 +102,10 @@ actor EngineCore {
     /// Wakes the Auto service when requests enter triage (a signal only: the requests stay in the projection state, so
     /// nothing is lost when signals coalesce).
     private var autoTriageSignal: AsyncStream<Void>.Continuation?
+    /// "An open request was answered after one was refused for the limit" (R6): a card that could not be shown then
+    /// (a scheduled task waiting for approval) is raised now. Coalescing; one listener (`ExtrasHub`).
+    private var appRequestSlotSignal: AsyncStream<Void>.Continuation?
+    private var appRequestRefusedSinceFree = false
     /// Risk notices not yet taken by the Auto service (bounded; overflow is counted and shown, never silent).
     private var riskNoticeOutbox: [RiskNoticeEvent] = []
     private var riskNoticesDropped = 0
@@ -2452,14 +2456,21 @@ actor EngineCore {
         pipeline.state.messages.messages(where: predicate)
     }
 
-    /// Messages passing `predicate` for a rescan after a dropped change batch (A14), oldest first: the newest `limit`
-    /// in the store whose JSON contains `text` (written first, so nothing pending is missed) and every cached one. A
-    /// message evicted from the cache before the rescan is still found. Bounded by `limit` plus the cache.
+    /// Messages passing `predicate` for a rescan after a dropped change batch (A14), oldest first: every one in the store
+    /// whose JSON contains `text` (written first, so nothing pending is missed; read in pages of `limit`, R8) and every
+    /// cached one. A message evicted from the cache before the rescan is still found, however many newer ones match.
     func rescanMessages(containing text: String, limit: Int, where predicate: @Sendable (Message) -> Bool) async -> [Message] {
         await flushWrites()
         var byID: [MessageID: Message] = [:]
+        // Every stored match, newest first in pages of `limit` (R8): a cut at the newest page would hide an older
+        // output behind newer messages that merely contain the text. Only the matches the predicate keeps are held.
+        var cursor: MessageSortKey?
         do {
-            for message in try await store.messages(containing: text, limit: limit) where predicate(message) { byID[message.id] = message }
+            repeat {
+                let page = try await store.messages(containing: text, limit: limit, before: cursor)
+                for message in page where predicate(message) { byID[message.id] = message }
+                cursor = page.count < limit ? nil : page.first.map { MessageSortKey(created: $0.created, id: $0.id) }
+            } while cursor != nil
         } catch {
             EngineSignposts.log.error("the rescan could not read stored messages; only cached ones are scanned")
         }
@@ -2516,6 +2527,7 @@ extension EngineCore {
            pipeline.state.pending.values.reduce(0, { $0 + ($1.isAppOwned ? 1 : 0) }) >= Self.openAppRequestLimit
         {
             statistics.appRequestsRefused += 1
+            appRequestRefusedSinceFree = true
             throw ExtrasError("\(Self.openAppRequestLimit) requests are already waiting for the person, so this one was not shown. Nothing was done; end your turn and say what you need.")
         }
         var reduction = Reduction()
@@ -2525,9 +2537,22 @@ extension EngineCore {
 
     func resolveAppRequest(_ id: String) {
         guard id.hasPrefix(AppRequest.idPrefix) else { return }
+        let wasOpen = pipeline.state.pending[id] != nil
         var reduction = Reduction()
         pipeline.state.resolvePending(id, into: &reduction)
         commitAppRequestChange(reduction)
+        if wasOpen, appRequestRefusedSinceFree {
+            appRequestRefusedSinceFree = false
+            appRequestSlotSignal?.yield()
+        }
+    }
+
+    /// A coalescing signal: each element means "a slot freed after a card was refused for the limit" (R6).
+    func appRequestSlotSignals() -> AsyncStream<Void> {
+        appRequestSlotSignal?.finish()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        appRequestSlotSignal = continuation
+        return stream
     }
 
     func appRequest(_ id: String) -> AppRequest? {
