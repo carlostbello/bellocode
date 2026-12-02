@@ -847,14 +847,13 @@ extension ExtrasHub {
 }
 
 extension ExtrasHub: ScheduleRunner {
-    public func startThread(
-        directory: String, title: String, prompt: String, agent: String?, model: ModelSelection?, permissionMode: PermissionMode?
+    public func createThread(
+        directory: String, title: String, agent: String?, model: ModelSelection?, permissionMode: PermissionMode?
     ) async throws -> SessionID {
         guard let engine else { throw ExtrasError("BelloCode is shutting down.") }
         // The approved mode is part of the creation and confirmed by the server; on any failure nothing is sent (S2).
-        let session = try await engine.createThread(in: directory, title: title, agent: agent, model: model, permissionMode: permissionMode)
-        _ = try await engine.send(prompt, to: session.id)
-        return session.id
+        // The scheduler sends the prompt next (and, if that cannot reach opencode, again into this thread: F12).
+        return try await engine.createThread(in: directory, title: title, agent: agent, model: model, permissionMode: permissionMode).id
     }
 
     public func send(_ prompt: String, to thread: SessionID) async throws {

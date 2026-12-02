@@ -299,8 +299,8 @@ struct BackgroundModelMockTests {
 
     final class RecordingRunner: ScheduleRunner {
         var models: [ModelSelection?] = []
-        func startThread(
-            directory: String, title: String, prompt: String, agent: String?, model: ModelSelection?, permissionMode: PermissionMode?
+        func createThread(
+            directory: String, title: String, agent: String?, model: ModelSelection?, permissionMode: PermissionMode?
         ) async throws -> SessionID {
             models.append(model)
             return SessionID("ses_run\(models.count)")

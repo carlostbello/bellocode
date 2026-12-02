@@ -64,8 +64,8 @@ struct PermissionPolicyTests {
         await harness.server.injectHTTPFault(
             HTTPFault(method: "POST", pathPrefix: "/api/session", action: .respond(status: 400, body: #"{"error":"bad rules"}"#, contentType: "application/json")))
         await #expect(throws: (any Error).self) {
-            _ = try await engine.extras.startThread(
-                directory: Self.project, title: "Scheduled", prompt: "do it", agent: "build", model: nil, permissionMode: .ask)
+            _ = try await engine.extras.createThread(
+                directory: Self.project, title: "Scheduled", agent: "build", model: nil, permissionMode: .ask)
         }
         #expect(await prompts(harness) == 0, "the scheduled prompt is never sent when the mode was not applied")
     }
