@@ -180,11 +180,13 @@ public final class ModelPickerModel {
 
         let byID = Dictionary(models.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var sections: [Section] = []
-        let favourites = prefs.favourites.compactMap { byID[$0] }
+        // A hidden model is hidden everywhere, Favourites and Recent included, unless hidden ones are shown (NEON-09).
+        func listed(_ id: String) -> Bool { showsHidden || !prefs.hidden.contains(id) }
+        let favourites = prefs.favourites.filter(listed).compactMap { byID[$0] }
         if !favourites.isEmpty {
             sections.append(Section(id: "favourites", title: "Favourites", rows: favourites.map { row($0, section: "favourites") }))
         }
-        let recents = prefs.recents.filter { !prefs.isFavourite($0) }.compactMap { byID[$0] }.prefix(5)
+        let recents = prefs.recents.filter { !prefs.isFavourite($0) && listed($0) }.compactMap { byID[$0] }.prefix(5)
         if !recents.isEmpty {
             sections.append(Section(id: "recent", title: "Recent", rows: recents.map { row($0, section: "recent") }))
         }
