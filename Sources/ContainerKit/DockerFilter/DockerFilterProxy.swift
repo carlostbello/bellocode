@@ -273,8 +273,7 @@ public final class DockerFilterProxy: Sendable {
                     guard size <= limit - total else { throw HTTPParseError.bodyTooLarge(limit: limit) }
                     buffered = Data(buffered[line.upperBound...])
                     if size == 0 {
-                        // Trailer section: skip to the empty line.
-                        while buffered.range(of: Data("\r\n".utf8)) == nil { try await fill() }
+                        try await skipTrailerSection()
                         finished = true
                         return nil
                     }
@@ -294,6 +293,29 @@ public final class DockerFilterProxy: Sendable {
             total += piece.count
             if total > limit { throw HTTPParseError.bodyTooLarge(limit: limit) }
             return piece
+        }
+
+        /// The most bytes a chunked body's trailer section may take, its final empty line included (NEON-07).
+        static let maxTrailerBytes = 8 * 1024
+
+        /// Consumes the trailer section after the last chunk: `*( field-line CRLF ) CRLF` (RFC 9112 §7.1), bounded by
+        /// `maxTrailerBytes`. Trailers are dropped, never forwarded. A sender that never ends the section (or sends too
+        /// much of it) is refused instead of growing `buffered` without limit (NEON-07, rule 5).
+        mutating func skipTrailerSection() async throws {
+            let crlf = Data("\r\n".utf8)
+            var consumed = 0
+            while true {
+                while buffered.range(of: crlf) == nil {
+                    if consumed + buffered.count > Self.maxTrailerBytes { throw HTTPParseError.malformedChunk }
+                    try await fill()
+                }
+                let line = buffered.range(of: crlf)!
+                consumed += line.upperBound - buffered.startIndex
+                guard consumed <= Self.maxTrailerBytes else { throw HTTPParseError.malformedChunk }
+                let empty = line.lowerBound == buffered.startIndex
+                buffered = Data(buffered[line.upperBound...])
+                if empty { return }
+            }
         }
 
         mutating func readAll() async throws -> Data {
