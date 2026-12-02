@@ -101,9 +101,12 @@ import Testing
         changes.panel.diff.selectLines(path: "Sources/App/main.swift", side: .new, 2...2)
         let target = try #require(changes.panel.diff.commentTarget)
         #expect(target.lines == 2...2 && target.quoted == "print(3)")
-        changes.changesPanel(
+        // The composer takes no edits until it has observed its loaded draft (R6); under load that can trail the switch.
+        #expect(await waitUntil(timeout: .seconds(10)) { driver.composer?.isLoadingDraft == false })
+        let accepted = changes.changesPanel(
             changes.panel,
             addComment: DiffReviewComment(path: target.file.path, side: target.side, startLine: 2, endLine: 2, quoted: target.quoted, text: "Why 3?"))
+        #expect(accepted, "the loaded composer accepts the review comment")
         let composer = try #require(driver.composer)
         let attachment = try #require(composer.currentDraft().attachments.last)
         #expect(attachment.name == "Review Sources/App/main.swift:2.md")

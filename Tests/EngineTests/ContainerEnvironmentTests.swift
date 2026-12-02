@@ -310,9 +310,12 @@ struct ContainerEnvironmentTests {
         #expect(model.phase == .ready, "a failed stop is not an idle container")
 
         // Known idle and the stop succeeds: idle.
+        // A check still in flight from the failed-stop phase may stamp activity after this point, so keep it in the past.
         runtime.state.withLock { $0.stopFails = false }
-        model.lastActivity = .distantPast
-        #expect(await waitFor { model.phase == .idle })
+        #expect(await waitFor {
+            model.lastActivity = .distantPast
+            return model.phase == .idle
+        })
     }
 
     /// N30: computing the container setting (main actor, every configuration write) creates nothing; the worktree
