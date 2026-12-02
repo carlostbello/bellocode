@@ -31,6 +31,8 @@ export type Overrides = {
   agents?: Array<{ id: string; mode: string }>
   /** `ctx.permission.assert`: rejects to deny (default: allowed, recorded in `calls.asserts`). */
   permissionAssert?: (input: any) => Promise<any>
+  /** `ctx.tool.list()` of this location (the app's client-MCP tools appear here while BelloCode serves them). */
+  toolList?: () => Promise<any[]> | any[]
   /** A fresh copy of server.ts per distinct value: a restarted server, with none of the module's memory. */
   restart?: string
 }
@@ -180,7 +182,7 @@ export async function makePlugin(overrides: Overrides = {}, options: Record<stri
     tool: {
       hook: addHook("tool"),
       transform: async (callback: any) => callback({ add: (tool: any) => tools.push(tool), list: () => [] }),
-      list: async () => [],
+      list: async () => (overrides.toolList ? await overrides.toolList() : []),
     },
     rpc: {
       register: async (_spec: any, handlers: Record<string, (input: any) => Promise<any>>) => {

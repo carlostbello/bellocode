@@ -109,9 +109,11 @@ public final class OrchestrationService {
     public private(set) var awaitingTools: [String: Int] = [:]
     /// How long a first prompt waits for the tools in its location before it is sent without them.
     @ObservationIgnored var appToolsWait: Duration = .seconds(10)
+    /// How long the plugin's view of a location is polled for the tools after opencode asked for them.
+    @ObservationIgnored var appToolsConfirmLimit: Duration = .seconds(5)
 
     /// The client-MCP server name: tools appear to the agent as `bellocode_app_<tool>`.
-    public static let appServerName = "bellocode_app"
+    public nonisolated static let appServerName = "bellocode_app"
     /// Locations served at once (each holds one WebSocket per client-MCP server). Above it the least recently active
     /// locations go first; a thread that starts running in one gets it back at once (F01).
     public static let maxHostedLocations = 32
@@ -369,21 +371,66 @@ public final class OrchestrationService {
                 name: Self.appServerName, directory: directory, dialer: WebSocketClientMCPDialer(connection: client.connection),
                 provider: AppToolProvider(service: self))
             hosts[directory] = host
+            await host.observeState { [weak self] state in
+                guard state != .connected else { return }
+                Task { @MainActor [weak self] in self?.hostDisconnected(directory, host: host) }
+            }
             await host.start()
         }
     }
 
     public var hostedDirectories: [String] { Array(hosts.keys).sorted() }
 
-    /// opencode listed the app tools at `directory`: steps there have them; prompts waiting for them go.
+    /// opencode asked for the app tools at `directory`. That is not yet the moment a step there has them: opencode
+    /// registers them after our answer (about 0.1 s later on 2.3.2, FV04). The location counts as having the tools once
+    /// the plugin's view of it (`bellocode.info` → `appTools`, the registry a step's tools are taken from) lists them.
     func appToolsListed(directory: String) {
         appToolListings += 1
-        guard hosts[directory] != nil else { return }
-        listedLocations.insert(directory)
-        for waiter in (toolWaiters[directory] ?? [:]).values { waiter.yield() }
+        guard let host = hosts[directory] else { return }
+        let core = self.core
+        let limit = appToolsConfirmLimit
+        tasks.set(
+            "confirm-tools:\(directory)",
+            Task { [weak self] in
+                let confirmed = await Self.confirmAppTools(in: directory, limit: limit) { try await core.currentClient() }
+                guard let self, !Task.isCancelled, confirmed, self.hosts[directory] === host else { return }
+                self.listedLocations.insert(directory)
+                for waiter in (self.toolWaiters[directory] ?? [:]).values { waiter.yield() }
+            })
     }
 
-    /// Whether opencode has the app tools at `directory` (listed since its host started).
+    /// Polls the plugin at `directory` until it lists an app tool (true), or `limit` passes (false). A plugin that does
+    /// not report `appTools`, or a server without the plugin, cannot confirm: opencode's request for the list is then
+    /// the best signal there is (true).
+    nonisolated static func confirmAppTools(
+        in directory: String, limit: Duration, client: @Sendable () async throws -> OpenCodeClient
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + limit
+        while !Task.isCancelled {
+            do {
+                let info = try await client().orchestrationInfo(directory: directory, attempts: 1)
+                guard let tools = info.appTools else { return true }
+                if tools.contains(where: { $0.id.hasPrefix(appServerName + "_") }) { return true }
+            } catch let error as BrowserRPCError {
+                // The location is still activating (`rpc.unavailable`): ask again. Anything else: no plugin to ask.
+                guard case .rpc(let type, _) = error, type.hasSuffix("unavailable") else { return true }
+            } catch {
+                return false
+            }
+            guard ContinuousClock.now < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return false
+    }
+
+    /// The host at `directory` lost its socket: opencode dropped the tools there until it lists them again.
+    private func hostDisconnected(_ directory: String, host: ClientMCPHost) {
+        guard hosts[directory] === host else { return }
+        listedLocations.remove(directory)
+        tasks.cancel("confirm-tools:\(directory)")
+    }
+
+    /// Whether opencode has the app tools at `directory` (the plugin listed them since its host connected).
     public func hasAppTools(in directory: String) -> Bool { listedLocations.contains(directory) }
 
     /// Whether a first prompt in `directory` is waiting for the app tools there (the composer says so).

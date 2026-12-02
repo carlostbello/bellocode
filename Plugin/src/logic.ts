@@ -420,6 +420,44 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 /** Runs async work one at a time per key (F08: every read-modify-write of one session's metadata in this server
  *  process). A failed step does not block the next. Keys are dropped once their chain drains, so it stays bounded by
  *  the work in flight. */
+/** Each location instance's view of the app's tools there, by directory (FV04). A thread the plugin starts in another
+ *  location (a delegated child moved into a worktree, a created thread in its own worktree) is prompted from the
+ *  caller's instance, so that instance asks the target location's instance, through this module-level registry, whether
+ *  opencode has the app's tools there yet: its `ctx.tool.list()` is the registry a step's tools come from. */
+export class AppToolProbes {
+  private probes = new Map<string, () => Promise<number>>()
+
+  /** Registers a location's probe (the number of app tools it has); returns the unregister function. */
+  register(directory: string, probe: () => Promise<number>): () => void {
+    this.probes.set(directory, probe)
+    return () => {
+      if (this.probes.get(directory) === probe) this.probes.delete(directory)
+    }
+  }
+
+  /** App tools in `directory` (0 when its location is not loaded yet or the probe fails). */
+  async count(directory: string | undefined): Promise<number> {
+    const probe = directory ? this.probes.get(directory) : undefined
+    if (!probe) return 0
+    try {
+      return await probe()
+    } catch {
+      return 0
+    }
+  }
+
+  /** Waits until `directory` has app tools ("ready"), at most `ms` ("timeout"). */
+  async wait(directory: string, ms: number, poll = 50, signal?: AbortSignal): Promise<"ready" | "timeout"> {
+    const deadline = Date.now() + ms
+    for (;;) {
+      if ((await this.count(directory)) > 0) return "ready"
+      const left = deadline - Date.now()
+      if (left <= 0 || signal?.aborted) return "timeout"
+      await sleep(Math.min(poll, left), signal)
+    }
+  }
+}
+
 export class KeyedLock {
   private chains = new Map<string, Promise<unknown>>()
 

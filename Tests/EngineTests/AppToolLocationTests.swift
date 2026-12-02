@@ -127,6 +127,37 @@ struct FirstPromptAppToolsTests {
         await fixture.stop()
     }
 
+    /// FV04: opencode asking for the tool list is not the moment a step has the tools (it registers them after the
+    /// answer). The wait ends only once the plugin's view of the location (`bellocode.info` → `appTools`) lists them.
+    @Test func theWaitEndsOnlyWhenThePluginListsTheTools() async throws {
+        let fixture = try await start()
+        let engine = fixture.engine
+        let session = try await engine.createThread(in: fixture.worktree, title: "new worktree")
+        let thread = engine.openThread(session.id)
+        try await waitUntil("known") { thread.session != nil }
+        // The plugin's answers are held from here; the socket is let through and opencode lists the tools.
+        await fixture.harness.server.clearHTTPFaults()
+        await fixture.harness.server.injectHTTPFault(
+            HTTPFault(pathPrefix: "/api/rpc/bellocode/info", action: .holdRequest(gate: "info"), count: nil))
+        await fixture.harness.server.releaseResponses(gate: "client-mcp")
+        let send = Task { await thread.send("hello") }
+        let listed = await waitUntilAsync(timeout: .seconds(20)) {
+            await fixture.harness.server.clientMCPConnections().contains { $0.directory == fixture.worktree && !$0.tools.isEmpty }
+        }
+        #expect(listed, "opencode has asked for and received the tool list")
+        #expect(thread.isWaitingForAppTools, "still waiting: the plugin has not confirmed the tools")
+        #expect(!engine.orchestration.hasAppTools(in: fixture.worktree))
+        #expect(await fixture.harness.server.promptBodies().isEmpty, "nothing is delivered before the plugin sees the tools")
+        await fixture.harness.server.clearHTTPFaults()
+        await fixture.harness.server.releaseResponses(gate: "info")
+        let id = await send.value
+        #expect(id != nil, "\(String(describing: thread.lastError))")
+        #expect(engine.orchestration.hasAppTools(in: fixture.worktree))
+        #expect(await fixture.harness.server.promptBodies().count == 1)
+        thread.close()
+        await fixture.stop()
+    }
+
     @Test func aPromptIsSentAfterTheBoundedWait() async throws {
         let fixture = try await start()
         let engine = fixture.engine

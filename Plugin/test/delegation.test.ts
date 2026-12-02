@@ -203,3 +203,44 @@ describe("create_threads agent", () => {
     await plugin.dispose()
   })
 })
+
+// FV04: a thread the plugin starts in another location is prompted only once opencode has BelloCode's app tools there
+// (that location's `ctx.tool.list()`), bounded, and only while the app serves its tools at all.
+describe("first prompt in another location waits for the app tools", () => {
+  const appTool = { id: "bellocode_app_queue" }
+
+  test("a worktree child is prompted only after its location has the app tools", async () => {
+    let ready = false
+    const parent = await makePlugin({ toolList: () => [appTool] })
+    parent.add({ id: "ses_caller" })
+    // The worktree's own instance (the same module), whose tools arrive later.
+    const worktree = await makePlugin({ location: "/worktrees/wt1", toolList: () => (ready ? [appTool] : []) })
+    const call = parent.run("delegate_task", { task: "t", description: "d", workspace: "worktree" })
+    await Bun.sleep(150)
+    expect(parent.calls.prompts).toEqual([])
+    ready = true
+    const result = await call
+    expect(parent.calls.prompts.map((item) => item.sessionID)).toEqual(["ses_001"])
+    expect(result.content).not.toContain("not available")
+    await worktree.dispose()
+    await parent.dispose()
+  })
+
+  test("the wait is bounded and the result says the tools were missing", async () => {
+    const parent = await makePlugin({ toolList: () => [appTool] }, { appToolsWaitMs: 200 })
+    parent.add({ id: "ses_caller" })
+    const result = await parent.run("create_threads", { threads: [{ title: "a", prompt: "go" }], workspace: "worktree" })
+    expect(parent.calls.prompts.length).toBe(1)
+    expect(result.content).toContain("app tools were not available in /worktrees/wt1")
+    await parent.dispose()
+  })
+
+  test("without the app (no app tools here) nothing waits", async () => {
+    const parent = await makePlugin({}, { appToolsWaitMs: 60_000 })
+    parent.add({ id: "ses_caller" })
+    const result = await parent.run("delegate_task", { task: "t", description: "d", workspace: "worktree" })
+    expect(parent.calls.prompts.length).toBe(1)
+    expect(result.content).not.toContain("not available")
+    await parent.dispose()
+  })
+})
