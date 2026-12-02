@@ -57,6 +57,8 @@ public final class GitProjectService {
     @ObservationIgnored let git: GitService
     @ObservationIgnored let provider: @MainActor () -> GitLabProvider?
     @ObservationIgnored let addProject: @MainActor (String) async -> Void
+    /// Staging folders of clones running in this process: never removed as leftovers.
+    @ObservationIgnored private var activeStaging: Set<String> = []
 
     init(git: GitService, provider: @escaping @MainActor () -> GitLabProvider?, addProject: @escaping @MainActor (String) async -> Void) {
         self.git = git
@@ -88,7 +90,7 @@ public final class GitProjectService {
     @discardableResult
     public func clone(url: String, into destination: String) throws -> GitCloneJob {
         let manager = FileManager.default
-        if manager.fileExists(atPath: destination), !((try? manager.contentsOfDirectory(atPath: destination)) ?? []).isEmpty {
+        if manager.fileExists(atPath: destination), !Self.isEmptyForClone(destination) {
             throw GitError.failed(command: "clone", status: 1, message: "The folder \((destination as NSString).abbreviatingWithTildeInPath) already exists and is not empty.")
         }
         let parent = (destination as NSString).deletingLastPathComponent
@@ -99,6 +101,7 @@ public final class GitProjectService {
         let runner = git.runner
         try manager.createDirectory(atPath: destination, withIntermediateDirectories: true)
         let staging = Self.stagingPath(for: destination)
+        activeStaging.insert(staging)
         let add = addProject
         Task { await add(destination) }
         job.task = Task { [weak self, weak job] in
@@ -116,6 +119,7 @@ public final class GitProjectService {
                 result = .failed((error as? GitError)?.userMessage ?? "The clone failed.")
             }
             if result != .finished { Self.discardStaging(staging) }
+            self?.activeStaging.remove(staging)
             if result == .finished { self?.git.refreshAll(under: destination) }
             job?.finish(result)
         }
@@ -133,15 +137,74 @@ public final class GitProjectService {
         let message: String
     }
 
+    /// Finder's folder metadata: Finder (or the app, showing the folder) may write it into the opened destination. It is
+    /// the only entry a destination may hold and still count as empty; it is removed before the clone is moved in.
+    nonisolated static let finderMetadata = ".DS_Store"
+
+    /// Whether `directory` is empty but for Finder's `.DS_Store`.
+    nonisolated static func isEmptyForClone(_ directory: String) -> Bool {
+        ((try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []).allSatisfy { $0 == finderMetadata }
+    }
+
     /// Replaces the (empty) destination folder with the finished clone in one `rename(2)`. POSIX allows that only
-    /// while the destination is an empty directory (or absent), so content added there is never replaced.
+    /// while the destination is an empty directory (or absent), so content added there is never replaced. A `.DS_Store`
+    /// alone is removed first (a regular file only, by `unlink`); Finder may write it again before the rename, so that
+    /// case is retried a few times.
     nonisolated static func moveIntoPlace(_ staging: String, _ destination: String) throws {
-        guard rename(staging, destination) != 0 else { return }
-        let code = errno
+        var code: Int32 = 0
+        for _ in 0..<3 {
+            removeFinderMetadata(destination)
+            if rename(staging, destination) == 0 { return }
+            code = errno
+            guard code == ENOTEMPTY || code == EEXIST, isEmptyForClone(destination) else { break }
+        }
         if code == ENOTEMPTY || code == EEXIST {
             throw CloneConflict(message: "Files were added to \((destination as NSString).abbreviatingWithTildeInPath) while it was cloning, so the clone was not put there and nothing in the folder was changed. Move those files elsewhere, then choose Retry.")
         }
         throw CloneConflict(message: "The clone finished but could not be moved into \((destination as NSString).abbreviatingWithTildeInPath) (\(String(cString: strerror(code)))). Nothing in the folder was changed.")
+    }
+
+    /// Removes `directory/.DS_Store` when it is the folder's only entry and a regular file; nothing else, ever.
+    nonisolated static func removeFinderMetadata(_ directory: String) {
+        guard (try? FileManager.default.contentsOfDirectory(atPath: directory)) == [finderMetadata] else { return }
+        let path = (directory as NSString).appendingPathComponent(finderMetadata)
+        var info = stat()
+        guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return }
+        unlink(path)
+    }
+
+    /// Whether `entry` is exactly a staging folder name `stagingPath(for:)` makes for a destination named `name`:
+    /// `.<name>.bellocode-clone-` and eight lowercase hexadecimal digits.
+    nonisolated static func isStagingName(_ entry: String, forDestinationNamed name: String) -> Bool {
+        let prefix = ".\(name).bellocode-clone-"
+        guard entry.hasPrefix(prefix) else { return false }
+        let suffix = entry.dropFirst(prefix.count)
+        return suffix.count == 8 && suffix.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    }
+
+    /// Removes the staging folders a clone left beside these project folders when the app died mid-clone (W6). Only
+    /// folders (never a symbolic link) whose name is exactly the pattern for that project's name, and none of a clone
+    /// running in this process; anything else is never touched. Returns the paths removed. Called at launch, off the
+    /// main actor.
+    public func removeLeftoverStaging(projectDirectories: [String]) async -> [String] {
+        await Self.removeLeftoverStaging(projectDirectories, keeping: activeStaging)
+    }
+
+    @concurrent
+    nonisolated static func removeLeftoverStaging(_ projectDirectories: [String], keeping active: Set<String>) async -> [String] {
+        var removed: [String] = []
+        for destination in Set(projectDirectories.map { ($0 as NSString).standardizingPath }) {
+            let parent = (destination as NSString).deletingLastPathComponent
+            let name = (destination as NSString).lastPathComponent
+            guard !name.isEmpty, name != "/", let entries = try? FileManager.default.contentsOfDirectory(atPath: parent) else { continue }
+            for entry in entries where isStagingName(entry, forDestinationNamed: name) {
+                let path = (parent as NSString).appendingPathComponent(entry)
+                var info = stat()
+                guard !active.contains(path), lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { continue }
+                if (try? FileManager.default.removeItem(atPath: path)) != nil { removed.append(path) }
+            }
+        }
+        return removed.sorted()
     }
 
     /// Removes a clone's private staging folder (only ever a path made by `stagingPath(for:)`).

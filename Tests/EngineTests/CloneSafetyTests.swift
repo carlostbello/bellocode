@@ -80,5 +80,99 @@ struct CloneSafetyTests {
         #expect(refusal.contains("nothing was sent"))
         #expect(await service.sendRefusal(for: repo.path) == nil)
     }
+
+    /// W6: Finder (or the app showing the folder) writes `.DS_Store` into the opened destination. That alone does not
+    /// count as content: the clone still lands, and the file is gone (the finished clone replaced the folder).
+    @Test func aFinderDSStoreDoesNotBlockTheClone() async throws {
+        let repo = try await TempRepo.make(files: ["README.md": "origin\n"])
+        defer { repo.remove() }
+        let service = Self.service(repo.runner)
+        let parent = repo.base.appending(path: "clones").path
+        let destination = parent + "/project"
+        let job = try service.clone(url: repo.path, into: destination)
+        try Data([0, 0, 0, 1]).write(to: URL(filePath: destination + "/.DS_Store"))
+        await job.waitUntilDone()
+        #expect(job.state == .finished, "\(job.state)")
+        #expect(FileManager.default.contents(atPath: destination + "/README.md") == Data("origin\n".utf8))
+        #expect(!FileManager.default.fileExists(atPath: destination + "/.DS_Store"))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: parent) == ["project"])
+    }
+
+    /// W6: a destination holding only `.DS_Store` may be chosen; one with `.DS_Store` and anything else conflicts, and
+    /// neither file is touched.
+    @Test func onlyTheDSStoreIsIgnored() async throws {
+        let repo = try await TempRepo.make(files: ["README.md": "origin\n"])
+        defer { repo.remove() }
+        let service = Self.service(repo.runner)
+        let parent = repo.base.appending(path: "clones").path
+        let destination = parent + "/project"
+        try FileManager.default.createDirectory(atPath: destination, withIntermediateDirectories: true)
+        try Data([1]).write(to: URL(filePath: destination + "/.DS_Store"))
+        let job = try service.clone(url: repo.path, into: destination)
+        try Data("mine\n".utf8).write(to: URL(filePath: destination + "/my-note.txt"))
+        await job.waitUntilDone()
+        guard case .failed(let message) = job.state else { Issue.record("expected a conflict, got \(job.state)"); return }
+        #expect(message.contains("Files were added"))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: destination).sorted() == [".DS_Store", "my-note.txt"])
+        #expect(FileManager.default.contents(atPath: destination + "/.DS_Store") == Data([1]))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: parent) == ["project"])
+    }
+
+    /// W6: staging folders a crash left beside a project are removed, by their exact name pattern only: not another
+    /// project's, not near misses, not a file or a symbolic link with the name, not a clone still running.
+    @Test func leftoverStagingIsRemovedByItsExactPatternOnly() async throws {
+        let base = FileManager.default.temporaryDirectory.appending(path: "bellocode-staging-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        let manager = FileManager.default
+        let project = base + "/project"
+        try manager.createDirectory(atPath: project, withIntermediateDirectories: true)
+        func folder(_ name: String) throws -> String {
+            let path = base + "/" + name
+            try manager.createDirectory(atPath: path + "/.git", withIntermediateDirectories: true)
+            return path
+        }
+        let stale = try folder(".project.bellocode-clone-0a1b2c3d")
+        let running = try folder(".project.bellocode-clone-ffffffff")
+        let kept = [
+            try folder(".project.bellocode-clone-ABCDEF01"), try folder(".project.bellocode-clone-0a1b2c3"),
+            try folder(".project.bellocode-clone-0a1b2c3d9"), try folder(".other.bellocode-clone-0a1b2c3d"),
+            try folder("project.bellocode-clone-0a1b2c3d"), try folder(".project.bellocode-clone-0a1b2c3g"),
+        ]
+        try Data().write(to: URL(filePath: base + "/.project.bellocode-clone-12345678"))
+        try manager.createSymbolicLink(atPath: base + "/.project.bellocode-clone-87654321", withDestinationPath: project)
+        let removed = await GitProjectService.removeLeftoverStaging([project, project + "/"], keeping: [running])
+        #expect(removed == [stale])
+        #expect(!manager.fileExists(atPath: stale))
+        for path in kept + [running, base + "/.project.bellocode-clone-12345678", project] { #expect(manager.fileExists(atPath: path), "\(path)") }
+        #expect((try? manager.destinationOfSymbolicLink(atPath: base + "/.project.bellocode-clone-87654321")) == project)
+    }
 }
 
+/// W6: the engine removes a crashed clone's staging folder at launch, beside a project the sidebar lists.
+@Suite("Leftover clone staging at launch", .serialized, .timeLimit(.minutes(3)))
+@MainActor
+struct CloneStagingLaunchTests {
+    @Test func launchRemovesStagingLeftBesideAListedProject() async throws {
+        let base = FileManager.default.temporaryDirectory.appending(path: "bellocode-staging-launch-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let project = base.appending(path: "repos/project").path
+        try FileManager.default.createDirectory(atPath: project, withIntermediateDirectories: true)
+        let stale = base.appending(path: "repos/.project.bellocode-clone-0a1b2c3d").path
+        try FileManager.default.createDirectory(atPath: stale + "/.git", withIntermediateDirectories: true)
+        let url = base.appending(path: "projection.sqlite")
+        do {
+            let store = try ProjectionStore(location: .file(url))
+            var batch = StoreBatch()
+            batch.registry = [ProjectEntry(directory: project, sortOrder: 0, added: .now)]
+            try await store.apply(batch)
+        }
+        var configuration = EngineConfiguration(server: .dynamic { nil }, store: .file(url))
+        configuration.writeInterval = .milliseconds(5)
+        let engine = try Engine(configuration: configuration)
+        await engine.start()
+        let removed = await waitUntilAsync(timeout: .seconds(20)) { !FileManager.default.fileExists(atPath: stale) }
+        #expect(removed, "the staging folder is gone")
+        #expect(FileManager.default.fileExists(atPath: project))
+        await engine.stop()
+    }
+}
