@@ -704,6 +704,8 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         let status = controller.pendingSends > 0 ? "Sending…" : loading && !controller.draftLoadFailed ? "Loading draft…" : ""
         statusLabel.stringValue = status
         statusLabel.isHidden = status.isEmpty
+        // A refusal because the draft was loading ends with that state: superseded by a load failure, or gone once loaded.
+        if controller.draftLoadError != nil || !loading, localError == AttachmentList.Rejection.draftLoading.message { localError = nil }
         if let failure = controller.draftLoadError {
             errorView.show(failure, retryable: true)
             errorView.isHidden = false
