@@ -207,7 +207,11 @@ public final class TranscriptController: NSObject, NSTableViewDataSource, NSTabl
     /// Cached `NSWorkspace.isVoiceOverEnabled` (asking costs up to milliseconds; configure needs it per row).
     var isVoiceOverRunning = NSWorkspace.shared.isVoiceOverEnabled
     var voiceOverObservation: NSKeyValueObservation?
-    var observers: [any NSObjectProtocol] = []
+    /// Each token with the centre it was added to: a token is removed from its own centre (NEON-03; NSWorkspace's
+    /// centre is not `NotificationCenter.default`).
+    var observers: [(center: NotificationCenter, token: any NSObjectProtocol)] = []
+
+    func observe(_ center: NotificationCenter, _ token: any NSObjectProtocol) { observers.append((center, token)) }
     public var onMeasureAllFinished: (() -> Void)?
     var lastHeaderHeight: CGFloat = TranscriptMetrics.topPadding
 
@@ -303,7 +307,7 @@ public final class TranscriptController: NSObject, NSTableViewDataSource, NSTabl
         voiceOverObservation = nil
         if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
         eventMonitor = nil
-        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        for observer in observers { observer.center.removeObserver(observer.token) }
         observers.removeAll()
         tableView.dataSource = nil
         tableView.delegate = nil

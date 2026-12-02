@@ -76,7 +76,8 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
     private var dismissedQueryLocation: Int?
     private var lastLayoutWidth: CGFloat = 0
     private var lastWindowHeight: CGFloat = 0
-    private var observers: [any NSObjectProtocol] = []
+    /// Each token with the centre it was added to, so it is removed from that centre (NEON-03).
+    private(set) var observers: [(center: NotificationCenter, token: any NSObjectProtocol)] = []
     private var lastAnnouncedCompletion: String?
 
     public init(style: ComposerStyle = ComposerStyle(), configuration: ComposerConfiguration = ComposerConfiguration()) {
@@ -94,7 +95,7 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
     isolated deinit {
         heightTask?.cancel()
         spellTask?.cancel()
-        observers.forEach(NotificationCenter.default.removeObserver)
+        for observer in observers { observer.center.removeObserver(observer.token) }
         completionPanel?.orderOut(nil)
     }
 
@@ -296,14 +297,15 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         let refreshFocus: @Sendable (Notification) -> Void = { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshFocus() }
         }
-        observers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main, using: refreshFocus))
-        observers.append(center.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main, using: refreshFocus))
-        observers.append(
-            NSWorkspace.shared.notificationCenter.addObserver(
+        observers.append((center, center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main, using: refreshFocus)))
+        observers.append((center, center.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main, using: refreshFocus)))
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        observers.append((workspaceCenter,
+            workspaceCenter.addObserver(
                 forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated { self?.applyStyle() }
-            })
+            }))
     }
 
     public override func viewDidLayout() {
