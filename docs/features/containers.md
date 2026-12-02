@@ -235,7 +235,9 @@ or with a custom worktree parent `<parent>/<name>-<hash>` (1.0.3 W10: never the 
 may share). Worktrees earlier versions made beside other projects' (directly in a custom parent, or in the old shared
 `~/.bellocode/worktrees/<name>`) are mounted one by one, only those whose `.git` file points into this project's
 `.git/worktrees/<id>` and back (`WorkspacePreferences.ownWorktrees`); they keep working with no migration. The shared
-workspace mounts the same folders.
+workspace mounts the same folders. Every project's saved worktree folder is read at launch before the environment
+service starts or the helper's configuration is written (`GitService.loadSavedPreferences`), so no container is ever
+created with the default folder in place of a saved one.
 
 One container per project (`bellocode-ws-<key>`), project and worktrees at the same paths, host uid:gid, no capabilities,
 `no-new-privileges`, `init`; saved policy in force first (S3). A dev container's named `remoteUser` is resolved to its

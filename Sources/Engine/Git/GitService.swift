@@ -214,13 +214,26 @@ public final class GitService {
         preferenceCache[projectDirectory] ?? WorkspacePreferences()
     }
 
+    /// Loads every project's saved preferences into the cache (launch, before any container can start: 1.0.3 W10), so
+    /// `cachedPreferences` never answers the defaults for a configured project that nothing has read yet (a container
+    /// started then would mount the default worktree folder). A save made meanwhile wins.
+    public func loadSavedPreferences() async {
+        guard let store, let (values, _) = try? await store.preferences(prefix: Self.preferencePrefix, as: WorkspacePreferences.self) else { return }
+        for (key, value) in values where value != WorkspacePreferences() {
+            let directory = String(key.dropFirst(Self.preferencePrefix.count))
+            if preferenceCache[directory] == nil { remember(value, for: directory) }
+        }
+    }
+
+    static let preferencePrefix = "workspace."
+
     public func preferences(projectDirectory: String) async -> WorkspacePreferences {
         if let cached = preferenceCache[projectDirectory] { return cached }
         if defaultPreferenceDirectories.contains(projectDirectory) {
             rememberDefaults(projectDirectory)
             return WorkspacePreferences()
         }
-        let loaded = (try? await store?.preference("workspace.\(projectDirectory)", as: WorkspacePreferences.self)) ?? nil
+        let loaded = (try? await store?.preference(Self.preferencePrefix + projectDirectory, as: WorkspacePreferences.self)) ?? nil
         // A save during the read wins.
         if let cached = preferenceCache[projectDirectory] { return cached }
         let value = loaded ?? WorkspacePreferences()
@@ -230,7 +243,7 @@ public final class GitService {
 
     public func setPreferences(_ value: WorkspacePreferences, projectDirectory: String) async {
         remember(value, for: projectDirectory)
-        try? await store?.setPreference("workspace.\(projectDirectory)", value)
+        try? await store?.setPreference(Self.preferencePrefix + projectDirectory, value)
     }
 
     /// Keeps a non-default value for good (it mirrors a store row) and a default one in the bounded recency list.

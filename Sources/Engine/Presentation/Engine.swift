@@ -340,6 +340,9 @@ public final class Engine {
     public func start() async {
         guard !started else { return }
         started = true
+        // The saved worktree folders are known before any container can start or the helper's configuration is written:
+        // the synchronous lookup a container's mounts use would otherwise answer the defaults (1.0.3 W10).
+        await git.loadSavedPreferences()
         // Every project's saved execution policy is in force before any project model can create, publish or use an
         // environment (S3 in docs/reviews/deep-review-1.md); the service also refuses until then.
         await environments.start()
