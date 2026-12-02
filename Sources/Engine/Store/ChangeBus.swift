@@ -119,8 +119,9 @@ public struct SyncGaps: Hashable, Sendable {
 /// Whether local state reaches disk, as the UI should present it (AGENTS.md UX rule 8).
 public enum StorageStatus: Hashable, Sendable {
     case ok
-    /// Writes to the local database are failing. Changes are kept in memory (app-owned ones without limit, the opencode
-    /// cache until a resync replaces it) and retried; they may be lost if the app quits now.
+    /// Writes to the local database are failing. Changes are kept in memory (app-owned ones bounded by what they
+    /// describe, with answered app requests folded into a snapshot of the open ones; the opencode cache until a resync
+    /// replaces it) and retried; they may be lost if the app quits now.
     case writeFailing
     /// At launch the database was unreadable or from a newer BelloCode and was moved aside; opencode data reloads from
     /// the server, but drafts and local settings in the old file are not in use.
