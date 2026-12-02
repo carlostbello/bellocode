@@ -171,6 +171,39 @@ struct GitPushToolTests {
         #expect(approval.detail.contains("Could not tell whether feat/x is the repository's default branch"), "\(approval.detail)")
     }
 
+    /// V13: a branch response without the `protected` flag is not a "no": the card shows and nothing is pushed.
+    @Test func fullAccessShowsTheCardWhenTheProtectionFlagIsMissing() async throws {
+        let fixture = try await Fixture.start()
+        defer { Task { await fixture.stop() } }
+        fixture.fake.fail("repository/branches/feat", ForgeResponse(status: 200, headers: ["content-type": "application/json"], body: Data(#"{"name":"feat/x","can_push":true}"#.utf8)))
+        let session = try await fixture.thread(.fullAccess)
+        let result = await fixture.push(session)
+        #expect(result.text.contains("Asked the user"), "\(result.text)")
+        let (_, approval) = try #require(await fixture.cards(.gitPush).first)
+        #expect(approval.detail.contains("Could not check whether feat/x is a protected branch"), "\(approval.detail)")
+        #expect(!fixture.setup.server.recorded().contains { $0.path.hasSuffix("git-receive-pack") && $0.authorized })
+    }
+
+    /// V13: GitLab's project lookup fails and the local `origin/HEAD` still names the old default (`main`). That
+    /// record cannot prove `feat/x` is not the default now: the card shows and nothing is pushed.
+    @Test func fullAccessShowsTheCardWhenOnlyAStaleOriginHeadAnswers() async throws {
+        let fixture = try await Fixture.start()
+        defer { Task { await fixture.stop() } }
+        fixture.fake.edit("group/project") { $0.defaultBranch = "feat/x" }
+        try await fixture.setup.repo.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        // The branch answers normally (unprotected); the project lookup after it fails.
+        fixture.fake.fail(
+            "repository/branches/feat",
+            ForgeResponse(status: 200, headers: ["content-type": "application/json"], body: Data(#"{"name":"feat/x","protected":false,"can_push":true}"#.utf8)))
+        fixture.fake.fail("GET projects/group%2Fproject", status: 500)
+        let session = try await fixture.thread(.fullAccess)
+        let result = await fixture.push(session)
+        #expect(result.text.contains("Asked the user"), "\(result.text)")
+        let (_, approval) = try #require(await fixture.cards(.gitPush).first)
+        #expect(approval.detail.contains("Could not tell whether feat/x is the repository's default branch"), "\(approval.detail)")
+        #expect(!fixture.setup.server.recorded().contains { $0.path.hasSuffix("git-receive-pack") && $0.authorized })
+    }
+
     /// A branch not on GitLab yet is checked against the protected-branch rules: a wildcard match asks, an
     /// unreadable rule list asks, and no match pushes at once.
     @Test func aNewBranchIsCheckedAgainstProtectedBranchRules() async throws {
