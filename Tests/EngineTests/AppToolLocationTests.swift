@@ -135,12 +135,14 @@ struct FirstPromptAppToolsTests {
         let session = try await engine.createThread(in: fixture.worktree, title: "new worktree")
         let thread = engine.openThread(session.id)
         try await waitUntil("known") { thread.session != nil }
-        // The plugin's answers are held from here; the socket is let through and opencode lists the tools.
+        // The plugin's answers are held from here. The send reaches its wait first (R08: under load the listing could
+        // otherwise come before it); then the socket is let through and opencode lists the tools.
         await fixture.harness.server.clearHTTPFaults()
         await fixture.harness.server.injectHTTPFault(
             HTTPFault(pathPrefix: "/api/rpc/bellocode/info", action: .holdRequest(gate: "info"), count: nil))
-        await fixture.harness.server.releaseResponses(gate: "client-mcp")
         let send = Task { await thread.send("hello") }
+        try await waitUntil("waiting for the tools") { thread.isWaitingForAppTools }
+        await fixture.harness.server.releaseResponses(gate: "client-mcp")
         let listed = await waitUntilAsync(timeout: .seconds(20)) {
             await fixture.harness.server.clientMCPConnections().contains { $0.directory == fixture.worktree && !$0.tools.isEmpty }
         }
