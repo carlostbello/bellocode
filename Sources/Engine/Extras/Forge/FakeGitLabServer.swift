@@ -578,6 +578,11 @@ public final class FakeGitLabServer: ForgeTransport {
                     resolve: input["resolve_discussion"] as? Bool)
                 mr.draftNotes.append(draft)
                 return Self.json(201, draftJSON(draft))
+            case ("PUT", "draft_notes") where rest.count >= 5 && rest[4] == "publish":
+                guard options.draftNotes, let id = Int(rest[3]), let index = mr.draftNotes.firstIndex(where: { $0.id == id }) else { return Self.json(404, ["message": "404 Not found"]) }
+                publish(mr.draftNotes[index], into: &mr, state: &state)
+                mr.draftNotes.remove(at: index)
+                return ForgeResponse(status: 204, headers: [:], body: Data())
             case ("DELETE", "draft_notes") where rest.count >= 4:
                 guard options.draftNotes, let id = Int(rest[3]), let index = mr.draftNotes.firstIndex(where: { $0.id == id }) else { return Self.json(404, ["message": "404 Not found"]) }
                 mr.draftNotes.remove(at: index)

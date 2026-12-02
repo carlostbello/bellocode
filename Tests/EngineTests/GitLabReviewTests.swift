@@ -171,13 +171,14 @@ struct ReviewDraftLifecycleTests {
         await reviews.load(GitLabWorld.ref)
         #expect(reviews.drafts(for: GitLabWorld.ref).count == 2)
         let plan = reviews.submitPlan(GitLabWorld.ref)
-        #expect(plan.sendable == 2 && plan.asOneReview && plan.otherServerDrafts == 0)
+        #expect(plan.sendable == 2 && plan.usesDraftNotes && plan.otherServerDrafts == 0)
         server.clearRequests()
         let message = try await reviews.submit(GitLabWorld.ref)
-        #expect(message.contains("as one review"))
+        #expect(message.contains("from GitLab draft notes"))
         let writes = server.requests.filter { $0.method != "GET" }.map { "\($0.method) \($0.path)" }
         let mr = "projects/platform%2Frocket/merge_requests/42"
-        #expect(writes == ["POST \(mr)/draft_notes", "POST \(mr)/draft_notes", "POST \(mr)/draft_notes/bulk_publish"])
+        #expect(writes.count == 4 && writes.prefix(2).allSatisfy { $0 == "POST \(mr)/draft_notes" })
+        #expect(writes.suffix(2).allSatisfy { $0.hasPrefix("PUT \(mr)/draft_notes/") && $0.hasSuffix("/publish") }, "each published by ID, never bulk_publish")
         let posted = try #require(server.requests.first { $0.method == "POST" }?.body)
         #expect(posted.contains("\"line_range\"") && posted.contains("\"head_sha\":\"9f2c1ab4e5d6\""))
         #expect(reviews.drafts(for: GitLabWorld.ref).isEmpty)
@@ -196,7 +197,7 @@ struct ReviewDraftLifecycleTests {
         #expect(!service.capabilities(GitLabWorld.instance.baseURL).support(.draftNotes).mayTry, "the 404 is remembered")
         try await reviews.addDraft(GitLabWorld.ref, path: "Sources/New.swift", side: .new, first: 2, last: 2, body: "z?")
         try await reviews.addReply(GitLabWorld.ref, discussionID: "rem", body: "Yes.", resolve: true)
-        #expect(!reviews.submitPlan(GitLabWorld.ref).asOneReview)
+        #expect(!reviews.submitPlan(GitLabWorld.ref).usesDraftNotes)
         server.clearRequests()
         let message = try await reviews.submit(GitLabWorld.ref)
         #expect(message.contains("one by one"))
@@ -245,10 +246,57 @@ struct ReviewDraftLifecycleTests {
         let (reviews, _, _) = try await ReviewWorld.make(server, writes: false)
         await reviews.load(GitLabWorld.ref)
         try await reviews.addDraft(GitLabWorld.ref, path: "Sources/Parser.swift", side: .old, first: 2, last: 2, body: "Old value?")
-        #expect(reviews.submitPlan(GitLabWorld.ref).otherServerDrafts == 1, "bulk publish would send it too: the UI asks first")
+        #expect(reviews.submitPlan(GitLabWorld.ref).otherServerDrafts == 1, "counted for the confirmation, which says it stays a draft")
         server.clearRequests()
         await #expect(throws: ForgeError.self) { try await reviews.submit(GitLabWorld.ref) }
         #expect(server.requests.isEmpty)
+    }
+
+    /// A04: a draft note saved in GitLab's web UI after the review loaded (so the confirmation could not count it) is
+    /// never published by Submit, and neither is a local draft added after the confirmation. Only the confirmed
+    /// drafts go, each by its ID.
+    @Test func submitPublishesOnlyTheConfirmedDraftsNeverOnesAddedLater() async throws {
+        let server = ReviewWorld.server()
+        let (reviews, _, _) = try await ReviewWorld.make(server)
+        await reviews.load(GitLabWorld.ref)
+        try await reviews.addDraft(GitLabWorld.ref, path: "Sources/Parser.swift", side: .new, first: 2, last: 2, body: "Confirmed.")
+        let plan = reviews.submitPlan(GitLabWorld.ref)
+        #expect(plan.sendable == 1 && plan.otherServerDrafts == 0)
+        // Meanwhile: a private draft in the web UI on the same MR (head unchanged), and another local draft.
+        server.editMR(GitLabWorld.path, 42) { $0.draftNotes.append(FakeGitLabServer.DraftNote(id: 777, note: "private, from the web UI")) }
+        try await reviews.addDraft(GitLabWorld.ref, path: "Sources/Parser.swift", side: .new, first: 3, last: 3, body: "Added after the confirmation.")
+        server.clearRequests()
+        _ = try await reviews.submit(GitLabWorld.ref, only: plan.draftIDs)
+        #expect(!server.requests.contains { $0.path.hasSuffix("/bulk_publish") })
+        let mr = try #require(server.project(GitLabWorld.path)?.mrs[42])
+        #expect(mr.draftNotes.map(\.id) == [777], "the web UI draft is still a draft")
+        let bodies = mr.discussions.flatMap { $0.notes.map(\.body) }
+        #expect(bodies.contains("Confirmed."))
+        #expect(!bodies.contains("private, from the web UI") && !bodies.contains("Added after the confirmation."))
+        #expect(reviews.drafts(for: GitLabWorld.ref).map(\.body) == ["Added after the confirmation."])
+    }
+
+    /// A04: a refusal part-way publishes nothing more and takes back the staged notes not yet published; the
+    /// published draft leaves the local list, the others stay.
+    @Test func aRefusedPublishTakesBackTheRestAndKeepsTheirDrafts() async throws {
+        let server = ReviewWorld.server()
+        let (reviews, _, _) = try await ReviewWorld.make(server)
+        await reviews.load(GitLabWorld.ref)
+        try await reviews.addDraft(GitLabWorld.ref, path: "Sources/Parser.swift", side: .new, first: 2, last: 2, body: "One.")
+        try await reviews.addDraft(GitLabWorld.ref, path: "Sources/Parser.swift", side: .new, first: 3, last: 3, body: "Two.")
+        try await reviews.addDraft(GitLabWorld.ref, path: "Sources/Parser.swift", side: .new, first: 4, last: 4, body: "Three.")
+        server.clearRequests()
+        // The second publish is refused. The fake numbers new objects from 50 001, so the three staged notes are
+        // 50 001 to 50 003.
+        server.fail("draft_notes/50002/publish", status: 422)
+        do {
+            _ = try await reviews.submit(GitLabWorld.ref)
+            Issue.record("expected a refusal")
+        } catch {
+            #expect(ExtrasError.message(error).contains("Published 1 of 3"), "\(ExtrasError.message(error))")
+        }
+        #expect(server.project(GitLabWorld.path)?.mrs[42]?.draftNotes.isEmpty == true, "nothing staged is left on GitLab")
+        #expect(reviews.drafts(for: GitLabWorld.ref).count == 2)
     }
 
     @Test func gitLabRefusesAPositionOffTheDiffAndTheDraftStays() async throws {

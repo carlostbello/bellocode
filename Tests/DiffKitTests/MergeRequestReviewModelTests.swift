@@ -80,7 +80,7 @@ import Testing
             return false
         }
         await model.submit()
-        #expect(asked.count == 1 && asked[0].contains("1 comment") && asked[0].contains("as one review"))
+        #expect(asked.count == 1 && asked[0].contains("1 comment") && asked[0].contains("each published by itself"))
         #expect(server.requests.allSatisfy { $0.method == "GET" }, "declined: nothing sent")
         // The MR moves before the person confirms again.
         let v3 = FakeGitLabServer.Version(id: 3, base: "base1", start: "start1", head: "head3", diffs: Self.v2.diffs)
@@ -94,7 +94,7 @@ import Testing
         #expect(server.requests.allSatisfy { $0.method == "GET" }, "moved: nothing sent")
         #expect(model.versionLine.contains("head3"), "the new version is shown")
         await model.submit()
-        #expect(!model.isError && model.message?.contains("one review") == true, "\(model.message ?? "")")
+        #expect(!model.isError && model.message?.contains("from GitLab draft notes") == true, "\(model.message ?? "")")
         #expect(model.drafts.isEmpty)
     }
 

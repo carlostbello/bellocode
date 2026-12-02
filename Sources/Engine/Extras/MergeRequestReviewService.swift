@@ -10,9 +10,10 @@ import os
 /// - Every write first re-reads the MR's versions: if the head moved since the version on screen, nothing is sent
 ///   and a `ReviewMovedError` asks the person to refresh (drafts are kept and re-anchored only where the same line
 ///   still shows the same text).
-/// - Submit uses GitLab draft notes and one `bulk_publish` when the instance offers them; otherwise single notes,
-///   each removed from the local drafts as soon as GitLab accepted it (a failure part-way leaves the rest, never a
-///   duplicate).
+/// - Submit sends exactly the drafts the person confirmed. With GitLab draft notes it stages each one and publishes it
+///   by its ID (never `bulk_publish`, which would also publish draft notes written elsewhere; A04); otherwise single
+///   notes. Each draft is removed from the local drafts as soon as GitLab published it (a failure part-way leaves the
+///   rest, never a duplicate).
 ///
 /// Threading: `@MainActor` state; HTTP and parsing in `GitLabProvider` (off the main actor). Loads carry a generation
 /// per MR and are dropped when superseded (rule 8).
@@ -225,13 +226,17 @@ public final class MergeRequestReviewService {
 
     // MARK: Sending
 
-    /// What Submit will do, for the confirmation: how many drafts go, how, and whether the person's other GitLab draft
-    /// notes on this MR would be published with them (bulk publish sends all of them).
+    /// What Submit will do, for the confirmation: which drafts go (`draftIDs`, passed back to `submit`), how, and how
+    /// many draft notes the person has on GitLab outside BelloCode (they stay drafts: only the confirmed ones are
+    /// published, each by its ID).
     public struct SubmitPlan: Hashable, Sendable {
         public var sendable: Int
         public var outdated: Int
-        public var asOneReview: Bool
+        /// Staged as GitLab draft notes and published by ID (else posted as single notes).
+        public var usesDraftNotes: Bool
         public var otherServerDrafts: Int
+        /// The drafts the confirmation describes; `submit(_:only:)` sends these and nothing else.
+        public var draftIDs: [String]
     }
 
     public func submitPlan(_ ref: MergeRequestRef) -> SubmitPlan {
@@ -239,14 +244,16 @@ public final class MergeRequestReviewService {
         let sendable = list.filter(isSendable)
         let support = mergeRequests.capabilities(ref.instance).support(.draftNotes)
         return SubmitPlan(
-            sendable: sendable.count, outdated: list.count - sendable.count, asOneReview: support.isAvailable,
-            otherServerDrafts: support.isAvailable ? states[ref.url]?.serverDrafts?.count ?? 0 : 0)
+            sendable: sendable.count, outdated: list.count - sendable.count, usesDraftNotes: support.isAvailable,
+            otherServerDrafts: support.isAvailable ? states[ref.url]?.serverDrafts?.count ?? 0 : 0, draftIDs: sendable.map(\.id))
     }
 
-    /// Sends every sendable draft: as GitLab draft notes then one `bulk_publish` when available, else one by one.
-    /// Requires the instance's write switch. Refuses (nothing sent) when the MR moved since the version on screen.
+    /// Sends the sendable drafts (only those in `only` when given: the ones the confirmation listed), as GitLab draft
+    /// notes each published by its ID when available, else one note at a time. Draft notes the person saved on GitLab
+    /// itself are never published. Requires the instance's write switch. Refuses (nothing sent) when the MR moved
+    /// since the version on screen.
     @discardableResult
-    public func submit(_ ref: MergeRequestRef) async throws -> String {
+    public func submit(_ ref: MergeRequestRef, only confirmed: [String]? = nil) async throws -> String {
         try mergeRequests.requireWrites(ref.instance)
         guard !busy.contains(ref.url) else { throw ExtrasError("A submit is already running.") }
         let interval = EngineSignposts.gitLab.beginInterval("reviewSubmit")
@@ -254,7 +261,8 @@ public final class MergeRequestReviewService {
         busy.insert(ref.url)
         defer { busy.remove(ref.url) }
         try await checkNotMoved(ref)
-        let sendable = drafts(for: ref).filter(isSendable)
+        let allowed = confirmed.map(Set.init)
+        let sendable = drafts(for: ref).filter { isSendable($0) && (allowed?.contains($0.id) ?? true) }
         guard !sendable.isEmpty else { throw ExtrasError("There is nothing to send: write a comment, or re-place outdated drafts.") }
         let message: String
         if mergeRequests.capabilities(ref.instance).support(.draftNotes).mayTry, let sent = try await submitAsReview(ref, sendable) {
@@ -268,32 +276,42 @@ public final class MergeRequestReviewService {
         return message
     }
 
-    /// GitLab draft notes + bulk publish. Nil when the instance has no draft notes (recorded; the caller falls back).
+    /// GitLab draft notes, each published by the ID GitLab gave it (A04: never `bulk_publish`, which would also
+    /// publish the person's other draft notes on the MR). Nil when the instance has no draft notes (recorded; the
+    /// caller falls back).
     private func submitAsReview(_ ref: MergeRequestRef, _ list: [ReviewDraft]) async throws -> String? {
-        var created: [Int] = []
+        var staged: [(draft: ReviewDraft, id: Int)] = []
         for (index, draft) in list.enumerated() {
             do {
-                if let id = try await provider.createDraftNote(ref, payload: Self.draftPayload(draft)) { created.append(id) }
+                guard let id = try await provider.createDraftNote(ref, payload: Self.draftPayload(draft)) else {
+                    throw ForgeError.unexpected("GitLab did not return the draft note's ID.")
+                }
+                staged.append((draft, id))
             } catch ForgeError.notFound where index == 0 {
                 mergeRequests.recordProbe(ref.instance, .draftNotes, false)
                 return nil
             } catch {
                 // Take back what was staged so a later attempt does not publish it twice; the local drafts stay.
-                for id in created { try? await provider.deleteDraftNote(ref, id: id) }
+                for item in staged { try? await provider.deleteDraftNote(ref, id: item.id) }
                 throw error
             }
         }
         mergeRequests.recordProbe(ref.instance, .draftNotes, true)
-        do {
-            try await provider.bulkPublishDraftNotes(ref)
-        } catch ForgeError.outcomeUnknown {
-            throw ExtrasError("The connection was lost while publishing; GitLab may have published the review. Your drafts are kept: reload before sending again.")
-        } catch {
-            for id in created { try? await provider.deleteDraftNote(ref, id: id) }
-            throw error
+        for (index, item) in staged.enumerated() {
+            do {
+                try await provider.publishDraftNote(ref, id: item.id)
+            } catch {
+                // The ones not yet published are taken back; their local drafts stay.
+                for rest in staged[(index + 1)...] { try? await provider.deleteDraftNote(ref, id: rest.id) }
+                if case ForgeError.outcomeUnknown = error {
+                    throw ExtrasError("Published \(index) of \(staged.count) comments, then the connection was lost; GitLab may have published the next one. The others are still drafts: reload before sending again.")
+                }
+                try? await provider.deleteDraftNote(ref, id: item.id)
+                throw ExtrasError("Published \(index) of \(staged.count) comments; then GitLab refused one: \(ExtrasError.message(error)) The rest are still drafts.")
+            }
+            await discardDraft(item.draft)
         }
-        for draft in list { await discardDraft(draft) }
-        return "Published \(list.count) comment\(list.count == 1 ? "" : "s") as one review."
+        return "Published \(staged.count) comment\(staged.count == 1 ? "" : "s") from GitLab draft notes."
     }
 
     /// One note per draft; each draft is removed as soon as GitLab accepted it.

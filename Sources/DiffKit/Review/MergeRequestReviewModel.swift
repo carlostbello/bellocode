@@ -242,14 +242,15 @@ public final class MergeRequestReviewModel {
             return show(plan.outdated > 0 ? "Only outdated drafts are left: re-place them on current lines or discard them." : "There are no drafts to send.", error: true)
         }
         var detail = "\(plan.sendable) comment\(plan.sendable == 1 ? "" : "s") on \(ref) at head \(state?.refs.headSHA.prefix(12) ?? "?")"
-        detail += plan.asOneReview ? ", published together as one review." : ", posted one by one (this instance does not offer draft reviews)."
+        detail += plan.usesDraftNotes ? ", staged as GitLab draft notes and each published by itself." : ", posted one by one (this instance does not offer draft reviews)."
         if plan.otherServerDrafts > 0 {
-            detail += " GitLab also holds \(plan.otherServerDrafts) other draft comment\(plan.otherServerDrafts == 1 ? "" : "s") of yours on this merge request (written elsewhere); publishing sends them too."
+            detail += " Your \(plan.otherServerDrafts) other draft comment\(plan.otherServerDrafts == 1 ? "" : "s") on GitLab for this merge request (written elsewhere) stay\(plan.otherServerDrafts == 1 ? "s" : "") unpublished."
         }
         if plan.outdated > 0 { detail += " \(plan.outdated) outdated draft\(plan.outdated == 1 ? " stays" : "s stay") here." }
         guard confirm("Submit review?", detail, "Submit") else { return }
         await run {
-            let message = try await self.service.submit(self.ref)
+            // Exactly the drafts the confirmation described (A04).
+            let message = try await self.service.submit(self.ref, only: plan.draftIDs)
             self.show(message, error: false)
         }
     }
