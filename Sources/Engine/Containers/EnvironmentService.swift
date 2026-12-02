@@ -385,24 +385,27 @@ public final class EnvironmentService {
         case unclaimed
     }
 
+    /// The helper decides from the same projects with the same function (`ExecHelperConfig.projects`, W16). A project's
+    /// own folder is answered first without file reads: the same answer `LocationOwnership` gives (its exact-folder
+    /// rule), except for two projects opened at one folder under two spellings, which the helper refuses.
     func owner(of path: String) -> LocationOwner {
-        let standardized = (path as NSString).standardizingPath
-        if let model = models[standardized] { return .project(model) }
-        guard let claim = ownershipClaim(standardized) else { return .unclaimed }
+        if let model = models[(path as NSString).standardizingPath] { return .project(model) }
+        guard let claim = ownershipClaim(path) else { return .unclaimed }
         guard let owner = LocationOwnership.owner(claim), let model = models[owner] else { return .ambiguous }
         return .project(model)
     }
 
-    /// Every project whose workspace roots contain `location`, each with the deepest such root. nil: none.
+    /// Every project whose workspace roots contain `location` (compared canonically), each with the deepest such root.
+    /// nil: none.
     func ownershipClaim(_ location: String) -> LocationOwnership.Claim? {
-        let standardized = (location as NSString).standardizingPath
-        let candidates = models.values.compactMap { model -> LocationOwnership.Claim.Candidate? in
-            let root = workspaceRoots(model, create: false)
-                .filter { standardized == $0 || standardized.hasPrefix($0 + "/") }
-                .max { $0.count < $1.count }
-            return root.map { LocationOwnership.Claim.Candidate(project: model.directory, root: $0) }
+        LocationOwnership.claim(location, projects: ownershipProjects())
+    }
+
+    /// Every project with the roots that claim locations for it, as the helper is also given them (W16).
+    func ownershipProjects() -> [LocationOwnership.Project] {
+        models.values.sorted { $0.directory < $1.directory }.map {
+            LocationOwnership.Project(directory: $0.directory, roots: workspaceRoots($0, create: false))
         }
-        return candidates.isEmpty ? nil : LocationOwnership.Claim(location: location, candidates: candidates)
     }
 
     /// Why nothing runs for a location no single project owns.
@@ -1411,13 +1414,19 @@ public final class EnvironmentService {
         }
         var workspaces: [ExecHelperConfig.Workspace] = []
         var sharedModels: [ProjectEnvironment] = []
+        // Every project with its ownership roots and the workspace its commands run in (W16): the helper decides the
+        // owner with `LocationOwnership`, as the app does, whatever the workspaces' mounts.
+        var projects: [ExecHelperConfig.OwnedProject] = []
         for model in models.values.sorted(by: { $0.directory < $1.directory }) {
             let mode = mode(for: model)
             let policy = policyBlock(model).map { ExecHelperConfig.Blocked(message: $0, fix: EnvironmentFix.openSettings.title) }
+            let roots = workspaceRoots(model, create: false)
             if mode == .sharedWorkspace, policy == nil, outsideRootsMessage(model) == nil {
                 sharedModels.append(model)
+                projects.append(ExecHelperConfig.OwnedProject(directory: model.directory, roots: roots, workspace: -1))
                 continue
             }
+            projects.append(ExecHelperConfig.OwnedProject(directory: model.directory, roots: roots, workspace: workspaces.count))
             if mode == .hostDocker {
                 workspaces.append(ExecHelperConfig.Workspace(
                     roots: workspaceRoots(model, create: false), container: "", user: "\(getuid()):\(getgid())", shell: "/bin/sh",
@@ -1437,6 +1446,7 @@ public final class EnvironmentService {
         // One entry for the shared workspace: every directory inside the code roots (and the shared worktree folders)
         // runs there. A project inside a root that has its own mode keeps its own, longer, root.
         if let first = sharedModels.first {
+            for index in projects.indices where projects[index].workspace == -1 { projects[index].workspace = workspaces.count }
             let spec = sharedSpec()
             let blocked = sharedModels.compactMap { $0.phase.blocked }.first ?? (spec == nil ? EnvironmentPhase.noImage.blocked : nil)
             workspaces.append(ExecHelperConfig.Workspace(
@@ -1450,6 +1460,7 @@ public final class EnvironmentService {
         config.trustedRoots = codeRootsValidation.roots.isEmpty ? nil : codeRootsValidation.roots
         let conflicted = conflictedRoots()
         config.conflictedRoots = conflicted.isEmpty ? nil : conflicted
+        config.projects = projects
         return config
     }
 

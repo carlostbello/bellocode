@@ -89,15 +89,18 @@ struct LocationRoutingTests {
         #expect(!service.projectsInUse.contains(repos.notes))
     }
 
-    /// The helper's own decision: with both projects claiming the shared folder as a root, a command in either worktree
-    /// is refused as ambiguous instead of running in whichever project's container sorts first.
+    /// The helper's own decision: both projects claim the shared folder as a root, so the helper decides as the app
+    /// does (`LocationOwnership`, 1.0.3 W16): each worktree runs in the container of the project whose repository it
+    /// checks out, never whichever sorts first, and the folder that is nobody's checkout is refused as ambiguous.
     @Test func theHelperRefusesTheSharedFolderInsteadOfPickingAContainer() async throws {
         let repos = try await makeRepos()
         defer { repos.fixture.stop() }
         let config = repos.fixture.service.helperConfig()
         #expect(config.workspaces.filter { $0.contains(repos.otherWorktree) }.count == 2, "both claim the shared folder")
-        #expect(config.resolve(directory: repos.otherWorktree) == nil)
-        #expect(config.isAmbiguous(directory: repos.otherWorktree))
+        #expect(config.resolve(directory: repos.otherWorktree + "/src")?.workspace.roots.first == repos.other)
+        #expect(config.resolve(directory: repos.projectWorktree)?.workspace.roots.first == repos.fixture.project)
+        #expect(config.resolve(directory: repos.notes) == nil)
+        #expect(config.isAmbiguous(directory: repos.notes))
         #expect(config.resolve(directory: repos.other)?.workspace.roots.first == repos.other)
     }
 }
@@ -255,6 +258,149 @@ struct MixedModeConflictTests {
         #expect(service.project(containing: projectB + "/src")?.directory == projectB)
         #expect(config.resolve(directory: projectB + "/src")?.workspace.container == WorkspaceSpec.containerName(for: projectB))
         #expect(config.resolve(directory: projectA)?.workspace.container == WorkspaceSpec.sharedContainerName)
+    }
+}
+
+/// 1.0.3 W16 (Astra's B2 re-check): the helper decides which project owns a directory with the app's own function
+/// (`LocationOwnership`, from the project roots the app writes into its configuration), canonically, so the two agree
+/// for every spelling of a folder. (a) A project's configured worktree folder inside another project is a symbolic link:
+/// the checkout's physical path is refused by both, not given to the outer project's container. (b) A shared-workspace
+/// project nested inside a project-container project: its folder runs in the shared workspace in the helper too, never
+/// in the outer project's container with its home volume. Both through the real `bellocode-exec`, in shared and
+/// per-project modes.
+@MainActor
+@Suite("The app and the helper decide ownership alike", .serialized, .timeLimit(.minutes(3)))
+struct HelperOwnershipParityTests {
+    @Test(arguments: [ExecutionMode.sharedWorkspace, .projectContainer])
+    func aCheckoutInASymlinkedWorktreeFolderInsideAnotherProjectIsRefusedForEverySpelling(_ modeA: ExecutionMode) async throws {
+        try await withService { service, base, scratch in
+            let codeRoot = base + "/Repos", projectA = codeRoot + "/a", projectB = codeRoot + "/b"
+            let physical = projectB + "/real-wt", nested = projectB + "/wt"
+            for path in [projectA, physical] { try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true) }
+            try FileManager.default.createSymbolicLink(atPath: nested, withDestinationPath: physical)
+            service.worktreeParent = { $0 == projectA ? nested : scratch + "/elsewhere/" + ($0 as NSString).lastPathComponent }
+            await service.setCodeRoots([codeRoot])
+            try await Self.makeRepositories([projectA, projectB], base: base)
+            try await Self.git(["worktree", "add", "-q", "-b", "feature", nested + "/feature", ], in: projectA, base: base)
+            service.projectsChanged([projectA, projectB].map { ProjectItem(entry: ProjectEntry(directory: $0, sortOrder: 0, added: .now), project: nil) })
+            await service.update(projectA, settings: Self.settings(modeA))
+            await service.update(projectB, settings: Self.settings(.projectContainer))
+            #expect(service.mode(forDirectory: projectA) == modeA)
+
+            for spelling in [nested + "/feature", physical + "/feature"] {
+                guard case .ambiguous = service.owner(of: spelling + "/README.md") else {
+                    Issue.record("the app refuses \(spelling): two projects claim it")
+                    continue
+                }
+            }
+            let config = try await Self.installedConfig(service, scratch: scratch)
+            for spelling in [nested + "/feature", physical + "/feature", physical + "/feature/sub"] {
+                #expect(config.resolve(directory: spelling) == nil, "\(spelling): not B's container")
+                #expect(config.isAmbiguous(directory: spelling), "\(spelling)")
+            }
+            // The process's current directory is the physical path whatever spelling it was started with.
+            let run = try ExecHelperRun(config: scratch + "/exec.json", directory: nested + "/feature")
+            #expect(run.status == 126 && run.stderr.contains("more than one project"), "\(run.status) \(run.stderr)")
+            #expect(!run.ran)
+            // B's own folder still runs in B's container.
+            let own = try ExecHelperRun(config: scratch + "/exec.json", directory: projectB)
+            #expect(own.status == 125 && own.stderr.contains(Self.route(WorkspaceSpec.containerName(for: projectB))), "\(own.stderr)")
+        }
+    }
+
+    @Test(arguments: [ExecutionMode.sharedWorkspace, .projectContainer])
+    func aProjectNestedInAProjectContainerProjectRunsInItsOwnWorkspace(_ modeInner: ExecutionMode) async throws {
+        try await withService { service, base, scratch in
+            let codeRoot = base + "/Repos", outer = codeRoot + "/o", inner = outer + "/inner"
+            try FileManager.default.createDirectory(atPath: inner + "/src", withIntermediateDirectories: true)
+            service.worktreeParent = { scratch + "/elsewhere/" + ($0 as NSString).lastPathComponent }
+            await service.setCodeRoots([codeRoot])
+            service.projectsChanged([outer, inner].map { ProjectItem(entry: ProjectEntry(directory: $0, sortOrder: 0, added: .now), project: nil) })
+            await service.update(outer, settings: Self.settings(.projectContainer))
+            await service.update(inner, settings: Self.settings(modeInner))
+            #expect(service.mode(forDirectory: inner) == modeInner)
+            #expect(service.project(containing: inner + "/src")?.directory == inner, "the app gives it to the inner project")
+
+            let expected = modeInner == .sharedWorkspace ? WorkspaceSpec.sharedContainerName : WorkspaceSpec.containerName(for: inner)
+            let config = try await Self.installedConfig(service, scratch: scratch)
+            #expect(config.resolve(directory: inner + "/src")?.workspace.container == expected)
+            let run = try ExecHelperRun(config: scratch + "/exec.json", directory: inner + "/src")
+            #expect(run.status == 125 && run.stderr.contains(Self.route(expected)), "\(run.status) \(run.stderr)")
+            #expect(!run.stderr.contains(Self.route(WorkspaceSpec.containerName(for: outer))), "never the outer project's container")
+            // The outer project's own folder still runs in its container.
+            let own = try ExecHelperRun(config: scratch + "/exec.json", directory: outer)
+            #expect(own.stderr.contains(Self.route(WorkspaceSpec.containerName(for: outer))), "\(own.stderr)")
+        }
+    }
+
+    // MARK: Fixture
+
+    /// The marker a workspace reports instead of running (`installedConfig`).
+    static func route(_ container: String) -> String { "ROUTE[\(container)]" }
+
+    static func settings(_ mode: ExecutionMode) -> ProjectEnvironmentSettings {
+        var settings = ProjectEnvironmentSettings(image: "own:1")
+        settings.executionMode = mode
+        return settings
+    }
+
+    /// The configuration the service installs, rewritten (same launch and generation) so each workspace reports its
+    /// container instead of running: the real helper's exit then names the workspace it chose.
+    static func installedConfig(_ service: EnvironmentService, scratch: String) async throws -> ExecHelperConfig {
+        await service.writeConfigNow()
+        let url = URL(filePath: scratch + "/exec.json")
+        var config = try JSONDecoder().decode(ExecHelperConfig.self, from: Data(contentsOf: url))
+        #expect(config.runtimeBlocked == nil)
+        for index in config.workspaces.indices {
+            config.workspaces[index].blocked = .init(message: route(config.workspaces[index].container))
+        }
+        try config.write(to: url)
+        return config
+    }
+
+    static func git(_ arguments: [String], in directory: String, base: String) async throws {
+        _ = try await GitRunner(environment: TempRepo.testRunner.environment, writableRoots: [base]).run(arguments, in: directory)
+    }
+
+    static func makeRepositories(_ directories: [String], base: String) async throws {
+        for repository in directories {
+            try Data("x\n".utf8).write(to: URL(filePath: repository + "/README.md"))
+            try await git(["init", "-q", "-b", "main"], in: repository, base: base)
+            try await git(["add", "-A"], in: repository, base: base)
+            try await git(["commit", "-q", "-m", "initial"], in: repository, base: base)
+        }
+    }
+
+    /// A service with a ready fake runtime and its helper configuration in a temporary folder, and a scratch folder in
+    /// the home folder (canonical, and accepted as a code root), removed afterwards (as `MixedModeConflictTests`).
+    func withService(_ body: (EnvironmentService, _ base: String, _ scratch: String) async throws -> Void) async throws {
+        let base = NSHomeDirectory() + "/.bellocode-test-w16-\(UUID().uuidString.prefix(8))"
+        let scratch = NSTemporaryDirectory() + "bc-w16-\(UUID().uuidString.prefix(8))"
+        defer {
+            try? FileManager.default.removeItem(atPath: scratch)
+            try? FileManager.default.removeItem(atPath: base)
+        }
+        try FileManager.default.createDirectory(atPath: base, withIntermediateDirectories: true)
+        let runtime = FakeWorkspaceRuntime()
+        runtime.state.withLock { $0.images = ["default:1", "own:1"] }
+        let configuration = ContainerConfiguration(
+            helperURL: URL(filePath: "/Applications/BelloCode.app/Contents/Helpers/bellocode-exec"),
+            execConfigURL: URL(filePath: scratch + "/exec.json"), opencodeDataDirectory: nil, runtime: runtime, registryVault: InMemorySecretVault())
+        let store = try ProjectionStore(location: .inMemory)
+        try await store.setPreference(EnvironmentDefaults.preferenceKey, EnvironmentDefaults(defaultImage: "default:1"))
+        let service = EnvironmentService(configuration: configuration, store: store)
+        await service.start()
+        var failure: (any Error)?
+        do {
+            try await body(service, base, scratch)
+        } catch {
+            failure = error
+        }
+        service.stop()
+        await service.lastConfigWrite?.value
+        try? FileManager.default.removeItem(atPath: base)
+        #expect(!FileManager.default.fileExists(atPath: base), "nothing is left in the home folder")
+        if let failure { throw failure }
     }
 }
 

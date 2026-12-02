@@ -211,6 +211,11 @@ Project Environment… (Settings ▸ Environment); the header, context line and 
 | **Project container** | The project needs its own image, services or caches, or has a `.devcontainer/devcontainer.json` (opt in; BelloCode builds it locally, refuses root users and asks before running lifecycle commands). |
 | **Host shell, docker only** | Weaker isolation: one plain `docker …` command per call, run with Rancher Desktop's CLI under a sandbox. No terminals. |
 
+A folder runs in the mode of the project that owns it: the deepest project folder containing it (a project opened
+inside another keeps its own mode), or, in a worktree folder, the project whose repository it checks out. A folder two
+projects claim (one project's worktree folder placed inside another project) runs nowhere until you move it; this
+holds however the folder is spelled, symbolic links included.
+
 Commands inside a container run as your numeric user, never root and never by name; BelloCode verifies the image's
 user before anything starts, and recreates an older workspace once when it does not meet that. Inside the
 workspace, `docker` and `docker compose` work through a filtered endpoint that only lets a project manage its own
