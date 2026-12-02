@@ -63,6 +63,8 @@ public final class TranscriptController: NSObject, NSTableViewDataSource, NSTabl
     var segmentCache: [MessageID: (revision: Int, turn: MessageID?, segments: [RowBuilder.Segment])] = [:]
     var reasoningStarts: [PartID: CFTimeInterval] = [:]
     var reasoningDurations: [PartID: TimeInterval] = [:]
+    /// Insertion order of `reasoningDurations` (oldest first), for eviction.
+    var reasoningDurationOrder: [PartID] = []
     var lastRunning = false
     var isReady = false
 
@@ -528,6 +530,17 @@ public final class TranscriptController: NSObject, NSTableViewDataSource, NSTabl
         return false
     }
 
+    static let reasoningDurationLimit = 1_024
+
+    /// Keeps a reasoning part's duration, evicting the oldest beyond the limit (F13: emptying the whole table at the
+    /// limit erased every earlier "Thought for N s" at once).
+    func recordReasoningDuration(_ duration: TimeInterval, for id: PartID) {
+        if reasoningDurations.updateValue(duration, forKey: id) == nil { reasoningDurationOrder.append(id) }
+        while reasoningDurationOrder.count > Self.reasoningDurationLimit {
+            reasoningDurations[reasoningDurationOrder.removeFirst()] = nil
+        }
+    }
+
     /// Times reasoning the transcript sees streaming (BelloCore parts carry no timestamps).
     func noteReasoning(_ message: Message) {
         for part in message.parts {
@@ -535,8 +548,7 @@ public final class TranscriptController: NSObject, NSTableViewDataSource, NSTabl
             if part.isStreaming {
                 if reasoningStarts[part.id] == nil { reasoningStarts[part.id] = CACurrentMediaTime() }
             } else if let start = reasoningStarts.removeValue(forKey: part.id) {
-                reasoningDurations[part.id] = CACurrentMediaTime() - start
-                if reasoningDurations.count > 1_024 { reasoningDurations.removeAll() }
+                recordReasoningDuration(CACurrentMediaTime() - start, for: part.id)
             }
         }
     }

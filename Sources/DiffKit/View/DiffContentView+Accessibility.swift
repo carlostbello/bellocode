@@ -14,7 +14,7 @@ enum DiffAccessibilityChange: Equatable {
 /// hops into the view's main-actor code with `MainActor.assumeIsolated`. Elements are made on the main actor and never
 /// leave it.
 final class DiffRowAccessibilityElement: NSAccessibilityElement {
-    nonisolated(unsafe) weak var view: DiffContentView?
+    weak var view: DiffContentView?
     let row: Int
     let generation: Int
 
@@ -46,6 +46,8 @@ final class DiffRowAccessibilityElement: NSAccessibilityElement {
 
     override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
         let (view, row, generation) = (view, row, generation)
+        // The one exception to rule 9 (AGENTS.md): a non-Sendable AppKit value made on the main thread leaves
+        // `assumeIsolated` (which returns only Sendable values) in a local, inside an override AppKit calls there.
         nonisolated(unsafe) var actions: [NSAccessibilityCustomAction]?
         MainActor.assumeIsolated { actions = view?.accessibilityActions(row: row, generation: generation) }
         return actions
@@ -107,7 +109,8 @@ extension DiffContentView {
 
     override func accessibilityArrayAttributeValues(_ attribute: NSAccessibility.Attribute, index: Int, maxCount: Int) -> [Any] {
         guard attribute == .children else { return super.accessibilityArrayAttributeValues(attribute, index: index, maxCount: maxCount) }
-        // Elements are not Sendable; they are made and returned on the main thread, never crossing actors.
+        // Elements are not Sendable; they are made and returned on the main thread, never crossing actors (the same
+        // local-only exception as `accessibilityCustomActions`).
         nonisolated(unsafe) var elements: [Any] = []
         MainActor.assumeIsolated { elements = accessibilityChildren(in: index, maxCount: maxCount) }
         return elements

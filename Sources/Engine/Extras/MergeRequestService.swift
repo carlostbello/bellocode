@@ -98,6 +98,7 @@ public final class MergeRequestService {
     @ObservationIgnored private var lastFetch: [String: Date] = [:]
     @ObservationIgnored private var branchChecked: [SessionID: Date] = [:]
     @ObservationIgnored private var seenOutputParts: Set<String> = []
+    @ObservationIgnored private var seenOutputOrder: [String] = []
     @ObservationIgnored private var fetches: [String: Task<Result<MergeRequestSnapshot, ForgeError>, Never>] = [:]
     @ObservationIgnored private var fetchIDs: [String: Int] = [:]
     @ObservationIgnored private var nextFetchID = 0
@@ -537,7 +538,9 @@ public final class MergeRequestService {
     public func noticeCommand(partID: String, sessionID: SessionID, command: String, output: String) async {
         guard !seenOutputParts.contains(partID) else { return }
         seenOutputParts.insert(partID)
-        if seenOutputParts.count > 4_096 { seenOutputParts.removeAll() }
+        seenOutputOrder.append(partID)
+        // Bounded by forgetting the oldest part, never the whole set at once (F13).
+        if seenOutputOrder.count > 4_096 { seenOutputParts.remove(seenOutputOrder.removeFirst()) }
         guard command.contains("git push") || command.contains("git-push") else { return }
         let refs = MergeRequestRef.find(in: output, instances: instances, limit: 4).filter { ref in !links(for: sessionID).contains { $0.ref == ref } }
         guard !refs.isEmpty else { return }
