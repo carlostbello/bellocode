@@ -91,7 +91,9 @@ ceiling and is checked against its agents' current mode (unknown counts as Ask).
 person's Run Now have no ceiling. **Approval binding (M6-B, review C2):** a task stores the definition the user
 approved (name, prompt, rule, time zone, project, destination, agent, model, permission mode, catch-up) and runs (timer,
 catch-up, Run Now) only while its definition equals it; a mismatch found at run time records a failed run and asks
-again. Any agent change to those fields, or an agent turning a paused task back on, makes it pending and replaces its
+again. Run Now sends only the definition admitted when it was pressed: its manual marker is saved, inside the same
+serialised mutation as edits, only while the task is still approved as defined and defines exactly that; an edit saved
+in between (an agent's, pending approval, or the person's) is not sent, and Run Now says nothing was sent (1.0.3 W17). Any agent change to those fields, or an agent turning a paused task back on, makes it pending and replaces its
 card with a before/after card naming the asking thread (no "Always"); the card carries the SHA-256 of the definition
 it shows, and approval applies only to exactly that (a stale card approves nothing). Deny on a change card restores
 the approved version; when the same change also turned a paused task back on (`enabledByAgent`), Deny pauses it again

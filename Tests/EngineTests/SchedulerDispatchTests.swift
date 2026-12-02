@@ -612,6 +612,100 @@ struct SchedulerDispatchTests {
         relaunched.shutdown()
     }
 
+    /// Holds the next save of a schedule row inside SQLite (a trigger calls this gate's function), so the mutation making
+    /// it stays open: the test learns when the save is held (`entered`) and lets it finish (`open`). One-shot.
+    final class ScheduleSaveGate: Sendable {
+        private let state = Mutex<(fired: Bool, held: Bool, waiter: CheckedContinuation<Void, Never>?)>((false, false, nil))
+        private let release = DispatchSemaphore(value: 0)
+
+        func install(on store: ProjectionStore) async throws {
+            try await store.writer.write { db in
+                db.add(function: DatabaseFunction("w17_hold_save", argumentCount: 0, pure: false) { [self] _ in
+                    hold()
+                    return nil
+                })
+                try db.execute(sql: "CREATE TRIGGER w17_hold BEFORE INSERT ON app_schedule BEGIN SELECT w17_hold_save(); END")
+            }
+        }
+
+        /// On the database's thread, inside the write: signals `entered` and waits for `open` (the first save only).
+        private func hold() {
+            let waiter: CheckedContinuation<Void, Never>?? = state.withLock { state in
+                guard !state.fired else { return .none }
+                state.fired = true
+                state.held = true
+                defer { state.waiter = nil }
+                return .some(state.waiter)
+            }
+            guard case .some(let continuation) = waiter else { return }
+            continuation?.resume()
+            release.wait()
+        }
+
+        func entered() async {
+            await withCheckedContinuation { continuation in
+                let resumeNow = state.withLock { state in
+                    if state.held { return true }
+                    state.waiter = continuation
+                    return false
+                }
+                if resumeNow { continuation.resume() }
+            }
+        }
+
+        func open() { release.signal() }
+    }
+
+    /// W17 (Astra's final re-check): the person presses Run Now while an edit of the approved task is being saved. Run
+    /// Now's first check sees the approved definition; the edit (an agent's, which makes it wait for approval, or the
+    /// person's own) is saved before the manual marker. Run Now must send only the definition admitted for it: it is
+    /// refused, nothing is sent, no marker or history entry is left, and the agent's edit still waits for approval.
+    /// The interleaving is forced by gates: the edit's save is held inside SQLite until Run Now has been admitted.
+    @Test(arguments: [false, true])
+    func runNowDuringAnEditNeverSendsTheEditedDefinition(_ consent: Bool) async throws {
+        let (service, runner, store) = try make(ManualWallClock(start))
+        let task = try await service.create(
+            ScheduledTask(name: "Digest", prompt: "approved prompt", rule: .interval(minutes: 60), directory: "/r", created: start))
+        #expect(task.isApprovedAsDefined)
+        let gate = ScheduleSaveGate()
+        try await gate.install(on: store)
+        var edited = task
+        edited.prompt = "edited prompt"
+        let edit = Task { try await service.update(edited, consent: consent, editor: consent ? nil : SessionID("ses_agent")) }
+        await gate.entered()
+        #expect(service.task(task.id)?.prompt == "approved prompt", "the edit is not saved yet: Run Now is admitted on the approved one")
+
+        let run = Task { try await service.runNow(task.id) }
+        // Run Now passed its approval check and waits for the edit's serialised mutation.
+        while !service.running.contains(task.id) { await Task.yield() }
+        gate.open()
+        let waits = try await edit.value
+        #expect(waits == !consent, "an agent's edit waits for approval; the person's is approved")
+        do {
+            try await run.value
+            Issue.record("Run Now sent a definition other than the one admitted")
+        } catch let error as ExtrasError {
+            #expect(error.message.contains("nothing was sent"), "\(error.message)")
+        }
+        #expect(runner.deliveries.isEmpty, "nothing was sent: \(runner.deliveries.map(\.prompt))")
+        #expect(runner.created.isEmpty)
+        #expect(service.task(task.id)?.pendingDispatch == nil, "no marker is left")
+        #expect(try await store.scheduleRuns(task.id).isEmpty, "no run happened")
+        #expect(service.task(task.id)?.prompt == "edited prompt")
+        #expect(service.task(task.id)?.isApprovedAsDefined == consent)
+
+        // The next Run Now sends the current approved definition, or is refused while the agent's edit waits.
+        if consent {
+            try await service.runNow(task.id)
+            #expect(runner.deliveries.map(\.prompt).last?.hasSuffix("edited prompt") == true)
+        } else {
+            await #expect(throws: ExtrasError.self) { try await service.runNow(task.id) }
+            try await service.revertToApproved(task.id)
+            try await service.runNow(task.id)
+            #expect(runner.deliveries.map(\.prompt) == ["[Scheduled task “Digest”]\napproved prompt"])
+        }
+    }
+
     /// The run was recorded but the task's own save was lost before a crash: the launch does not record it again.
     @Test func aRunRecordedBeforeACrashIsNotRecordedTwice() async throws {
         let clock = ManualWallClock(start)
