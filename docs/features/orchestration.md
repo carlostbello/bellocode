@@ -90,8 +90,13 @@ would show another project's threads (`thread_search` searches the caller's proj
 (`bellocode_broader_thread`, never saved: the plugin's evaluate hook turns any allow into ask, and Auto always escalates
 it). `bellocode_app_queue` refuses to steer a broader thread's queue, and `run_scheduled_task_now` refuses a task whose
 run is broader than the caller (orchestration-extras.md). opencode 2.3.2 allows an action no rule names, so the Ask and
-Auto-edit rules name both approvals as `ask` (`PermissionModeRules.pluginApprovals`; threads keep the rules they were
-created with until their mode is set again). `delegate_task` asserts the native `subagent` permission, and reserves its
+Auto-edit rules name both approvals as `ask` (`PermissionModeRules.pluginApprovals`). opencode keeps each thread's
+rules, so after every rebuild (launch, reconnect, server restart) the engine brings a thread whose stored rules an
+earlier version wrote up to its mode's current rules (`PermissionModeRules.upgraded`: the mode and the agent's
+restrictions are kept; saved project grants are not session rules and still apply). Each such thread takes its place in
+the policy chain first, so a send waits for its upgrade, and one the server does not confirm refuses to send until the
+mode is chosen again (1.0.3 W6, `PermissionRulesUpgradeRealBinaryTests`: a thread created with the 1.0.2 Ask rules asks
+for `bellocode_other_project` after a relaunch, and a saved "always" for another project still applies). `delegate_task` asserts the native `subagent` permission, and reserves its
 child slot before its first await so concurrent calls never exceed the running-children limit (A17). App tools: same
 project only.
 

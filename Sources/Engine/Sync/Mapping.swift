@@ -395,6 +395,22 @@ public enum PermissionModeRules {
         }
     }
 
+    /// The current rules for a thread whose stored rules an earlier BelloCode wrote, or nil when they are current (or are
+    /// not a mode's). opencode keeps each thread's rules, so a change to a mode's rules reaches existing threads only
+    /// through this; the engine applies it after every rebuild (`EngineCore.upgradeOutdatedRules`). 1.0.3: the plugin
+    /// approvals Ask and Auto-edit gained (threads created before them never asked for `bellocode_other_project`). The
+    /// mode's own rules stay first (the mode is unchanged) and the agent restrictions computed for the thread's agent stay
+    /// last; saved project grants are not session rules and are untouched.
+    public static func upgraded(_ rules: [PermissionRule]) -> [PermissionRule]? {
+        guard let mode = mode(from: rules) else { return nil }
+        let base = self.rules(for: mode)
+        let approvals = pluginApprovals(for: mode)
+        let rest = Array(rules.dropFirst(base.count))
+        if rest.starts(with: approvals) { return nil }
+        let approvalActions = Set(approvals.map(\.action))
+        return base + approvals + rest.filter { !approvalActions.contains($0.action) }
+    }
+
     /// The actions the modes are about. Only the agent's restrictions on these are re-applied: re-applying every deny
     /// would freeze denials that change at runtime (opencode denies `browser` until a browser is attached).
     public static let governedActions = ["edit", "shell", "external_directory"]
