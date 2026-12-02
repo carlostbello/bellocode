@@ -2539,6 +2539,15 @@ extension EngineCore {
         pipeline.state.pending.values.compactMap { if case .app(let request) = $0 { request } else { nil } }
     }
 
+    /// BelloCode's own requests that a relaunch would restore: everything pending is written first, then the table is
+    /// read. A request resolved in memory whose removal could not be written yet is still listed (W11). Nil when the
+    /// table cannot be read.
+    func durableAppRequests() async -> [AppRequest]? {
+        await flushWrites()
+        guard let rows = try? await store.pendingRequests() else { return nil }
+        return rows.compactMap { if case .app(let request) = $0 { request } else { nil } }
+    }
+
     /// Whether a session is known (scheduler destinations, wake targets).
     func knownSession(_ id: SessionID) -> Session? { pipeline.state.sessions[id] }
 

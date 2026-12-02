@@ -322,8 +322,11 @@ public final class SharedBrowserService {
         // A revocation that never reached SQLite still applies: never reload a grant the person revoked (R21).
         pendingRevocations = Set(defaults.stringArray(forKey: Self.pendingRevocationsKey) ?? [])
         approvedProjects = ((try? await store.grants(.browserMCP)) ?? []).subtracting(pendingRevocations)
-        // Allow Once answers to cards still pinned stay in force across a relaunch, like their "Always" (V06).
+        // Allow Once answers to cards still pinned stay in force across a relaunch, like their "Always" (V06). Records
+        // whose card was removed after the last sweep (its removal was written late) are settled first, so no Allow
+        // Once comes back for a card that is gone (W11).
         cardLedger = CardGrantLedger.load(defaults)
+        await settleCards()
         for grant in cardLedger.cards.values where grant.kind == .session && cardLedger.held.contains(grant.key) {
             approvedSessions[grant.session, default: []].insert(grant.directory)
         }
@@ -673,14 +676,36 @@ public final class SharedBrowserService {
         }
     }
 
-    /// The card was removed after its answer was applied and the thread told: that answer is final, so what it granted
-    /// is an ordinary grant from now on (a Deny on another card no longer reverses it). Records of cards no longer
-    /// pinned are settled the same way (bounded by the pinned cards).
+    /// The card was removed after its answer was applied and the thread told. Its answer is final only once the card
+    /// is gone for good, from memory and from disk: until its removal is written, a relaunch restores the card, and a
+    /// Deny on it must still reverse what it granted (W11). So a record is settled (what it granted becomes an ordinary
+    /// grant, which a Deny on another card no longer reverses) only for a card that neither the engine nor the store
+    /// still holds; a record whose card's removal could not be written stays until a later sweep or the next launch.
+    /// Without an engine (unit tests) `subject` is settled directly.
     func cardResolved(_ subject: String) async {
-        let live: Set<String>? = engine == nil ? nil : Set(await pendingBrowserApprovals().map(\.approval.subjectID))
+        await settleCards { $0 == subject }
+    }
+
+    /// Settles the records of cards that no longer exist (with an engine: neither pinned nor on disk; bounded by the
+    /// cards that do). Keeps every record when the store cannot be read. The cards are listed inside the grant turn, so
+    /// a card answered meanwhile is never settled from an older list.
+    private func settleCards(withoutEngine gone: @escaping @Sendable (String) -> Bool = { _ in false }) async {
         await serializedGrants {
+            guard !self.cardLedger.cards.isEmpty else { return }
+            let isGone: (String) -> Bool
+            if let engine = self.engine {
+                let pinned = await engine.core.appRequests()
+                guard let durable = await engine.core.durableAppRequests() else { return }
+                let live = Set((pinned + durable).compactMap { request -> String? in
+                    if case .approval(let approval) = request.kind, approval.action == .browserMCP { return approval.subjectID }
+                    return nil
+                })
+                isGone = { !live.contains($0) }
+            } else {
+                isGone = gone
+            }
             var changed = false
-            for (id, grant) in self.cardLedger.cards where id == subject || live.map({ !$0.contains(id) }) == true {
+            for (id, grant) in self.cardLedger.cards where isGone(id) {
                 self.cardLedger.cards[id] = nil
                 self.cardLedger.held.remove(grant.key)
                 changed = true

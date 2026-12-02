@@ -81,6 +81,8 @@ public struct EngineConfiguration: Sendable {
     public var secretManager: SecretManagerConfiguration?
     /// The shared browser (docs/features/shared-browser.md). Nil: unavailable (tests, mock mode).
     public var sharedBrowser: SharedBrowserConfiguration?
+    /// The defaults suite the shared browser keeps its card records in (tests). Nil: the app's standard defaults.
+    public var sharedBrowserDefaultsSuite: String?
     /// The brokered HTTP tool's extra trusted roots (tests' loopback servers only).
     public var brokerAnchors: [Data] = []
 
