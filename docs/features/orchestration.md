@@ -64,12 +64,16 @@ Agents panel; the app mounts it as the "Agents" right-panel tab and adds the hea
   on 2.3.2), so a location counts as having them once the plugin's view of it (`bellocode.info` → `appTools`, the
   registry a step's tools come from) lists them; the record is dropped when the host's socket drops. That confirmation
   is bounded (5 s); when it runs out for a hosted location, the next prompt's wait there asks the plugin again for as
-  long as it lasts and ends on its first answer that lists them (1.0.3 W12, R03). Threads the plugin
+  long as it lasts and ends on its first answer that lists them (1.0.3 W12, R03). Only an answer confirms: no
+  answering server, a transport error, a rejected request or a cancellation is unknown (asked again until the bound,
+  then not confirmed), never ready; each probe is cut off at the bound and on cancellation, so a stalled plugin cannot
+  hold it (1.0.3 W14, R11). Threads the plugin
   starts in another location (a `delegate_task` worktree child, a `create_threads` worktree thread) wait the same way
   before their first prompt, through a registry of each location instance's tool view, bounded by 10 s and only while
   the app serves its tools. The tool result says when the other location's instance answered without them, and that
   it could not confirm them when that location never answered; a call stopped during the wait fails with what it
-  created and starts nothing (1.0.3 W12, R01). opencode (2.3.2) loads the plugin module once per location in one
+  created and starts nothing (1.0.3 W12, R01). Each probe of a location instance is itself bounded by the wait's
+  deadline and the Stop, so an instance that never answers ends the wait as unknown, never as ready (1.0.3 W14, R11). opencode (2.3.2) loads the plugin module once per location in one
   JavaScript realm, so module-level state is per location: everything that must span locations (that registry, the
   per-session metadata lock of F08, event de-duplication, cascades in progress, guidance and instruction records, the
   agent-interrupt guard and in-flight interrupts, delegation reservations) lives in one process-wide object on

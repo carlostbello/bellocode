@@ -444,34 +444,53 @@ export class AppToolProbes {
     return [...this.probes.keys()]
   }
 
-  /** App tools in `directory`; undefined when its location is not loaded (no probe) or its probe failed. */
-  async probe(directory: string | undefined): Promise<number | undefined> {
+  /** App tools in `directory`; undefined when its location is not loaded (no probe), its probe failed or it did not
+   *  answer by `deadline`; "aborted" as soon as `signal` aborts. The deadline and the signal bound the probe itself
+   *  (R11): a stalled location instance cannot hold its caller past either. */
+  async probe(directory: string | undefined, deadline = Number.POSITIVE_INFINITY, signal?: AbortSignal): Promise<number | "aborted" | undefined> {
+    if (signal?.aborted) return "aborted"
     const probe = directory ? this.probes.get(directory) : undefined
     if (!probe) return undefined
-    try {
-      return await probe()
-    } catch {
-      return undefined
-    }
+    return new Promise((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const finish = (value: number | "aborted" | undefined) => {
+        if (settled) return
+        settled = true
+        if (timer !== undefined) clearTimeout(timer)
+        signal?.removeEventListener("abort", onAbort)
+        resolve(value)
+      }
+      const onAbort = () => finish("aborted")
+      signal?.addEventListener("abort", onAbort, { once: true })
+      if (Number.isFinite(deadline)) timer = setTimeout(() => finish(undefined), Math.max(0, deadline - Date.now()))
+      Promise.resolve()
+        .then(probe)
+        .then(
+          (count) => finish(count),
+          () => finish(undefined),
+        )
+    })
   }
 
-  /** App tools in `directory` (0 when its location is not loaded yet or the probe fails). */
-  async count(directory: string | undefined): Promise<number> {
-    return (await this.probe(directory)) ?? 0
+  /** App tools in `directory` (0 when its location is not loaded yet, the probe fails, does not answer by `deadline`
+   *  or `signal` aborts). */
+  async count(directory: string | undefined, deadline = Number.POSITIVE_INFINITY, signal?: AbortSignal): Promise<number> {
+    const count = await this.probe(directory, deadline, signal)
+    return typeof count === "number" ? count : 0
   }
 
   /** Waits until `directory` has app tools ("ready"), at most `ms`. Otherwise "missing" when that location's instance
-   *  answered with none (the plugin saw them missing), "unknown" when no answer came (location not loaded), and
-   *  "aborted" as soon as `signal` aborts. */
+   *  answered with none (the plugin saw them missing), "unknown" when no answer came (location not loaded, or its
+   *  probe stalled), and "aborted" as soon as `signal` aborts, even while a probe is pending (R11). */
   async wait(directory: string, ms: number, poll = 50, signal?: AbortSignal): Promise<"ready" | "missing" | "unknown" | "aborted"> {
     const deadline = Date.now() + ms
     let answered = false
     for (;;) {
-      if (signal?.aborted) return "aborted"
-      const count = await this.probe(directory)
+      const count = await this.probe(directory, deadline, signal)
+      if (count === "aborted" || signal?.aborted) return "aborted"
       if (count !== undefined) answered = true
       if ((count ?? 0) > 0) return "ready"
-      if (signal?.aborted) return "aborted"
       const left = deadline - Date.now()
       if (left <= 0) return answered ? "missing" : "unknown"
       await sleep(Math.min(poll, left), signal)

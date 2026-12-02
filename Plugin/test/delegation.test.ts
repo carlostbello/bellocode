@@ -285,6 +285,20 @@ describe("first prompt in another location waits for the app tools", () => {
     await parent.dispose()
   })
 
+  // R11: a worktree instance whose tool list never answers cannot hold the delegation past the wait's deadline.
+  test("a stalled worktree probe does not hold the call past the wait", async () => {
+    const parent = await makePlugin({ toolList: () => [appTool] }, { appToolsWaitMs: 200 })
+    parent.add({ id: "ses_caller" })
+    const worktree = await makePlugin({ location: "/worktrees/wt1", toolList: () => new Promise<any[]>(() => undefined), copy: "wt1-stalled" })
+    const started = Date.now()
+    const result = await parent.run("create_threads", { threads: [{ title: "a", prompt: "go" }], workspace: "worktree" })
+    expect(Date.now() - started).toBeLessThan(2_000)
+    expect(parent.calls.prompts.length).toBe(1)
+    expect(result.content).toContain("could not confirm its app tools in /worktrees/wt1")
+    await worktree.dispose()
+    await parent.dispose()
+  })
+
   test("without the app (no app tools here) nothing waits", async () => {
     const parent = await makePlugin({}, { appToolsWaitMs: 60_000 })
     parent.add({ id: "ses_caller" })

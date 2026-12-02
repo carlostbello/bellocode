@@ -424,7 +424,10 @@ export default {
     ): Promise<string> => {
       if (signal?.aborted) fail(`Stopped before ${created.threads.at(-1) ?? "the thread"} was started.${L.recoveryNote(created)}`)
       if (!directory || directory === locationDirectory) return ""
-      if ((await appToolProbes.count(locationDirectory)) === 0) return ""
+      // Bounded like the wait itself (R11): this location's own probe cannot hold the call past it or past a Stop.
+      const own = await appToolProbes.probe(locationDirectory, Date.now() + appToolsWaitMs, signal)
+      if (own === "aborted") fail(`Stopped before ${created.threads.at(-1) ?? "the thread"} was started.${L.recoveryNote(created)}`)
+      if (!own) return ""
       const result = await appToolProbes.wait(directory, appToolsWaitMs, 50, signal)
       const seconds = Math.round(appToolsWaitMs / 1000)
       switch (result) {
@@ -1328,7 +1331,7 @@ export default {
             const ms = Math.min(appToolsWaitMs, Math.max(0, Number(input?.waitMs ?? appToolsWaitMs)))
             const started = Date.now()
             const result = await appToolProbes.wait(target, ms, 50)
-            appTools = { result, elapsedMs: Date.now() - started, count: await appToolProbes.count(target) }
+            appTools = { result, elapsedMs: Date.now() - started, count: await appToolProbes.count(target, Date.now() + ms) }
           }
           return {
             id: shared.id,
