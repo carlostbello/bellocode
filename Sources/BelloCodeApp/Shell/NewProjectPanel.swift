@@ -29,7 +29,16 @@ final class NewProjectModel {
     }
 
     var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-    var canCreate: Bool { !trimmedName.isEmpty && parent.hasPrefix("/") && !isCreating }
+    /// The folder as typed, trimmed and with a leading `~` expanded (NV4-02): `~/Code` is a valid parent.
+    var resolvedParent: String { Self.resolve(parent, home: NSHomeDirectory()) }
+    var canCreate: Bool { !trimmedName.isEmpty && resolvedParent.hasPrefix("/") && !isCreating }
+
+    nonisolated static func resolve(_ typed: String, home: String) -> String {
+        let trimmed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "~" { return home }
+        if trimmed.hasPrefix("~/") { return (home as NSString).appendingPathComponent(String(trimmed.dropFirst(2))) }
+        return trimmed
+    }
 
     /// Creates the project; the new folder on success, nil (with `error` set) otherwise.
     func submit() async -> String? {
@@ -38,7 +47,7 @@ final class NewProjectModel {
         error = nil
         defer { isCreating = false }
         do {
-            return try await create(trimmedName, parent)
+            return try await create(trimmedName, resolvedParent)
         } catch {
             self.error = (error as? any LocalizedError)?.errorDescription ?? "\(error)"
             return nil
@@ -51,7 +60,9 @@ final class NewProjectModel {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = "Choose"
-        panel.directoryURL = URL(filePath: parent)
+        panel.directoryURL = URL(filePath: resolvedParent)
+        // Above the floating New Project panel, or it opens behind it (NV4-02).
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         panel.begin { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
             MainActor.assumeIsolated { self?.parent = url.path }

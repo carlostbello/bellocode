@@ -126,7 +126,7 @@ enum ShellCommand: String, CaseIterable, Sendable {
     case modeAsk, modeAutoEdit, modeAuto, modeFullAccess, showAutoAudit, reviewRiskNotices, resumeInterrupted
     // Git parity (MainWindowController+Git.swift, docs/features/git-parity.md).
     case gitQuickAction, showGitActions, commitAndPush, pullBranch, pullRebase, fetchRemote, syncBranch, publishToGitLab
-    case switchRemoteToHTTPS, abortGitOperation, restoreStashedChanges, cloneFromGitLab, newGitProject, moveToNewWorktree, editFromHere
+    case switchRemoteToHTTPS, abortGitOperation, restoreStashedChanges, cloneFromGitLab, retryClone, newGitProject, moveToNewWorktree, editFromHere
     case toggleAutoPull, toggleCleanupOnSettle, toggleCleanupOnArchive
 
     @MainActor var selector: Selector {
@@ -271,6 +271,7 @@ enum ShellCommand: String, CaseIterable, Sendable {
         case .abortGitOperation: #selector(MainWindowController.abortGitOperation(_:))
         case .restoreStashedChanges: #selector(MainWindowController.restoreStashedChanges(_:))
         case .cloneFromGitLab: #selector(MainWindowController.cloneFromGitLab(_:))
+        case .retryClone: #selector(MainWindowController.retryClone(_:))
         case .newGitProject: #selector(MainWindowController.newGitProject(_:))
         case .moveToNewWorktree: #selector(MainWindowController.moveToNewWorktree(_:))
         case .editFromHere: #selector(MainWindowController.editFromHere(_:))
@@ -428,6 +429,7 @@ enum ShellCommand: String, CaseIterable, Sendable {
         case .abortGitOperation: "Abort Merge or Rebase…"
         case .restoreStashedChanges: "Restore Stashed Changes"
         case .cloneFromGitLab: "Clone from GitLab…"
+        case .retryClone: "Retry Clone"
         case .newGitProject: "New Project…"
         case .moveToNewWorktree: "Move Changes to New Worktree…"
         case .editFromHere: "Edit Last Prompt from Here…"
@@ -589,7 +591,7 @@ enum ShellCommand: String, CaseIterable, Sendable {
         case .fetchRemote: ("r", [.command, .control])
         case .pushBranch: ("p", [.command, .control])
         case .commitAndPush, .pullRebase, .syncBranch, .publishToGitLab, .switchRemoteToHTTPS, .abortGitOperation, .restoreStashedChanges,
-            .cloneFromGitLab, .newGitProject, .moveToNewWorktree, .editFromHere, .toggleAutoPull, .toggleCleanupOnSettle, .toggleCleanupOnArchive:
+            .cloneFromGitLab, .retryClone, .newGitProject, .moveToNewWorktree, .editFromHere, .toggleAutoPull, .toggleCleanupOnSettle, .toggleCleanupOnArchive:
             ("", [])
         case .nextChange: (down, [.command, .control])
         case .previousChange: (up, [.command, .control])
@@ -858,6 +860,7 @@ struct CommandContext: Equatable, Sendable {
         case .abortGitOperation: return git.enabled.contains(.abortOperation)
         case .restoreStashedChanges: return git.hasParkedStash
         case .cloneFromGitLab, .newGitProject: return true
+        case .retryClone: return git.canRetryClone
         case .moveToNewWorktree: return git.canHandoff
         case .editFromHere: return git.canRewind
         case .toggleAutoPull: return true
@@ -1035,6 +1038,8 @@ struct GitCommandState: Equatable, Sendable {
     /// Disabled reasons by ShellCommand raw value.
     var reasons: [String: String] = [:]
     var hasParkedStash = false
+    /// A failed or cancelled clone can be started again (Git ▸ Retry Clone, NV4-03).
+    var canRetryClone = false
     var canHandoff = false
     var canRewind = false
     var autoPull = false

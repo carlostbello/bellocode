@@ -106,6 +106,7 @@ extension MainWindowController {
     func gitCommandState() -> GitCommandState {
         var state = GitCommandState()
         state.autoPull = workspace.engine.git.autoPullDefaultBranch
+        state.canRetryClone = workspace.engine.gitProjects.retryableJob(preferring: container.context?.projectDirectory) != nil
         guard let model = gitActionsModel(), model.repository.phase != .notRepository else { return state }
         state.isRepository = true
         let quick = model.quickAction
@@ -168,6 +169,15 @@ extension MainWindowController {
                 }
             }
         case .cloneFromGitLab: presentClone()
+        case .retryClone:
+            guard let job = workspace.engine.gitProjects.retryableJob(preferring: container.context?.projectDirectory) else { return NSSound.beep() }
+            do {
+                let again = try workspace.engine.gitProjects.retry(job)
+                workspace.undo.showNotice("Cloning \(again.name)…")
+                watchClone(again)
+            } catch {
+                workspace.undo.showNotice((error as? GitError)?.userMessage ?? "The clone could not be started again: \(error.localizedDescription)")
+            }
         case .newGitProject: presentNewProject()
         case .moveToNewWorktree: presentHandoff()
         case .editFromHere: presentRewind()
@@ -305,8 +315,8 @@ extension MainWindowController {
             case .finished:
                 self.workspace.undo.showNotice("Cloned \(job.name)")
                 self.workspace.newThread(in: job.destination)
-            case .failed(let message): self.workspace.undo.showNotice("Clone failed: \(message)")
-            case .cancelled: self.workspace.undo.showNotice("Clone cancelled")
+            case .failed(let message): self.workspace.undo.showNotice("Clone failed: \(message) Git ▸ Retry Clone tries again.")
+            case .cancelled: self.workspace.undo.showNotice("Clone cancelled. Git ▸ Retry Clone starts it again.")
             case .cloning: break
             }
         }
@@ -496,6 +506,7 @@ extension MainWindowController {
     @objc func abortGitOperation(_ sender: Any?) { perform(.abortGitOperation) }
     @objc func restoreStashedChanges(_ sender: Any?) { perform(.restoreStashedChanges) }
     @objc func cloneFromGitLab(_ sender: Any?) { perform(.cloneFromGitLab) }
+    @objc func retryClone(_ sender: Any?) { perform(.retryClone) }
     @objc func newGitProject(_ sender: Any?) { perform(.newGitProject) }
     @objc func moveToNewWorktree(_ sender: Any?) { perform(.moveToNewWorktree) }
     @objc func editFromHere(_ sender: Any?) { perform(.editFromHere) }

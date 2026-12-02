@@ -116,6 +116,9 @@ public final class ThreadModel: Identifiable {
     public private(set) var submittingRequestIDs: Set<String> = []
     /// Follow-ups admitted (or being admitted) but not yet delivered, oldest first.
     public private(set) var queue: [QueuedPrompt] = []
+    /// Queued follow-ups whose Steer Now the server has not answered yet: shown "Requesting steer…" in every window,
+    /// across thread switches (NV4-04; UX rule 5).
+    public private(set) var steerRequestIDs: Set<MessageID> = []
     /// Sends whose delivery is unknown (every answer was lost), or that a retry found were not sent, oldest first. Pin
     /// them above the composer with `retryUnconfirmed(_:)` (same prompt ID, so at most once on the server) and, for a
     /// not-sent entry, `takeUnconfirmed(_:)` to edit it again. Never offer to send their text as a new prompt.
@@ -303,7 +306,24 @@ public final class ThreadModel: Identifiable {
     /// Stops the running turn. Shows "Stopping" at once; the server's events confirm.
     public func stop() async { await run { try await $0.interrupt(self.sessionID) } }
 
-    public func steer(_ id: MessageID) async { await run { try await $0.steerQueued(id) } }
+    public func steer(_ id: MessageID) async {
+        steerRequestIDs.insert(id)
+        defer { steerRequestIDs.remove(id) }
+        await run { try await $0.steerQueued(id) }
+    }
+
+    /// Steer Now from the UI: the request belongs to the engine, not to the view that asked, so leaving the thread or
+    /// closing the window neither cancels it nor loses its "Requesting steer…" state. A second request for the same
+    /// prompt while one is in flight does nothing.
+    public func requestSteer(_ id: MessageID) {
+        guard !steerRequestIDs.contains(id) else { return }
+        steerRequestIDs.insert(id)
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.steer(id)
+        }
+        if let engine { engine.track(task) }
+    }
 
     public func cancelQueued(_ id: MessageID) async { await run { try await $0.cancelQueued(id) } }
 

@@ -15,10 +15,10 @@ final class QueuedPromptsView: NSView {
     private var loop: ObservationLoop?
     private var shown: [QueuedPrompt] = []
     private var shownRunning = false
-    /// Steer requests sent and not yet answered by the server (the engine shows the new delivery optimistically).
-    private(set) var requestingSteer: Set<MessageID> = []
+    /// Steer requests sent and not yet answered by the server, held by the thread (the engine shows the new delivery
+    /// optimistically).
+    var requestingSteer: Set<MessageID> { thread.steerRequestIDs }
     private var shownRequesting: Set<MessageID> = []
-    private var tasks: [MessageID: Task<Void, Never>] = [:]
 
     init(thread: ThreadModel) {
         self.thread = thread
@@ -47,7 +47,6 @@ final class QueuedPromptsView: NSView {
 
     isolated deinit {
         loop?.cancel()
-        for task in tasks.values { task.cancel() }
     }
 
     var rowCount: Int { shown.count }
@@ -161,16 +160,8 @@ final class QueuedPromptsView: NSView {
 
     /// Asks the server to steer `id`; the row says "Requesting steer…" until it answers (A18).
     func steer(_ id: MessageID) {
-        guard !requestingSteer.contains(id) else { return }
-        requestingSteer.insert(id)
+        thread.requestSteer(id)
         render()
-        tasks[id] = Task { [weak self, thread] in
-            await thread.steer(id)
-            guard let self else { return }
-            self.tasks[id] = nil
-            self.requestingSteer.remove(id)
-            self.render()
-        }
     }
 
     private func remove(_ id: MessageID) {

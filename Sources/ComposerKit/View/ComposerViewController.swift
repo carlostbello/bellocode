@@ -425,6 +425,8 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         dismissedQueryLocation = nil
         scheduleHeightUpdate()
         updateSpellChecking()
+        // A local error describes the text it was raised on; a replaced draft (send, thread switch, restore) drops it.
+        localError = nil
         refreshControls()
         textView.needsDisplay = true
     }

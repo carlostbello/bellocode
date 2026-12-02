@@ -74,6 +74,14 @@ public final class GitProjectService {
 
     public func job(for directory: String) -> GitCloneJob? { clones.last { $0.destination == directory } }
 
+    /// The clone Git ▸ Retry Clone starts again: the one for `directory` when it failed or was cancelled, otherwise the
+    /// most recent failed or cancelled clone; nil when there is none.
+    public func retryableJob(preferring directory: String?) -> GitCloneJob? {
+        func retryable(_ job: GitCloneJob) -> Bool { job.state != .cloning && job.state != .finished }
+        if let directory, let job = job(for: directory) { return retryable(job) ? job : nil }
+        return clones.last(where: retryable)
+    }
+
     public func searchProjects(_ instance: GitLabInstance, search: String) async throws -> [GitLabProjectSummary] {
         guard let provider = provider() else { return [] }
         return try await provider.searchProjects(instance, search: search)
@@ -159,7 +167,7 @@ public final class GitProjectService {
             guard code == ENOTEMPTY || code == EEXIST, isEmptyForClone(destination) else { break }
         }
         if code == ENOTEMPTY || code == EEXIST {
-            throw CloneConflict(message: "Files were added to \((destination as NSString).abbreviatingWithTildeInPath) while it was cloning, so the clone was not put there and nothing in the folder was changed. Move those files elsewhere, then choose Retry.")
+            throw CloneConflict(message: "Files were added to \((destination as NSString).abbreviatingWithTildeInPath) while it was cloning, so the clone was not put there and nothing in the folder was changed. Move those files elsewhere, then choose Git ▸ Retry Clone.")
         }
         throw CloneConflict(message: "The clone finished but could not be moved into \((destination as NSString).abbreviatingWithTildeInPath) (\(String(cString: strerror(code)))). Nothing in the folder was changed.")
     }
@@ -221,8 +229,11 @@ public final class GitProjectService {
         await job.waitUntilDone()
         switch job.state {
         case .finished: return nil
-        case .failed(let message): return "The clone failed, so nothing was sent: \(message) Choose Retry on the project, then send again."
-        case .cancelled: return "The clone was cancelled, so nothing was sent. Choose Retry on the project, then send again."
+        case .failed(let message):
+            // A conflict message already names Retry Clone; say it once.
+            let next = message.contains("Retry Clone") ? "" : " Choose Git ▸ Retry Clone, then send again."
+            return "The clone failed, so nothing was sent: \(message)\(next)"
+        case .cancelled: return "The clone was cancelled, so nothing was sent. Choose Git ▸ Retry Clone, then send again."
         case .cloning: return "The clone has not finished, so nothing was sent."
         }
     }

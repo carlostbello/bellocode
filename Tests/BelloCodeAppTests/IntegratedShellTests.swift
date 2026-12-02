@@ -223,8 +223,16 @@ import Testing
         driver.settle(2)
         #expect(queued.rowStates == ["Requesting steer…"], "the optimistic delivery is not shown as Steering")
         #expect(!shell.controller.commandContext().isEnabled(.steerQueuedPrompt), "already requested")
+        // Leaving the thread and coming back neither cancels the request nor loses its state (NV4-04).
+        #expect(await driver.select(.thread(shell.threads[1])))
+        driver.settle()
+        #expect(await driver.select(.thread(first)))
+        driver.settle()
+        let shown = try #require(shell.controller.container.queuedPrompts)
+        #expect(shown.rowStates == ["Requesting steer…"], "the request outlives the view that asked")
+        #expect(await shell.server.heldResponseCount(gate: "steer") == 1, "and is still waiting on the server")
         await shell.server.releaseResponses(gate: "steer")
-        #expect(await waitUntil(timeout: .seconds(5)) { queued.rowStates == ["Steering"] })
+        #expect(await waitUntil(timeout: .seconds(5)) { shown.rowStates == ["Steering"] })
 
         // Remove from the menu.
         driver.perform(.removeQueuedPrompt)

@@ -593,7 +593,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             .toggleDiffWhitespace, .toggleDiffWrap, .chooseWorkspace, .chooseBranch, .removeWorktree:
             performChanges(command)
         case .pushBranch, .gitQuickAction, .showGitActions, .commitAndPush, .pullBranch, .pullRebase, .fetchRemote, .syncBranch, .publishToGitLab,
-            .switchRemoteToHTTPS, .abortGitOperation, .restoreStashedChanges, .cloneFromGitLab, .newGitProject, .moveToNewWorktree, .editFromHere,
+            .switchRemoteToHTTPS, .abortGitOperation, .restoreStashedChanges, .cloneFromGitLab, .retryClone, .newGitProject, .moveToNewWorktree, .editFromHere,
             .toggleAutoPull, .toggleCleanupOnSettle, .toggleCleanupOnArchive:
             performGit(command)
         case .showAgents, .nextAgent, .previousAgent, .openAgent, .followUpAgent, .stopAgentTree, .openParentThread:

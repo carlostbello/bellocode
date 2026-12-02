@@ -78,7 +78,31 @@ struct CloneSafetyTests {
         guard case .failed = job.state else { Issue.record("expected a failure, got \(job.state)"); return }
         let refusal = try #require(await service.sendRefusal(for: destination))
         #expect(refusal.contains("nothing was sent"))
+        #expect(refusal.components(separatedBy: "Retry Clone").count == 2, "names Git ▸ Retry Clone exactly once: \(refusal)")
         #expect(await service.sendRefusal(for: repo.path) == nil)
+    }
+
+    /// NV4-03: Git ▸ Retry Clone finds the failed clone (the current project's first, else the latest), and a retry
+    /// replaces it; a finished or running clone is never offered.
+    @Test func retryCloneOffersOnlyAnEndedClone() async throws {
+        let repo = try await TempRepo.make(files: ["README.md": "origin\n"])
+        defer { repo.remove() }
+        let service = Self.service(repo.runner)
+        #expect(service.retryableJob(preferring: nil) == nil)
+        let failedDestination = repo.base.appending(path: "clones/failed").path
+        let failed = try service.clone(url: repo.base.appending(path: "missing-origin").path, into: failedDestination)
+        await failed.waitUntilDone()
+        let goodDestination = repo.base.appending(path: "clones/good").path
+        let good = try service.clone(url: repo.path, into: goodDestination)
+        await good.waitUntilDone()
+        #expect(good.state == .finished)
+        #expect(service.retryableJob(preferring: goodDestination) == nil, "the current project's clone finished")
+        #expect(service.retryableJob(preferring: failedDestination) === failed)
+        #expect(service.retryableJob(preferring: nil) === failed, "else the latest failed clone")
+        let again = try service.retry(failed)
+        #expect(again !== failed && again.destination == failedDestination)
+        await again.waitUntilDone()
+        #expect(!service.clones.contains { $0 === failed })
     }
 
     /// W6: Finder (or the app showing the folder) writes `.DS_Store` into the opened destination. That alone does not

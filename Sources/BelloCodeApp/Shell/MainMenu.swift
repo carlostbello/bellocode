@@ -331,6 +331,7 @@ enum MainMenu {
         menu.add(.editFromHere)
         menu.addItem(.separator())
         menu.add(.cloneFromGitLab)
+        menu.add(.retryClone)
         menu.add(.newGitProject)
         menu.add(.publishToGitLab)
         menu.add(.switchRemoteToHTTPS)

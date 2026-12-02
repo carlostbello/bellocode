@@ -28,6 +28,23 @@ import Testing
         #expect(composer.visibleError == nil)
         window.close()
     }
+
+    /// NV4-01: the error belongs to the draft it was raised on; switching threads (a replaced draft) clears it.
+    @Test func aReplacedDraftDropsTheLocalError() {
+        _ = NSApplication.shared
+        var configuration = ComposerConfiguration()
+        configuration.attachmentLimits.maxCount = 1
+        let composer = ComposerViewController(configuration: configuration)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 200), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = composer
+        composer.controller.attach(FakeComposerHost("a"))
+        _ = composer.add(attachments: [.text("a", name: "a.txt"), .text("b", name: "b.txt")])
+        #expect(composer.visibleError == AttachmentList.Rejection.tooMany(limit: 1).message)
+        composer.controller.attach(FakeComposerHost("b"))
+        #expect(composer.visibleError == nil, "another thread's composer does not show the first thread's error")
+        window.close()
+    }
 }
 
 /// NEON-16: the message field's VoiceOver help names the send key the person chose.

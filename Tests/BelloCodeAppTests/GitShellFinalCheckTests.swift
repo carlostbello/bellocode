@@ -82,6 +82,22 @@ struct NewProjectPanelTests {
         #expect(NewProjectModel.defaultParent(codeRoots: ["/srv/repos"], home: "/Users/a") == "/srv/repos")
     }
 
+    /// NV4-02: a typed `~/…` folder (with stray spaces) is a valid parent, passed on expanded.
+    @Test func aTypedHomeRelativeFolderIsExpanded() async {
+        #expect(NewProjectModel.resolve("  ~/Code ", home: "/Users/a") == "/Users/a/Code")
+        #expect(NewProjectModel.resolve("~", home: "/Users/a") == "/Users/a")
+        #expect(NewProjectModel.resolve("Code", home: "/Users/a") == "Code")
+        var received: String?
+        let model = NewProjectModel(parent: " ~/Code") { name, parent in
+            received = parent
+            return parent + "/" + name
+        }
+        model.name = "demo"
+        #expect(model.canCreate)
+        _ = await model.submit()
+        #expect(received == (NSHomeDirectory() as NSString).appendingPathComponent("Code"))
+    }
+
     @Test func aFailureStaysInThePanel() async {
         var calls: [(String, String)] = []
         let model = NewProjectModel(parent: "/tmp/roots") { name, parent in
