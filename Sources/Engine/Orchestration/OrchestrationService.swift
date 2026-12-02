@@ -144,6 +144,9 @@ public final class OrchestrationService {
         let all = Array(hosts.values)
         hosts.removeAll()
         hostsConnection = nil
+        listedLocations.removeAll()
+        // Prompts waiting for the tools go on (the engine is stopping; they are not held for the whole wait).
+        for waiters in toolWaiters.values { for waiter in waiters.values { waiter.finish() } }
         for host in all { await host.stop() }
         started = false
     }

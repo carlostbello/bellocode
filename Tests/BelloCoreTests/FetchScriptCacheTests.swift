@@ -131,6 +131,7 @@ struct FetchScriptCacheTests {
         // A process that has exited (its ID no longer runs) and one that runs (this test).
         let ended = Process()
         ended.executableURL = URL(filePath: "/usr/bin/true")
+        ended.standardInput = FileHandle.nullDevice
         try ended.run()
         ended.waitUntilExit()
         let dead = ended.processIdentifier
