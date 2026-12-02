@@ -163,4 +163,85 @@ struct WorktreeFidelityTests {
         #expect(FileManager.default.contents(atPath: created.directory + "/module/deep/inner.txt") == Data("inner\n".utf8))
         #expect(!FileManager.default.fileExists(atPath: created.directory + "/module.txt"))
     }
+    /// B1 (Astra's scenario): a submodule initialized in a linked checkout keeps its repository in the worktree's admin
+    /// folder (`.git/worktrees/<name>/modules/<sub>`), which `git worktree remove` deletes. Two local submodule commits
+    /// exist only there and the updated submodule is staged in the superproject. Remove is refused with or without
+    /// `force`, naming the submodule, before anything is moved; after `git gc --prune=now` both commits are still there.
+    @Test func removeRefusesAWorktreeWhoseSubmoduleRepositoryLivesInItsAdminFolder() async throws {
+        let library = try await TempRepo.make("lib", files: ["lib.txt": "v0\n"])
+        defer { library.remove() }
+        let repo = try await TempRepo.make(files: ["a.txt": "base\n"])
+        defer { repo.remove() }
+        try Self.submodule(["add", "-q", library.path, "sub"], in: repo.path)
+        try await repo.git("commit", "-q", "-m", "add submodule")
+        let service = WorktreeService.holding(in: repo)
+        let created = try await service.create(
+            WorktreeCreation(projectDirectory: repo.path, branch: "sm", base: "main", parentDirectory: repo.base.appending(path: "wt").path, copyOnWrite: false))
+        let directory = created.directory
+        try Self.submodule(["update", "--init", "-q"], in: directory)
+        let submodule = directory + "/sub"
+        var commits: [String] = []
+        for version in ["v1", "v2"] {
+            try Data("\(version)\n".utf8).write(to: URL(filePath: submodule + "/lib.txt"))
+            try await repo.git("commit", "-q", "-am", version, in: submodule)
+            commits.append(try await repo.git("rev-parse", "HEAD", in: submodule).trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        try await repo.git("add", "sub", in: directory)
+        let admin = try await repo.git("rev-parse", "--absolute-git-dir", in: directory).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(FileManager.default.fileExists(atPath: admin + "/modules/sub/HEAD"), "the submodule's repository is in the admin folder")
+        let before = try await repo.git("status", "--porcelain", in: directory)
+
+        for force in [false, true] {
+            await #expect(throws: WorktreeError.submoduleRepositories(["sub"])) {
+                _ = try await service.remove(directory: directory, projectDirectory: repo.path, deleteBranch: true, force: force)
+            }
+        }
+        #expect(WorktreeError.submoduleRepositories(["sub"]).userMessage.contains("“sub”"))
+        try await repo.git("gc", "--prune=now", "--quiet")
+        #expect(FileManager.default.fileExists(atPath: admin + "/modules/sub/HEAD"), "nothing was removed")
+        #expect(!FileManager.default.fileExists(atPath: repo.base.appending(path: "held").path), "nothing was held")
+        #expect(try await repo.git("status", "--porcelain", in: directory) == before)
+        #expect(try await repo.git("branch", "--list", "sm").contains("sm"), "the branch is kept")
+        for commit in commits {
+            #expect(try await repo.runner.run(["cat-file", "-e", commit], in: submodule, allowFailure: true).status == 0, "\(commit) survives")
+        }
+        #expect(FileManager.default.contents(atPath: submodule + "/lib.txt") == Data("v2\n".utf8))
+    }
+
+    /// B1: a worktree whose submodule was never initialized there has no submodule repository to lose; it is removed.
+    @Test func removeAllowsAWorktreeWithAnUninitializedSubmodule() async throws {
+        let library = try await TempRepo.make("lib", files: ["lib.txt": "v0\n"])
+        defer { library.remove() }
+        let repo = try await TempRepo.make(files: ["a.txt": "base\n"])
+        defer { repo.remove() }
+        try Self.submodule(["add", "-q", library.path, "sub"], in: repo.path)
+        try await repo.git("commit", "-q", "-m", "add submodule")
+        let service = WorktreeService.holding(in: repo)
+        let created = try await service.create(
+            WorktreeCreation(projectDirectory: repo.path, branch: "plain", base: "main", parentDirectory: repo.base.appending(path: "wt").path, copyOnWrite: false))
+        let removed = try await service.remove(directory: created.directory, projectDirectory: repo.path, deleteBranch: false, force: false)
+        #expect(!FileManager.default.fileExists(atPath: created.directory))
+        try await service.restore(removed)
+        #expect(FileManager.default.contents(atPath: created.directory + "/a.txt") == Data("base\n".utf8))
+    }
+
+    /// `git submodule` is a shell script that runs other tools, which BelloCode's sandboxed git runner does not allow:
+    /// the fixture runs it directly, with no global or system config and the test identity.
+    static func submodule(_ arguments: [String], in directory: String) throws {
+        let process = Process()
+        process.executableURL = URL(filePath: "/usr/bin/git")
+        process.arguments = ["-c", "protocol.file.allow=always", "submodule"] + arguments
+        process.currentDirectoryURL = URL(filePath: directory)
+        process.environment = [
+            "PATH": "/usr/bin:/bin", "HOME": NSTemporaryDirectory(), "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        ]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw CocoaError(.executableLoad) }
+    }
 }

@@ -231,6 +231,13 @@ public final class ThreadModel: Identifiable {
         return engine.orchestration.isAwaitingTools(in: directory)
     }
 
+    /// The server has not confirmed this thread's permission rules (B4): sending is refused until the mode is chosen
+    /// again or a read shows current rules, and the app's wakes post here without starting a run.
+    public var isPolicyUnconfirmed: Bool {
+        guard let id = session?.id, let engine else { return false }
+        return engine.root.unconfirmedPolicies.contains(id)
+    }
+
     /// What Return does in the composer: send now when idle, queue (or steer) while running.
     public var sendMode: PromptDelivery? { isRunning ? .queue : nil }
 

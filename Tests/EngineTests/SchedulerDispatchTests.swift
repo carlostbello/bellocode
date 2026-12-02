@@ -505,6 +505,43 @@ struct SchedulerDispatchTests {
         #expect(try await store.schedules().first { $0.id == task.id }?.pendingDispatch == nil)
     }
 
+    /// B3 (Astra): a timed run's history insert fails; writes come back and the person uses Run Now before the automatic
+    /// retry; then the next interval arrives. The manual run's record must not drop the timed run's waiting record, and
+    /// the next claim must not overwrite the first one: three deliveries, three history entries, one per delivery, the
+    /// timed run's with its own ID and outcome.
+    @Test func runNowDuringAHistoryRetryKeepsTheTimedRunsRecord() async throws {
+        let clock = ManualWallClock(start)
+        let (service, runner, store) = try make(clock)
+        let task = try await service.create(ScheduledTask(name: "Digest", prompt: "p", rule: .interval(minutes: 5), directory: "/r", created: start))
+        try await store.writer.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER refuse_run_history BEFORE INSERT ON app_schedule_run
+                BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END
+                """)
+        }
+        clock.advance(by: 300)
+        await service.tick()
+        #expect(runner.names == ["Digest"])
+        let claim = try #require(service.task(task.id)?.pendingDispatch, "the claim is kept while its run is not recorded")
+        try await store.writer.write { db in try db.execute(sql: "DROP TRIGGER refuse_run_history") }
+
+        try await service.runNow(task.id)
+        #expect(runner.names.count == 2)
+        #expect(service.task(task.id)?.pendingDispatch == claim, "a manual run leaves the outstanding claim alone")
+
+        clock.advance(by: 300)
+        await service.tick()
+        let history = try await store.scheduleRuns(task.id)
+        #expect(runner.names.count == 3, "the next occurrence is delivered")
+        #expect(history.count == runner.names.count, "every delivery has its history entry")
+        #expect(Set(history.map(\.id)).count == history.count, "exactly one entry each")
+        let first = try #require(history.first { $0.id == claim.runID }, "the timed run is in history")
+        #expect(first.trigger == .scheduled && first.succeeded)
+        #expect(history.filter { $0.trigger == .manual }.count == 1)
+        #expect(history.filter { $0.trigger == .scheduled }.count == 2)
+        #expect(try await store.schedules().first { $0.id == task.id }?.pendingDispatch == nil, "every claim is settled")
+    }
+
     /// The run was recorded but the task's own save was lost before a crash: the launch does not record it again.
     @Test func aRunRecordedBeforeACrashIsNotRecordedTwice() async throws {
         let clock = ManualWallClock(start)

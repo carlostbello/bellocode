@@ -49,7 +49,7 @@ if that save fails nothing is sent, the task backs off 30 s and Settings shows t
 send cannot make the occurrence due again (at most once). The same save marks the run as pending
 (`ScheduledTask.pendingDispatch`, with the run's ID); the recorded run clears it, and only once its history entry is
 saved: a run whose entry cannot be saved keeps the claim, is recorded again 30 s later (Settings shows the storage
-error), and the task claims no later occurrence until then, so every delivery has its entry (1.0.3 W14, R7). A launch that finds a pending run
+error), and the task claims no later occurrence until then, so every delivery has its entry (1.0.3 W14, R7). Claims and waiting records are settled by the run's ID: a Run Now recorded meanwhile neither drops the timed run's waiting record nor clears its claim, and a claim is never overwritten by a later one; a claim left without its run or record is settled (its recorded run, or recorded as failed) before the next occurrence is claimed (1.0.3 B3). A launch that finds a pending run
 whose outcome was never recorded (the app died in between) records it as failed with the reason and does not send it
 again, since it may already have reached opencode (1.0.3 V04). Task edits, claims and run records are serialised, and an edit
 never carries back the scheduler's own next run, last run or anchor. The timer parks while dispatch is disarmed and only

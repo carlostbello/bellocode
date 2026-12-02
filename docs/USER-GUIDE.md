@@ -163,6 +163,11 @@ New threads start in **Full Access**. Change it per draft or thread. A thread wi
 Changes to New Worktree, or a scheduled run left at "Project default") is allowed everything by opencode, so BelloCode
 treats it like Full Access.
 
+When BelloCode cannot confirm a thread's permission rules (for example a thread from an earlier version whose rules it
+could not read and update), the composer says "Permission rules not confirmed", sending is refused, and a
+merge-request update or other app notice is added to it marked "Held, not started" instead of starting work. Choose the
+permission mode again (or wait for BelloCode to reconnect and read the rules) to release it.
+
 **Agents and broader threads.** An agent cannot quietly drive a thread whose permissions are broader than its own: a
 message to it, a stop, a queue steer, a scheduled message into it, or Run Now of such a scheduled task asks you first or
 is refused. A thread with no mode counts as Full Access here. Reading, listing, messaging or stopping another
@@ -265,7 +270,11 @@ Details: [features/secrets.md](features/secrets.md).
   git it is refused with a message and nothing is sent.
 - **Worktrees and branches:** Choose Workspace… (⇧⌘E) and Choose Branch… (⇧⌘B) start a thread in a new worktree or on
   another branch; Move Changes to New Worktree… and Remove Worktree… manage them. The Git menu's toggles can remove
-  clean worktrees when a thread is settled or archived, and pull the default branch automatically.
+  clean worktrees when a thread is settled or archived, and pull the default branch automatically. A worktree with
+  submodules initialized in it is never removed by BelloCode: Git keeps those submodules' repositories inside the
+  worktree's own Git folder, so removing it would delete any submodule commits not pushed elsewhere, and Undo could not
+  bring them back. Remove Worktree… says so and names the submodule; save or push its commits, then remove the
+  worktree with Git.
 - **Rewind:** Git ▸ Edit Last Prompt from Here… takes the thread back to before your last prompt so you can edit and
   resend it; reverting the files too is offered only when no other thread works in the same checkout, and has Undo.
 

@@ -131,24 +131,32 @@ public final class SchedulerService {
     /// recorded as failed with the reason, never sent again: the prompt may already have reached opencode, and a run
     /// must not happen twice (A02). A record that cannot be saved keeps the claim for the next launch.
     private func reconcileInterruptedDispatches() async {
-        for var task in tasks {
-            guard let pending = task.pendingDispatch else { continue }
+        for task in tasks where task.pendingDispatch != nil {
+            _ = await settleClaim(task.id, reason: "BelloCode quit while this run was starting; it was not run again, so it cannot run twice")
+        }
+    }
+
+    /// Settles a task's outstanding claim whose run is not in progress and whose record is not waiting to be saved: its
+    /// recorded run when history has the claim's ID, otherwise a failed record with `reason` (never sent again: the
+    /// prompt may already have reached opencode). Returns false when the record cannot be saved (the claim stays).
+    private func settleClaim(_ id: String, reason: String) async -> Bool {
+        await mutating {
+            guard var task = self.task(id), let pending = task.pendingDispatch else { return true }
             let history = (try? await store.scheduleRuns(task.id)) ?? []
             if let recorded = history.first(where: { $0.id == pending.runID }) {
                 task.lastRun = recorded
             } else {
                 var run = ScheduleRun(
                     scheduleID: task.id, started: pending.started, due: pending.due, trigger: pending.trigger,
-                    outcome: pending.skipped.map { .skipped($0) }
-                        ?? .failed("BelloCode quit while this run was starting; it was not run again, so it cannot run twice"),
-                    missed: pending.missed)
+                    outcome: pending.skipped.map { .skipped($0) } ?? .failed(reason), missed: pending.missed)
                 run.id = pending.runID
-                guard (try? await store.recordScheduleRun(run)) != nil else { continue }
-                log.notice("scheduled run \(task.id, privacy: .public) was interrupted by a quit; recorded as failed")
+                guard (try? await store.recordScheduleRun(run)) != nil else { return false }
+                log.notice("scheduled run \(task.id, privacy: .public) settled without its outcome; recorded as failed")
                 task.lastRun = run
             }
             task.pendingDispatch = nil
             try? await persist(task)
+            return self.task(id)?.pendingDispatch == nil
         }
     }
 
@@ -257,6 +265,14 @@ public final class SchedulerService {
             if let run = unrecorded[id] {
                 await finish(id, run: run)
                 guard unrecorded[id] == nil else { continue }
+            }
+            // A claim left without its run or its waiting record (the record was saved but the task's own save was not)
+            // is settled before any later occurrence is claimed: a claim is never overwritten (B3).
+            if task(id)?.pendingDispatch != nil {
+                guard await settleClaim(id, reason: "its outcome could not be recorded; it was not run again, so it cannot run twice") else {
+                    deferredUntil[id] = clock.now().addingTimeInterval(deferralRetry)
+                    continue
+                }
             }
             guard let task = task(id), let decision = ScheduleCalendar.decide(task, now: now), let due = task.nextRun else { continue }
             switch decision {
@@ -729,7 +745,8 @@ public final class SchedulerService {
     /// for `deferralRetry` instead of being retried at once (A09) and `lastError` says why.
     private func claim(_ id: String, due: Date, from now: Date, pending: PendingDispatch) async -> ScheduledTask? {
         await mutating {
-            guard var task = self.task(id), task.isActive, task.nextRun == due else { return nil }
+            // An unsettled claim (an earlier occurrence whose record is not saved yet) is never overwritten (B3).
+            guard var task = self.task(id), task.isActive, task.nextRun == due, task.pendingDispatch == nil else { return nil }
             task.nextRun = ScheduleCalendar.next(after: now, rule: task.rule, timeZone: task.timeZone, anchor: task.anchor)
             if task.nextRun == nil { task.enabled = false }
             task.pendingDispatch = pending
@@ -748,7 +765,9 @@ public final class SchedulerService {
     /// wins). Returns false when the occurrence could not be given back.
     private func giveBack(_ id: String, due: Date, claimed: ScheduledTask) async -> Bool {
         await mutating {
-            guard var task = self.task(id), task.nextRun == claimed.nextRun, task.enabled == claimed.enabled else { return false }
+            guard var task = self.task(id), task.nextRun == claimed.nextRun, task.enabled == claimed.enabled,
+                  task.pendingDispatch?.runID == claimed.pendingDispatch?.runID
+            else { return false }
             task.nextRun = due
             task.enabled = true
             task.pendingDispatch = nil
@@ -765,12 +784,14 @@ public final class SchedulerService {
     /// schedule itself was already moved on by `claim`. The claim of a timed run is cleared only once its history entry
     /// is saved (R07): otherwise the run is kept and recorded again on a later pass, and until then the task claims no
     /// further occurrence, so a run is never delivered without its record (and a launch still finds the claim).
+    /// Everything is settled by the run's own ID (B3): another run recorded meanwhile (Run Now) neither drops the
+    /// waiting record nor clears the claim.
     private func finish(_ id: String, run: ScheduleRun) async {
         await mutating {
             let settlesClaim = self.task(id)?.pendingDispatch?.runID == run.id
             do {
                 try await store.recordScheduleRun(run)
-                unrecorded[id] = nil
+                if unrecorded[id]?.id == run.id { unrecorded[id] = nil }
             } catch {
                 lastError = "Scheduled runs are not being recorded: \(error.localizedDescription)"
                 if settlesClaim {

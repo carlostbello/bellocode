@@ -42,6 +42,10 @@ public final class EngineRoot {
     public internal(set) var organisation: [SessionID: ThreadOrganisation] = [:]
     /// Auto-settle rules (Settings ▸ Threads).
     public internal(set) var organisationRules: OrganisationRules = .default
+    /// Threads whose permission rules the server has not confirmed (an outdated thread whose upgrade could not be
+    /// established, or a mode change the server did not apply; B4): sends are refused and the app's wakes post without
+    /// starting a run there until a read shows current rules or the person chooses the mode again. The composer says so.
+    public private(set) var unconfirmedPolicies: Set<SessionID> = []
     public let catalog = CatalogModel()
 
     @ObservationIgnored private var projectsByID: [ProjectID: Project] = [:]
@@ -95,6 +99,10 @@ public final class EngineRoot {
 
     fileprivate func setStorage(_ status: StorageStatus) {
         if status != storage { storage = status }
+    }
+
+    fileprivate func setUnconfirmedPolicies(_ ids: Set<SessionID>) {
+        if ids != unconfirmedPolicies { unconfirmedPolicies = ids }
     }
 
     fileprivate func setSyncGaps(_ gaps: SyncGaps) {
@@ -352,6 +360,15 @@ public final class Engine {
         await core.setLocationWillStart { [weak self] directory in await self?.awaitAppTools(in: directory) }
         await git.loadGlobalPreferences()
         subscribeRoot()
+        let policyStates = await core.policyStates()
+        tasks.set(
+            "policy-states",
+            Task { [weak self] in
+                for await ids in policyStates {
+                    guard let self else { return }
+                    self.root.setUnconfirmedPolicies(ids)
+                }
+            })
         if let snapshot = try? await core.loadCache() { applyLaunchSnapshot(snapshot) }
         // Clones an earlier launch did not finish: their recorded, provably owned staging folders are removed and they
         // count as failed (V01, A13). Sends to those folders wait for this.

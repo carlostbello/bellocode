@@ -18,6 +18,8 @@ extension ThreadModel {
     public func resumeAfterInterrupt() async -> Bool {
         guard let sessionID = session?.id, let record = heldInterrupt else { return false }
         do {
+            // Nothing starts under unconfirmed rules (B4): refused before the hold is lifted, so it stays held.
+            try await engine?.core.awaitConfirmedPolicy(sessionID)
             try await engine?.core.mergeSessionMetadata(sessionID) { raw in
                 var object = (raw.flatMap { $0.text.data(using: .utf8) }.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
                 if var value = object[InterruptRecord.metadataKey] as? [String: Any] {

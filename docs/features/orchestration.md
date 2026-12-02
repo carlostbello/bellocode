@@ -143,7 +143,13 @@ later rebuild upgrades it. When no read succeeds after a write that succeeded (t
 the thread is not blocked, since its rules are its mode's, old or new, and the next rebuild settles it (1.0.3 W7, FV06).
 When the write itself failed and no read succeeds, the old rules may still be in force, so the thread refuses to send
 until a read confirms current rules (the next rebuild, which upgrades them again) or the mode is chosen again (1.0.3
-W14, R12) (1.0.3 W6, `PermissionRulesUpgradeRealBinaryTests`: a thread created with the 1.0.2 Ask rules asks
+W14, R12). The same holds when the upgrade cannot read the thread at all (the read is retried as the confirmation
+is): the rebuild already showed outdated rules, so the thread stays gated until a read shows current rules or the mode
+is chosen again (1.0.3 B4). While a thread is gated, or a policy transition such as its upgrade is running, the app's
+own wakes (merge-request updates and its other synthetic notices) wait for the transition and are then posted without
+starting a run (`WakeHold.rulesUnconfirmed`, "Held, not started"); the person's Resume is refused like a send. The
+gated threads are published as `EngineRoot.unconfirmedPolicies` and the composer's hint says "Permission rules not
+confirmed" (1.0.3 W6, `PermissionRulesUpgradeRealBinaryTests`: a thread created with the 1.0.2 Ask rules asks
 for `bellocode_other_project` after a relaunch, and a saved "always" for another project still applies). `delegate_task` asserts the native `subagent` permission, and reserves its
 child slot before its first await so concurrent calls never exceed the running-children limit (A17). The slot is held
 for the whole launch, however long the approval or worktree takes, and given back when the call fails or is cancelled;

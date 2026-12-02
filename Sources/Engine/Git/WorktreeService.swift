@@ -123,6 +123,10 @@ public enum WorktreeError: Error, Sendable, Equatable, CustomStringConvertible {
     /// repository nor in the hold's pack (a hold from an earlier release, or a damaged one); the index was reset to the
     /// branch's commit.
     case stagedVersionsLost(String)
+    /// The worktree has initialized submodules whose repositories Git keeps inside the worktree's own admin folder
+    /// (`.git/worktrees/<name>/modules`). Removing the worktree deletes that folder, and with it any submodule commits
+    /// that exist nowhere else, which the hold cannot bring back (B1). Nothing was moved or removed.
+    case submoduleRepositories([String])
 
     public var description: String { userMessage }
 
@@ -138,6 +142,8 @@ public enum WorktreeError: Error, Sendable, Equatable, CustomStringConvertible {
         case .notAWorktree: "This folder is not a worktree of the project."
         case .stagedVersionsLost:
             "The checkout and its files were restored, but what was staged could not be: git no longer has those versions. The index now matches the branch's last commit."
+        case .submoduleRepositories(let names):
+            "The worktree has \(names.count == 1 ? "an initialized submodule" : "initialized submodules") (\(names.map { "“\($0)”" }.joined(separator: ", "))) whose repository Git keeps inside the worktree's own Git folder. Removing the worktree would delete \(names.count == 1 ? "that repository" : "those repositories"), including commits that exist nowhere else, and Undo could not bring them back. Nothing was removed. Push or copy the submodule's commits first, then remove the worktree with Git (git worktree remove --force)."
         case .setupNeedsContainer:
             "Setup scripts run only in the project's container, and container execution is not available in this build. The script was not run."
         }
@@ -337,7 +343,9 @@ public struct WorktreeService: Sendable {
 
     /// Removes a worktree folder (and optionally its branch). A worktree holding uncommitted, untracked or ignored files
     /// is refused without `force` (`WorktreeError.filesAtRisk`, nothing touched); with `force` those files are moved
-    /// to the Trash first (`RemovedWorktree.heldContents`), so `restore` can put them back.
+    /// to the Trash first (`RemovedWorktree.heldContents`), so `restore` can put them back. A worktree whose initialized
+    /// submodules keep their repositories in its admin folder is always refused, `force` or not
+    /// (`WorktreeError.submoduleRepositories`, nothing touched): `git worktree remove` deletes that folder (B1).
     public func remove(directory: String, projectDirectory: String, deleteBranch: Bool, force: Bool) async throws -> RemovedWorktree {
         let project = GitRepository(directory: projectDirectory, runner: runner)
         let known = try await project.worktrees()
@@ -345,6 +353,8 @@ public struct WorktreeService: Sendable {
         guard let entry = known.first(where: { ($0.path as NSString).standardizingPath == standardized || realPath($0.path) == realPath(directory) }),
               !entry.isMain
         else { throw WorktreeError.notAWorktree(directory) }
+        let submodules = try await submoduleRepositories(of: entry.path, projectDirectory: projectDirectory)
+        guard submodules.isEmpty else { throw WorktreeError.submoduleRepositories(submodules) }
         var held: URL?
         if FileManager.default.fileExists(atPath: entry.path) {
             let contents = try await contents(of: entry.path)
@@ -382,6 +392,63 @@ public struct WorktreeService: Sendable {
         return RemovedWorktree(
             directory: entry.path, projectDirectory: projectDirectory, branch: entry.branch, head: head, branchDeleted: deleted,
             heldContents: held?.path)
+    }
+
+    /// The submodule repositories kept in the worktree's admin folder (`<admin>/modules/<name>`, where `git submodule
+    /// update --init` puts them in a linked worktree), by name; `worktree remove` deletes them with that folder (B1).
+    /// A submodule whose `.git` is a folder inside the checkout is not listed: it moves with the held files. Nested
+    /// submodules live inside their parent's repository, so the top-level name covers them. When the admin folder
+    /// cannot be found, an empty list.
+    func submoduleRepositories(of directory: String, projectDirectory: String) async throws -> [String] {
+        guard let admin = try await adminDirectory(of: directory, projectDirectory: projectDirectory) else { return [] }
+        let modules = URL(filePath: admin, directoryHint: .isDirectory).appending(path: "modules", directoryHint: .isDirectory)
+        let fileManager = FileManager.default
+        var found: [String] = []
+        var pending: [(URL, String)] = [(modules, "")]
+        while let (folder, prefix) = pending.popLast() {
+            guard let names = try? fileManager.contentsOfDirectory(atPath: folder.path) else { continue }
+            for name in names.sorted() {
+                let child = folder.appending(path: name, directoryHint: .isDirectory)
+                var isDirectory: ObjCBool = false
+                guard fileManager.fileExists(atPath: child.path, isDirectory: &isDirectory), isDirectory.boolValue else { continue }
+                let label = prefix.isEmpty ? name : prefix + "/" + name
+                // A repository folder has HEAD and objects; a submodule named "libs/x" nests as plain folders.
+                if fileManager.fileExists(atPath: child.appending(path: "HEAD").path),
+                   fileManager.fileExists(atPath: child.appending(path: "objects").path)
+                {
+                    found.append(label)
+                } else {
+                    pending.append((child, label))
+                }
+            }
+        }
+        return found.sorted()
+    }
+
+    /// The worktree's admin folder (`<common git dir>/worktrees/<id>`): asked of the checkout when it exists, otherwise
+    /// found by the `gitdir` file that points back at it.
+    private func adminDirectory(of directory: String, projectDirectory: String) async throws -> String? {
+        if FileManager.default.fileExists(atPath: (directory as NSString).appendingPathComponent(".git")) {
+            let output = try await GitRepository(directory: directory, runner: runner).git(["rev-parse", "--absolute-git-dir"], allowFailure: true)
+            let path = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if output.status == 0, !path.isEmpty { return path }
+        }
+        let common = try await GitRepository(directory: projectDirectory, runner: runner).git(["rev-parse", "--git-common-dir"]).text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let commonPath = common.hasPrefix("/") ? common : (projectDirectory as NSString).appendingPathComponent(common)
+        let worktrees = (commonPath as NSString).appendingPathComponent("worktrees")
+        let link = (directory as NSString).appendingPathComponent(".git")
+        for id in (try? FileManager.default.contentsOfDirectory(atPath: worktrees)) ?? [] {
+            let admin = (worktrees as NSString).appendingPathComponent(id)
+            guard let data = FileManager.default.contents(atPath: (admin as NSString).appendingPathComponent("gitdir")),
+                  let text = String(data: data, encoding: .utf8)
+            else { continue }
+            let target = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if (target as NSString).standardizingPath == (link as NSString).standardizingPath || realPath(target) == realPath(link) {
+                return admin
+            }
+        }
+        return nil
     }
 
     /// Moves everything in the worktree except its `.git` link into a sibling folder (a rename on the same volume),
