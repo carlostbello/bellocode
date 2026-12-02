@@ -364,8 +364,7 @@ struct ServerSupervisorTests {
         #expect(await supervisor.pendingReaps == 1)
         child.crash()
         try await eventually { await supervisor.pendingReaps == 0 }
-        let lease = try #require(try OpenCodeDataLock.tryAcquire(configuration.directories), "released once the exit was observed")
-        lease.release()
+        try await Self.acquireAndRelease(configuration.directories)  // released once the exit was observed
         await supervisor.stop()
     }
 
@@ -393,9 +392,18 @@ struct ServerSupervisorTests {
         #expect(try OpenCodeDataLock.tryAcquire(configuration.directories) == nil, "the lease outlives the stop")
         child.crash()
         try await eventually { await supervisor.pendingReaps == 0 }
-        let lease = try #require(try OpenCodeDataLock.tryAcquire(configuration.directories))
-        lease.release()
+        try await Self.acquireAndRelease(configuration.directories)
         #expect(launcher.processes.count == 1)
+    }
+
+    /// Takes and releases the data lease, retrying briefly as the supervisor does: a process another test is spawning
+    /// holds a copy of the lock's descriptor until its exec closes it.
+    static func acquireAndRelease(_ directories: OpenCodeDirectories) async throws {
+        try await eventually {
+            guard let lease = try? OpenCodeDataLock.tryAcquire(directories) else { return false }
+            lease.release()
+            return true
+        }
     }
 
     @Test func stopDuringBackoffDoesNotRelaunch() async throws {
