@@ -91,11 +91,6 @@ public struct ExecHelperConfig: Codable, Sendable, Equatable {
         public func contains(_ path: String) -> Bool {
             roots.contains { path == $0 || path.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") }
         }
-
-        /// The longest root containing `path` (0 if none).
-        func matchLength(_ path: String) -> Int {
-            roots.filter { path == $0 || path.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") }.map(\.count).max() ?? 0
-        }
     }
 
     public var version: Int
@@ -184,30 +179,67 @@ public struct ExecHelperConfig: Codable, Sendable, Equatable {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
-    /// The workspace for a working directory: the one with the longest matching root.
+    /// The workspace for a working directory: the one with the longest matching root. nil when none matches, or when
+    /// two workspaces match equally deep (two projects claiming the same folder, 1.0.3 W10): a command never runs in
+    /// a container picked by chance.
     public func workspace(for directory: String) -> Workspace? {
-        let path = (directory as NSString).standardizingPath
-        return workspaces.filter { $0.contains(path) }.max { $0.matchLength(path) < $1.matchLength(path) }
+        if case .one(let workspace, _) = match((directory as NSString).standardizingPath, resolvingRoots: false) { workspace } else { nil }
     }
 
     /// The workspace for a working directory and that directory as it is mounted in the container. The process's
     /// current directory is a resolved path (`/private/var/…`, `/private/tmp/…`) while roots are kept as the user
-    /// opened them (`/var/…`): when the plain lookup fails, each root's resolved form is matched and the directory is
-    /// translated back to the mounted spelling.
+    /// opened them (`/var/…`): when the plain lookup finds nothing, each root's resolved form is matched and the
+    /// directory is translated back to the mounted spelling. An ambiguous match (two workspaces equally deep) is
+    /// refused (nil).
     public func resolve(directory: String) -> (workspace: Workspace, directory: String)? {
         let path = (directory as NSString).standardizingPath
-        if let workspace = workspace(for: path) { return (workspace, path) }
+        switch match(path, resolvingRoots: false) {
+        case .one(let workspace, _): return (workspace, path)
+        case .ambiguous: return nil
+        case .none: break
+        }
         let resolved = (path as NSString).resolvingSymlinksInPath
-        var best: (workspace: Workspace, directory: String, length: Int)?
+        guard case .one(let workspace, let root) = match(resolved, resolvingRoots: true) else { return nil }
+        let real = (root as NSString).resolvingSymlinksInPath
+        return (workspace, root + resolved.dropFirst(real.count))
+    }
+
+    /// Two workspaces claim `directory` equally deep (the helper says so instead of "not in a project").
+    public func isAmbiguous(directory: String) -> Bool {
+        let path = (directory as NSString).standardizingPath
+        if case .ambiguous = match(path, resolvingRoots: false) { return true }
+        if case .ambiguous = match((path as NSString).resolvingSymlinksInPath, resolvingRoots: true) { return true }
+        return false
+    }
+
+    private enum Match {
+        case none
+        case ambiguous
+        case one(Workspace, root: String)
+    }
+
+    /// The workspace whose root containing `path` is the longest; two different workspaces at that length are
+    /// ambiguous. `resolvingRoots`: compare with each root's resolved form (the root itself is returned).
+    private func match(_ path: String, resolvingRoots: Bool) -> Match {
+        var best: [(workspace: Workspace, root: String)] = []
+        var length = -1
         for workspace in workspaces {
             for root in workspace.roots {
-                let real = (root as NSString).resolvingSymlinksInPath
-                guard resolved == real || resolved.hasPrefix(real.hasSuffix("/") ? real : real + "/") else { continue }
-                let translated = root + resolved.dropFirst(real.count)
-                if real.count > (best?.length ?? -1) { best = (workspace, translated, real.count) }
+                let compared = resolvingRoots ? (root as NSString).resolvingSymlinksInPath : root
+                guard path == compared || path.hasPrefix(compared.hasSuffix("/") ? compared : compared + "/") else { continue }
+                if compared.count > length {
+                    length = compared.count
+                    best = [(workspace, root)]
+                } else if compared.count == length, !best.contains(where: { $0.workspace == workspace }) {
+                    best.append((workspace, root))
+                }
             }
         }
-        return best.map { ($0.workspace, $0.directory) }
+        switch best.count {
+        case 0: return .none
+        case 1: return .one(best[0].workspace, root: best[0].root)
+        default: return .ambiguous
+        }
     }
 
     /// Writes the file atomically with mode 0600 (no partial file is ever read by a running helper).

@@ -28,7 +28,9 @@ public struct WorkspacePreferences: Codable, Sendable, Hashable {
     /// Base branch for new worktrees; nil uses opencode's base (reflog or default branch).
     public var baseBranch: String?
     public var startFromOrigin = false
-    /// Where new worktrees go; nil uses `~/.bellocode/worktrees/<project name>-<path hash>`.
+    /// The folder new worktrees go under; nil uses `~/.bellocode/worktrees`. Either way each project gets its own
+    /// subfolder, `<project name>-<path hash>` (`parentDirectory`), so projects that share a custom parent never mount
+    /// each other's worktrees (1.0.3 W10).
     public var worktreeParent: String?
     public var copyOnWrite = true
     /// Runs in each new worktree; nil uses the project's opencode start command, if any.
@@ -41,19 +43,33 @@ public struct WorkspacePreferences: Codable, Sendable, Hashable {
 
     public init() {}
 
+    /// The project's own worktree folder, the only one its container mounts whole: `<custom parent>/<project key>`
+    /// with a custom parent (1.0.3 W10: the parent itself may be shared by several projects), else the default.
     public func parentDirectory(projectDirectory: String) -> String {
-        if let worktreeParent { return worktreeParent }
+        if let worktreeParent { return (worktreeParent as NSString).appendingPathComponent(Self.projectFolderName(projectDirectory)) }
         return Self.defaultParent(projectDirectory: projectDirectory)
+    }
+
+    /// Folders where earlier versions put this project's worktrees directly, beside other projects' (the shared
+    /// `~/.bellocode/worktrees/<name>`, and before 1.0.3 W10 the custom parent itself). Worktrees already there keep
+    /// working: the container mounts only this project's own, one by one (`ownWorktrees`), never the folder.
+    public func earlierWorktreeFolders(projectDirectory: String) -> [String] {
+        [Self.legacyParent(projectDirectory: projectDirectory)] + (worktreeParent.map { [($0 as NSString).standardizingPath] } ?? [])
     }
 
     /// `~/.bellocode/worktrees/<name>-<first 8 hex of SHA-256 of the project's real path>`: unique per project, so two
     /// projects with the same folder name never share a folder (or a container mount; M5 in
     /// docs/reviews/M3-M6-review.md).
     public static func defaultParent(projectDirectory: String, home: String = NSHomeDirectory()) -> String {
+        (home as NSString).appendingPathComponent(".bellocode/worktrees/\(projectFolderName(projectDirectory))")
+    }
+
+    /// `<name>-<first 8 hex of SHA-256 of the project's real path>`: the project's own folder in a worktree parent.
+    public static func projectFolderName(_ projectDirectory: String) -> String {
         let name = (projectDirectory as NSString).lastPathComponent
         let real = URL(filePath: projectDirectory).resolvingSymlinksInPath().standardizedFileURL.path
         let hash = SHA256.hash(data: Data(real.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
-        return (home as NSString).appendingPathComponent(".bellocode/worktrees/\(name)-\(hash)")
+        return "\(name)-\(hash)"
     }
 
     /// The folder earlier versions used (`~/.bellocode/worktrees/<name>`), shared by every project with that name.
@@ -198,13 +214,26 @@ public final class GitService {
         preferenceCache[projectDirectory] ?? WorkspacePreferences()
     }
 
+    /// Loads every project's saved preferences into the cache (launch, before any container can start: 1.0.3 W10), so
+    /// `cachedPreferences` never answers the defaults for a configured project that nothing has read yet (a container
+    /// started then would mount the default worktree folder). A save made meanwhile wins.
+    public func loadSavedPreferences() async {
+        guard let store, let (values, _) = try? await store.preferences(prefix: Self.preferencePrefix, as: WorkspacePreferences.self) else { return }
+        for (key, value) in values where value != WorkspacePreferences() {
+            let directory = String(key.dropFirst(Self.preferencePrefix.count))
+            if preferenceCache[directory] == nil { remember(value, for: directory) }
+        }
+    }
+
+    static let preferencePrefix = "workspace."
+
     public func preferences(projectDirectory: String) async -> WorkspacePreferences {
         if let cached = preferenceCache[projectDirectory] { return cached }
         if defaultPreferenceDirectories.contains(projectDirectory) {
             rememberDefaults(projectDirectory)
             return WorkspacePreferences()
         }
-        let loaded = (try? await store?.preference("workspace.\(projectDirectory)", as: WorkspacePreferences.self)) ?? nil
+        let loaded = (try? await store?.preference(Self.preferencePrefix + projectDirectory, as: WorkspacePreferences.self)) ?? nil
         // A save during the read wins.
         if let cached = preferenceCache[projectDirectory] { return cached }
         let value = loaded ?? WorkspacePreferences()
@@ -214,7 +243,7 @@ public final class GitService {
 
     public func setPreferences(_ value: WorkspacePreferences, projectDirectory: String) async {
         remember(value, for: projectDirectory)
-        try? await store?.setPreference("workspace.\(projectDirectory)", value)
+        try? await store?.setPreference(Self.preferencePrefix + projectDirectory, value)
     }
 
     /// Keeps a non-default value for good (it mirrors a store row) and a default one in the bounded recency list.

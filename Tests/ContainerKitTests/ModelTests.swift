@@ -110,6 +110,29 @@ struct WorkspaceModelTests {
         #expect(config.workspace(for: "/tmp") == nil)
     }
 
+    /// 1.0.3 W10: two workspaces claiming the same folder equally deep (two projects sharing a worktree parent) are
+    /// ambiguous: the helper refuses instead of running the command in whichever container came first.
+    @Test func helperRefusesADirectoryTwoWorkspacesClaimEquallyDeep() throws {
+        let base = FileManager.default.temporaryDirectory.appending(path: "bc-tie-\(UUID().uuidString)").path
+        try FileManager.default.createDirectory(atPath: base + "/shared/feature", withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        let config = ExecHelperConfig(socket: "/s", workspaces: [
+            .init(roots: [base + "/app", base + "/shared"], container: "a"),
+            .init(roots: [base + "/web", base + "/shared"], container: "b"),
+            .init(roots: [base + "/shared/feature/deeper"], container: "c"),
+        ])
+        #expect(config.workspace(for: base + "/shared/feature") == nil)
+        #expect(config.resolve(directory: base + "/shared/feature") == nil)
+        // The process's resolved current directory (/private/var/…) is refused too, not matched by its resolved form.
+        #expect(config.resolve(directory: (base as NSString).resolvingSymlinksInPath + "/shared/feature") == nil)
+        #expect(config.isAmbiguous(directory: base + "/shared/feature"))
+        #expect(config.isAmbiguous(directory: (base as NSString).resolvingSymlinksInPath + "/shared/feature"))
+        // A deeper root still wins, and each project's own folder is unambiguous.
+        #expect(config.workspace(for: base + "/shared/feature/deeper/x")?.container == "c")
+        #expect(config.resolve(directory: base + "/app/src")?.workspace.container == "a")
+        #expect(!config.isAmbiguous(directory: base + "/web"))
+    }
+
     @Test func resolvedWorkingDirectoryMapsBackToTheMountedPath() throws {
         // A shell's current directory is resolved (/private/var/…) while the project was opened as /var/….
         let base = FileManager.default.temporaryDirectory.appending(path: "bc-resolve-\(UUID().uuidString)").path

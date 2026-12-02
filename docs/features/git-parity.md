@@ -12,7 +12,7 @@ project-settings.md, composer.md; `GitActionsControl.logic.ts`, `BranchToolbar*`
 | 1 | Workspace mode per thread (local / new / existing worktree), per-project default | `WorkspaceDraft`, `WorkspacePickers` | keep | done (M2-C) |
 | 2 | Branch picker: paging, search, create & switch, remote branches | ≤ 300 rows → pages of 100 + "Show More", "Create branch … and switch to it" (`BranchPickerView`) | build | done |
 | 3 | Base branch, start from origin | `WorkspaceDraft`; the fetch now authenticates (row 15) | keep | done |
-| 4 | Worktree location; submodules recursive / top / skip | folder: `WorkspacePreferences.worktreeParent`; submodules never fetched | adapt: always skip (submodule URLs come from the repository and would make host git fetch any host) | adapted |
+| 4 | Worktree location; submodules recursive / top / skip | folder: `WorkspacePreferences.worktreeParent`, each project in its own `<name>-<hash>` subfolder of it (1.0.3 W10); submodules never fetched | adapt: always skip (submodule URLs come from the repository and would make host git fetch any host) | adapted |
 | 5 | Setup script on creation, setup card | runs in the project container (`setupRunner`) | keep | done (M6) |
 | 6 | APFS copy-on-write checkout | `WorktreeService.cloneCheckout` (main checkout is the cache) | keep | done |
 | 7 | Worktree handoff (local work → new worktree/branch) | `WorktreeService.handoff` (stash by hash, rolled back on failure); Git ▸ Move Changes to New Worktree… creates a thread in the new worktree and shows it (v1.0.1 NV01: a draft there had no project and showed nothing) | build | done |

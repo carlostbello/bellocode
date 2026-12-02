@@ -400,7 +400,7 @@ struct ScheduleApprovalBindingTests {
         try await store.saveSchedule(tampered)
         let (service, clock, runner, _) = try make(start, store: store)
         var raised: [String] = []
-        service.needsApproval = { raised.append($0.id) }
+        service.needsApproval = { task, _ in raised.append(task.id) }
         await service.start()
         #expect(service.task(id)?.isActive == false)
         clock.advance(by: 1800)

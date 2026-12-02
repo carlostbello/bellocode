@@ -44,15 +44,8 @@ extension EnvironmentService {
         threadLocationsRequest &+= 1
         let request = threadLocationsRequest
         let claims = locations.compactMap { location -> LocationOwnership.Claim? in
-            let standardized = (location as NSString).standardizingPath
-            guard models[standardized] == nil else { return nil }  // a project folder serves its own project
-            let candidates = models.values.compactMap { model -> LocationOwnership.Claim.Candidate? in
-                let root = workspaceRoots(model, create: false)
-                    .filter { standardized == $0 || standardized.hasPrefix($0 + "/") }
-                    .max { $0.count < $1.count }
-                return root.map { LocationOwnership.Claim.Candidate(project: model.directory, root: $0) }
-            }
-            return candidates.isEmpty ? nil : LocationOwnership.Claim(location: location, candidates: candidates)
+            // A project folder serves its own project.
+            models[(location as NSString).standardizingPath] == nil ? ownershipClaim(location) : nil
         }
         let owners = await LocationOwnership.owners(claims)
         // A later call (newer locations) owns the result.

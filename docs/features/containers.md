@@ -221,6 +221,24 @@ created by BelloCode…", naming it (`ForeignResourceError`, `ResourceOwnershipT
 
 ## Workspace, failures, ports, file watching
 
+**Which project a location belongs to (1.0.3 W10).** Every location→project decision for containers and commands (the
+environment a thread shows, commands BelloCode runs for a location, global MCP servers, project MCP servers) uses the
+same rule (`EnvironmentService.owner(of:)`, `LocationOwnership`): inside a project folder, that project (the deepest);
+under worktree folders only, the project whose repository the checkout is (`.git` file → gitdir → `commondir`), never
+the longest path. A location that no single project owns (a plain folder several projects' worktree folders contain,
+or a checkout of a repository two projects share) is refused with the reason, never given to either; it never becomes
+an environment of its own. The exec helper refuses a directory two workspaces claim equally deep instead of picking
+one (`ExecHelperConfig.resolve`); a deeper root still wins (a project inside the shared workspace's code roots).
+
+**Worktree mounts.** A project's container mounts its own worktree folder whole: `~/.bellocode/worktrees/<name>-<hash>`,
+or with a custom worktree parent `<parent>/<name>-<hash>` (1.0.3 W10: never the parent itself, which several projects
+may share). Worktrees earlier versions made beside other projects' (directly in a custom parent, or in the old shared
+`~/.bellocode/worktrees/<name>`) are mounted one by one, only those whose `.git` file points into this project's
+`.git/worktrees/<id>` and back (`WorkspacePreferences.ownWorktrees`); they keep working with no migration. The shared
+workspace mounts the same folders. Every project's saved worktree folder is read at launch before the environment
+service starts or the helper's configuration is written (`GitService.loadSavedPreferences`), so no container is ever
+created with the default folder in place of a saved one.
+
 One container per project (`bellocode-ws-<key>`), project and worktrees at the same paths, host uid:gid, no capabilities,
 `no-new-privileges`, `init`; saved policy in force first (S3). A dev container's named `remoteUser` is resolved to its
 uid:gid from the image's `/etc/passwd` (read from a never-started container) and refused if root or undefined (a bare

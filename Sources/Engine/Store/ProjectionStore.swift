@@ -944,6 +944,21 @@ public actor ProjectionStore {
         }
     }
 
+    /// Every app-owned preference whose key starts with `prefix`, by key. A value that does not decode is left out
+    /// (`unreadable` lists its key), as `preference` callers using `try?` treat it.
+    public func preferences<Value: Decodable & Sendable>(prefix: String, as type: Value.Type) async throws -> (values: [String: Value], unreadable: [String]) {
+        let rows = try await read("preferences") { db in
+            try Row.fetchAll(db, sql: "SELECT key, json FROM app_preference WHERE substr(key, 1, ?) = ?", arguments: [prefix.count, prefix])
+                .map { (key: $0["key"] as String, json: $0["json"] as Data) }
+        }
+        var values: [String: Value] = [:]
+        var unreadable: [String] = []
+        for row in rows {
+            if let value = try? Self.decode(Value.self, row.json) { values[row.key] = value } else { unreadable.append(row.key) }
+        }
+        return (values, unreadable)
+    }
+
     /// A stored preference that does not decode as the type asked for (damaged, or written by another version).
     public struct PreferenceUnreadable: Error, LocalizedError, Equatable {
         public var key: String

@@ -98,6 +98,9 @@ func resolveWorkspace() -> (ExecHelperConfig.Workspace, String)? {
     return (workspace, root)
 }
 guard let (workspace, cwd) = resolveWorkspace() else {
+    if config.isAmbiguous(directory: projectOption ?? hostDirectory) {
+        fail(126, "\(projectOption ?? hostDirectory) is inside the folders of more than one project, so BelloCode cannot tell which project's container it belongs to. Move it into the project's own worktree folder, or open it as a project.")
+    }
     fail(126, "\(projectOption ?? hostDirectory) is not inside a project with a container environment, so there is nowhere to run this. Open the folder as a BelloCode project, or run the command from the project folder.")
 }
 if let blocked = workspace.blocked { fail(125, blocked.message) }

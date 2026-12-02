@@ -1,13 +1,15 @@
 import Foundation
 
-/// Which project a served thread location belongs to, for its project MCP servers (V09).
+/// Which project a location belongs to: for its project MCP servers (V09), its container and the commands run for it
+/// (1.0.3 W10).
 ///
 /// A location inside a project folder belongs to that project (the deepest one when projects nest). A location under
 /// a worktree folder (the worktree parent, opencode's worktree folder, a legacy folder) belongs to a project only when
 /// the checkout there is one of that project's repository: two projects may share a custom worktree parent, and a path
-/// prefix cannot tell their worktrees apart. Read from files (`.git` and `commondir`); no git process.
+/// prefix cannot tell their worktrees apart. A location no single project owns is nobody's: callers refuse, never
+/// guess. Read from files (`.git` and `commondir`); no git process.
 enum LocationOwnership {
-    /// A served location and the projects whose folders or worktree folders contain it.
+    /// A location and the projects whose folders or worktree folders contain it.
     struct Claim: Sendable, Equatable {
         struct Candidate: Sendable, Equatable {
             var project: String
@@ -24,32 +26,40 @@ enum LocationOwnership {
         var owners: [String: String] = [:]
         var projectRepositories: [String: String?] = [:]
         for claim in claims {
-            let location = standardized(claim.location)
-            let direct = claim.candidates.filter { location == $0.project || location.hasPrefix($0.project + "/") }
-            if let owner = direct.max(by: { $0.project.count < $1.project.count }) {
-                owners[claim.location] = owner.project
-                continue
-            }
-            var verified: [String] = []
-            var identified = false
-            for candidate in claim.candidates {
-                guard let checkout = repository(containing: location, within: candidate.root) else { continue }
-                identified = true
-                let own = projectRepositories[candidate.project] ?? {
-                    let value = repository(containing: candidate.project, within: candidate.project)
-                    projectRepositories[candidate.project] = .some(value)
-                    return value
-                }()
-                if own == checkout { verified.append(candidate.project) }
-            }
-            if let owner = verified.max(by: { $0.count < $1.count }) {
-                owners[claim.location] = owner
-            } else if !identified, claim.candidates.count == 1 {
-                // Nothing to verify (not a checkout yet) and only one project could own it: that project, as before.
-                owners[claim.location] = claim.candidates[0].project
-            }
+            if let owner = owner(claim, repositories: &projectRepositories) { owners[claim.location] = owner }
         }
         return owners
+    }
+
+    /// The one project that owns the claimed location, or nil: none can, or more than one could (ambiguous). A few
+    /// small file reads, and none for a location inside a project folder.
+    static func owner(_ claim: Claim) -> String? {
+        var projectRepositories: [String: String?] = [:]
+        return owner(claim, repositories: &projectRepositories)
+    }
+
+    private static func owner(_ claim: Claim, repositories projectRepositories: inout [String: String?]) -> String? {
+        let location = standardized(claim.location)
+        let direct = claim.candidates.filter { location == $0.project || location.hasPrefix($0.project + "/") }
+        if let owner = direct.max(by: { $0.project.count < $1.project.count }) { return owner.project }
+        var verified: Set<String> = []
+        var identified = false
+        for candidate in claim.candidates {
+            guard let checkout = repository(containing: location, within: candidate.root) else { continue }
+            identified = true
+            let own = projectRepositories[candidate.project] ?? {
+                let value = repository(containing: candidate.project, within: candidate.project)
+                projectRepositories[candidate.project] = .some(value)
+                return value
+            }()
+            if own == checkout { verified.insert(candidate.project) }
+        }
+        // Exactly one project's repository: that project. Two projects of one repository (a project folder that is a
+        // worktree of another's) cannot be told apart: nobody's.
+        if verified.count == 1 { return verified.first }
+        // Nothing to verify (not a checkout yet) and only one project could own it: that project, as before.
+        if verified.isEmpty, !identified, Set(claim.candidates.map(\.project)).count == 1 { return claim.candidates[0].project }
+        return nil
     }
 
     /// The git common directory of the checkout containing `path`: the nearest `.git` at or above `path`, not above

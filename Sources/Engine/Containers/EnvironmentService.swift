@@ -212,6 +212,11 @@ public final class EnvironmentService {
     @ObservationIgnored var worktreeParent: @MainActor (String) -> String = { directory in
         (NSHomeDirectory() as NSString).appendingPathComponent(".bellocode/worktrees/\((directory as NSString).lastPathComponent)")
     }
+    /// Folders where earlier versions put a project's worktrees beside other projects' (`WorkspacePreferences
+    /// .earlierWorktreeFolders`): only the project's own worktrees there are mounted, one by one.
+    @ObservationIgnored var earlierWorktreeFolders: @MainActor (String) -> [String] = { directory in
+        [WorkspacePreferences.legacyParent(projectDirectory: directory)]
+    }
     /// The folders the person added as projects (the first-run code-roots suggestion is derived from them).
     @ObservationIgnored var projectDirectories: Set<String> = []
     /// The shared workspace's identity (one per developer). The smoke test uses its own, never the developer's.
@@ -335,22 +340,61 @@ public final class EnvironmentService {
 
     // MARK: Models
 
-    /// The environment of the project containing `directory` (a project folder or one of its worktrees).
+    /// The environment of the project containing `directory` (a project folder or one of its worktrees). A folder no
+    /// project's roots contain gets its own environment. A location several projects' roots contain that none owns
+    /// (W10) gets a transient one that is never registered, so it never becomes a workspace of its own; commands for it
+    /// are refused (`readyContainer`, the helper).
     public func environment(for directory: String) -> ProjectEnvironment {
-        if let model = project(containing: directory) { return model }
+        switch owner(of: directory) {
+        case .project(let model): return model
+        case .ambiguous: return ProjectEnvironment(directory: directory, stored: StoredEnvironment())
+        case .unclaimed: break
+        }
         let model = ProjectEnvironment(directory: directory, stored: StoredEnvironment())
         models[directory] = model
         refreshImageAndPhase(model)
         return model
     }
 
-    /// The project whose folder or worktree folders contain `path`, if known.
+    /// The project that owns `path` (its folder, or one of its worktrees), if exactly one does.
     public func project(containing path: String) -> ProjectEnvironment? {
+        if case .project(let model) = owner(of: path) { model } else { nil }
+    }
+
+    /// Who a location belongs to, for its container and the commands run for it (1.0.3 W10). Inside a project folder:
+    /// that project (the deepest). Under worktree folders only: the project whose repository the checkout there belongs
+    /// to (`LocationOwnership`), never the longest path: projects can share a custom worktree parent.
+    enum LocationOwner {
+        case project(ProjectEnvironment)
+        /// Some project's roots contain it, but no single project owns it: refused, never guessed.
+        case ambiguous
+        /// No project's roots contain it.
+        case unclaimed
+    }
+
+    func owner(of path: String) -> LocationOwner {
         let standardized = (path as NSString).standardizingPath
-        if let model = models[standardized] { return model }
-        return models.values
-            .filter { model in workspaceRoots(model, create: false).contains { standardized == $0 || standardized.hasPrefix($0 + "/") } }
-            .max { $0.directory.count < $1.directory.count }
+        if let model = models[standardized] { return .project(model) }
+        guard let claim = ownershipClaim(standardized) else { return .unclaimed }
+        guard let owner = LocationOwnership.owner(claim), let model = models[owner] else { return .ambiguous }
+        return .project(model)
+    }
+
+    /// Every project whose workspace roots contain `location`, each with the deepest such root. nil: none.
+    func ownershipClaim(_ location: String) -> LocationOwnership.Claim? {
+        let standardized = (location as NSString).standardizingPath
+        let candidates = models.values.compactMap { model -> LocationOwnership.Claim.Candidate? in
+            let root = workspaceRoots(model, create: false)
+                .filter { standardized == $0 || standardized.hasPrefix($0 + "/") }
+                .max { $0.count < $1.count }
+            return root.map { LocationOwnership.Claim.Candidate(project: model.directory, root: $0) }
+        }
+        return candidates.isEmpty ? nil : LocationOwnership.Claim(location: location, candidates: candidates)
+    }
+
+    /// Why nothing runs for a location no single project owns.
+    static func ambiguousLocationMessage(_ directory: String) -> String {
+        "\(directory) is inside the worktree folders of more than one project and cannot be attributed to one of them (it is not a checkout of exactly one project's repository), so it runs in no project's container. Move it into the project's own worktree folder, or open it as a project."
     }
 
     public var environments: [ProjectEnvironment] { models.values.sorted { $0.directory < $1.directory } }
@@ -1179,6 +1223,7 @@ public final class EnvironmentService {
     /// Ensures the container runs and returns (id, spec, shell). Throws the blocked message otherwise.
     func readyContainer(_ directory: String) async throws -> (String, WorkspaceSpec, String) {
         guard isEnabled else { throw EnvironmentBlockedError(message: "Container execution is off in this build.") }
+        if case .ambiguous = owner(of: directory) { throw EnvironmentBlockedError(message: Self.ambiguousLocationMessage(directory)) }
         let model = environment(for: directory)
         if let message = policyBlock(model) { throw EnvironmentBlockedError(message: message) }
         if let blocked = model.phase.blocked { throw EnvironmentBlockedError(message: blocked.message) }
@@ -1201,10 +1246,7 @@ public final class EnvironmentService {
             roots.append(data.appending(path: "opencode/worktree/\(id.rawValue.prefix(6))").path)
         }
         roots += model.extraWorktrees
-        // Worktrees made by earlier versions in the shared `~/.bellocode/worktrees/<name>` folder: only this project's own,
-        // one by one (never the folder, which same-named projects share).
-        let legacy = WorkspacePreferences.legacyParent(projectDirectory: model.directory)
-        if legacy != roots[1] { roots += WorkspacePreferences.ownWorktrees(in: legacy, projectDirectory: model.directory) }
+        roots += earlierOwnWorktrees(model)
         var seen = Set<String>()
         let standardized = roots.map { ($0 as NSString).standardizingPath }.filter { seen.insert($0).inserted }
         // A root inside another one adds nothing as a mount (the project itself always stays first).
@@ -1217,6 +1259,15 @@ public final class EnvironmentService {
             }
         }
         return unique
+    }
+
+    /// Worktrees earlier versions made beside other projects' (the shared `~/.bellocode/worktrees/<name>` folder, and a
+    /// custom worktree parent before 1.0.3 W10): only this project's own, one by one, never the folder, which other
+    /// projects share.
+    func earlierOwnWorktrees(_ model: ProjectEnvironment) -> [String] {
+        let current = (worktreeParent(model.directory) as NSString).standardizingPath
+        return earlierWorktreeFolders(model.directory).filter { ($0 as NSString).standardizingPath != current }
+            .flatMap { WorkspacePreferences.ownWorktrees(in: $0, projectDirectory: model.directory) }
     }
 
     /// Makes the worktree folders a project container mounts and returns the mounts that cannot be used, off the main
