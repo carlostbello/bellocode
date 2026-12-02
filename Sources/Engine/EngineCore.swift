@@ -694,6 +694,11 @@ actor EngineCore {
         bus.publish([.storage(status)])
     }
 
+    /// For tests: drops a session's messages from the in-memory cache (as eviction does once they are written).
+    func evictCachedMessagesForTesting(in sessionID: SessionID) {
+        pipeline.state.messages.removeAll(in: sessionID)
+    }
+
     /// For tests: queues writes as a reduction would.
     func enqueueWritesForTesting(_ batch: StoreBatch) {
         var reduction = Reduction()
@@ -2402,6 +2407,21 @@ actor EngineCore {
     /// Messages in the in-memory cache that pass `predicate` (a consumer's rescan after its change batch overflowed).
     func cachedMessages(where predicate: @Sendable (Message) -> Bool) -> [Message] {
         pipeline.state.messages.messages(where: predicate)
+    }
+
+    /// Messages passing `predicate` for a rescan after a dropped change batch (A14), oldest first: the newest `limit`
+    /// in the store whose JSON contains `text` (written first, so nothing pending is missed) and every cached one. A
+    /// message evicted from the cache before the rescan is still found. Bounded by `limit` plus the cache.
+    func rescanMessages(containing text: String, limit: Int, where predicate: @Sendable (Message) -> Bool) async -> [Message] {
+        await flushWrites()
+        var byID: [MessageID: Message] = [:]
+        do {
+            for message in try await store.messages(containing: text, limit: limit) where predicate(message) { byID[message.id] = message }
+        } catch {
+            EngineSignposts.log.error("the rescan could not read stored messages; only cached ones are scanned")
+        }
+        for message in pipeline.state.messages.messages(where: predicate) { byID[message.id] = message }
+        return byID.values.sorted { ($0.created.milliseconds, $0.id.rawValue) < ($1.created.milliseconds, $1.id.rawValue) }
     }
 
     /// Every session and status (the orchestration graph's seed and its reload after an overflow).

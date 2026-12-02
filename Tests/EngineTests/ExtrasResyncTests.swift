@@ -107,6 +107,44 @@ struct ExtrasResyncTests {
         }
     }
 
+    /// The push output of a dropped batch was also evicted from the engine's message cache before the rescan (a busy
+    /// consumer, a full cache): the rescan reads the store, so it is still linked.
+    @Test func aPushOutputEvictedBeforeTheRescanIsStillLinked() async throws {
+        let fixture = try await Fixture.start()
+        defer { Task { await fixture.stop() } }
+        let engine = fixture.engine
+        let harness = fixture.harness
+        let extras = engine.extras!
+        _ = try await extras.mergeRequests.saveInstance(baseURL: GitLabFixtures.instance.baseURL, token: nil)
+        let first = try await engine.createThread(in: Self.directory, title: "first")
+        let second = try await engine.createThread(in: Self.directory, title: "second")
+        try await waitUntil("graph") { engine.orchestration.node(first.id) != nil && engine.orchestration.node(second.id) != nil }
+
+        await harness.server.injectHTTPFault(
+            HTTPFault(method: "PATCH", pathPrefix: "/api/session/\(first.id.rawValue)", action: .holdRequest(gate: "links")))
+        await harness.server.enqueueScript(TurnScript { Self.pushStep(41) }, for: first.id.rawValue)
+        _ = try await engine.send("push", to: first.id)
+        try #require(await waitUntilAsync(timeout: .seconds(30)) { await harness.server.heldResponseCount(gate: "links") > 0 })
+
+        await harness.server.enqueueScript(TurnScript { Self.pushStep(43) }, for: second.id.rawValue)
+        _ = try await engine.send("push", to: second.id)
+        try #require(await waitUntilAsync(timeout: .seconds(30)) {
+            await engine.core.cachedMessages(where: MergeRequestHints.mayContain).contains { $0.sessionID == second.id }
+        })
+        // The second push is written, then leaves the cache (as eviction does under load)…
+        await engine.core.flush()
+        await engine.core.evictCachedMessagesForTesting(in: second.id)
+        #expect(await !engine.core.cachedMessages(where: MergeRequestHints.mayContain).contains { $0.sessionID == second.id })
+        // …and its batch is dropped.
+        engine.store.changes.publish((0...engine.store.changes.subscriberLimit).map(Self.junk))
+        await harness.server.releaseResponses(gate: "links")
+
+        try await waitUntil("the first push is linked", timeout: .seconds(30)) { extras.mergeRequests.links(for: first.id).contains { $0.ref == Self.ref(41) } }
+        try await waitUntil("the evicted push is linked", timeout: .seconds(30)) {
+            extras.mergeRequests.links(for: second.id).contains { $0.ref == Self.ref(43) }
+        }
+    }
+
     // MARK: F10
 
     /// An MR linked from push output and then unlinked stays unlinked when the output is seen again: after a relaunch
