@@ -76,7 +76,12 @@ an SSH remote resolves only when one configured instance has its host. Instances
 (`https://host/gitlab`); remotes (`git@`, `ssh://…:port`, `https://host/prefix/…`) match configured hosts. Refs: MR URL
 or `!iid` in the thread's project. Reads per MR: the MR (`head_pipeline`, `user_notes_count`, draft), `/approvals`,
 pipeline `/jobs`, `/discussions` (unresolved count). Auto-link: the branch's open MR (≤ every 10 min while shown) and MR
-URLs printed by `git push`. Watch: every 2 min, doubling to 30 min after failures, stops after 8 failures or when
+URLs printed by `git push`. **Unlinking is remembered (F10):** Unlink (by the person or an agent) records the MR in the
+thread's metadata (`bellocode_mrs_unlinked`, ≤ 64 URLs, written together with `bellocode_mrs`), so neither auto-link
+brings it back, after a relaunch either; linking it on purpose takes it off that list. **Dropped batches (A14):** when
+the hub's thread-list or command-output change batch overflows (or the store asks every subscriber to reload), it
+rebuilds archive state, MR links, watches and issue links from the engine's complete session index (a thread missing
+there is treated as removed) and rescans the engine's cached messages for push output. Watch: every 2 min, doubling to 30 min after failures, stops after 8 failures or when
 merged/closed; wakes once per event (pipeline finished, approval given or revoked, new comments, merged/closed) with a
 synthetic `[BelloCode MR watch] …` whose first line (the transcript note) says why. Each watch has a generation
 (deep review 1, C8): a poll whose watch was unwatched, unlinked or removed and re-added while its GitLab read was out

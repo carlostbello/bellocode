@@ -133,6 +133,13 @@ public final class GitLabWorkService {
 
     public func removed(_ ids: Set<SessionID>) { for id in ids { issueLinks[id] = nil } }
 
+    /// Rebuilds issue links from the complete thread list (after a dropped change batch, A14).
+    public func reconcile(_ sessions: [Session]) {
+        ingest(sessions)
+        let present = Set(sessions.map(\.id))
+        removed(Set(issueLinks.keys).subtracting(present))
+    }
+
     public func issues(for id: SessionID) -> [LinkedIssue] { issueLinks[id] ?? [] }
 
     /// Links an issue to a thread (shown in the header). Idempotent.

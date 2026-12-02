@@ -114,6 +114,11 @@ struct MessageCache: Sendable {
     /// Unpersisted messages, to flush at shutdown or before a resync.
     var dirtyMessages: [Message] { unpersisted.compactMap { entries[$0] } }
 
+    /// Cached messages that pass `predicate`, oldest first (a rescan after a dropped change batch).
+    func messages(where predicate: (Message) -> Bool) -> [Message] {
+        entries.values.filter(predicate).sorted { ($0.created.milliseconds, $0.id.rawValue) < ($1.created.milliseconds, $1.id.rawValue) }
+    }
+
     func messages(in sessionID: SessionID) -> [Message] {
         entries.values.filter { $0.sessionID == sessionID }
     }

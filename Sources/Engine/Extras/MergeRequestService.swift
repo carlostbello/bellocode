@@ -9,6 +9,11 @@ public protocol MergeRequestHost: AnyObject {
     func allSessions() async -> [Session]
     /// Replaces the thread's linked MRs in its metadata (read-modify-write on the server; other keys kept).
     func writeLinks(_ sessionID: SessionID, _ transform: @escaping @Sendable ([LinkedMergeRequest]) -> [LinkedMergeRequest]) async throws -> [LinkedMergeRequest]
+    /// Replaces the thread's linked MRs and its unlinked list (`UnlinkedMergeRequests`) in one read-modify-write.
+    func writeLinks(
+        _ sessionID: SessionID,
+        unlinked transform: @escaping @Sendable ([LinkedMergeRequest], [String]) -> ([LinkedMergeRequest], [String])
+    ) async throws -> (links: [LinkedMergeRequest], unlinked: [String])
     /// Posts the labelled wake (opencode `synthetic`, which starts a run).
     func wake(_ sessionID: SessionID, text: String, url: String) async throws
     /// Archived threads are not polled; settled threads absorb events without waking.
@@ -22,6 +27,14 @@ public protocol MergeRequestHost: AnyObject {
 
 extension MergeRequestHost {
     public func wakeDelivered(_ sessionID: SessionID, wakeID: String) async -> Bool? { false }
+
+    /// A host without the unlinked list keeps the links only.
+    public func writeLinks(
+        _ sessionID: SessionID,
+        unlinked transform: @escaping @Sendable ([LinkedMergeRequest], [String]) -> ([LinkedMergeRequest], [String])
+    ) async throws -> (links: [LinkedMergeRequest], unlinked: [String]) {
+        (try await writeLinks(sessionID) { transform($0, []).0 }, [])
+    }
 }
 
 public enum MergeRequestPause: Sendable, Equatable {
@@ -97,7 +110,13 @@ public final class MergeRequestService {
     @ObservationIgnored private var interval: [String: TimeInterval] = [:]
     @ObservationIgnored private var lastFetch: [String: Date] = [:]
     @ObservationIgnored private var branchChecked: [SessionID: Date] = [:]
+    /// Tool parts already looked at for push output (in memory, bounded: the oldest is forgotten first; the durable
+    /// guards are "already linked" and the thread's unlinked list).
     @ObservationIgnored private var seenOutputParts: Set<String> = []
+    @ObservationIgnored private var seenOutputOrder: [String] = []
+    static let seenOutputLimit = 4_096
+    /// MR URLs unlinked from each thread (`UnlinkedMergeRequests`, from its metadata): auto-linking skips them.
+    @ObservationIgnored private var unlinked: [SessionID: Set<String>] = [:]
     @ObservationIgnored private var fetches: [String: Task<Result<MergeRequestSnapshot, ForgeError>, Never>] = [:]
     @ObservationIgnored private var fetchIDs: [String: Int] = [:]
     @ObservationIgnored private var nextFetchID = 0
@@ -165,6 +184,8 @@ public final class MergeRequestService {
     public func ingest(_ sessions: [Session]) {
         for session in sessions {
             let list = LinkedMergeRequest.decode(fromMetadata: session.metadata)
+            let dismissed = UnlinkedMergeRequests.decode(fromMetadata: session.metadata)
+            unlinked[session.id] = dismissed.isEmpty ? nil : Set(dismissed)
             if list.isEmpty { if links[session.id] != nil { links[session.id] = nil } } else if links[session.id] != list { links[session.id] = list }
             for link in list where link.watching {
                 let key = Self.key(session.id, link.ref.url)
@@ -177,9 +198,20 @@ public final class MergeRequestService {
         }
     }
 
+    /// Rebuilds links and watches from the complete thread list (after a dropped change batch): a thread missing from
+    /// it was removed, so its links and watches go too (A14).
+    public func reconcile(_ sessions: [Session]) {
+        ingest(sessions)
+        let present = Set(sessions.map(\.id))
+        let known = Set(links.keys).union(watches.values.map(\.sessionID))
+        let gone = known.subtracting(present)
+        if !gone.isEmpty { removed(gone) }
+    }
+
     public func removed(_ ids: Set<SessionID>) {
         for id in ids {
             links[id] = nil
+            unlinked[id] = nil
             for (key, record) in watches where record.sessionID == id {
                 bumpGeneration(key)
                 watches[key] = nil
@@ -360,30 +392,43 @@ public final class MergeRequestService {
 
     // MARK: Commands
 
+    /// Links MRs to a thread. An automatic link (push output, the branch's MR) skips an MR unlinked from the thread; an
+    /// explicit one (the person, an agent) takes it off the unlinked list (F10).
     @discardableResult
     public func link(_ refs: [MergeRequestRef], to id: SessionID, source: MergeRequestLinkSource, watch: Bool = false) async throws -> [LinkedMergeRequest] {
         guard let host else { throw ExtrasError("BelloCode is not connected.") }
+        let automatic = source == .output || source == .branch
+        let refs = automatic ? refs.filter { !(unlinked[id]?.contains($0.url) ?? false) } : refs
+        if refs.isEmpty { return links(for: id) }
         let now = clock.now()
-        let updated = try await host.writeLinks(id) { current in
+        let urls = Set(refs.map(\.url))
+        let updated = try await host.writeLinks(id, unlinked: { current, dismissed in
             var list = current
             for ref in refs {
                 if let index = list.firstIndex(where: { $0.ref == ref }) {
                     if watch { list[index].watching = true }
-                } else {
+                } else if !(automatic && dismissed.contains(ref.url)) {
                     list.append(LinkedMergeRequest(ref: ref, source: source, watching: watch, linked: now))
                 }
             }
-            return list
-        }
-        apply(updated, for: id)
-        for ref in refs where fetches[ref.url] == nil { startFetch(ref) }
-        return updated
+            return (list, automatic ? dismissed : dismissed.filter { !urls.contains($0) })
+        })
+        apply(updated.links, for: id)
+        unlinked[id] = updated.unlinked.isEmpty ? nil : Set(updated.unlinked)
+        for ref in refs where fetches[ref.url] == nil && updated.links.contains(where: { $0.ref == ref }) { startFetch(ref) }
+        return updated.links
     }
 
+    /// Unlinks MRs from a thread and remembers them in its metadata, so auto-linking does not bring them back (F10).
     public func unlink(_ refs: [MergeRequestRef], from id: SessionID) async throws {
         guard let host else { throw ExtrasError("BelloCode is not connected.") }
         let gone = Set(refs)
-        apply(try await host.writeLinks(id) { $0.filter { !gone.contains($0.ref) } }, for: id)
+        let urls = refs.map(\.url)
+        let updated = try await host.writeLinks(id, unlinked: { current, dismissed in
+            (current.filter { !gone.contains($0.ref) }, UnlinkedMergeRequests.adding(urls, to: dismissed))
+        })
+        apply(updated.links, for: id)
+        unlinked[id] = updated.unlinked.isEmpty ? nil : Set(updated.unlinked)
         for ref in refs { await dropWatch(id, ref.url) }
     }
 
@@ -528,18 +573,26 @@ public final class MergeRequestService {
             let project = ForgeProject.resolve(remote: checkout.remote, instances: instances), instancesWithToken.contains(project.instance.baseURL)
         else { return }
         guard let refs = try? await provider.openMergeRequests(project, sourceBranch: checkout.branch) else { return }
-        let fresh = refs.filter { ref in !links(for: id).contains { $0.ref == ref } }
+        let fresh = refs.filter { ref in !links(for: id).contains { $0.ref == ref } && !(unlinked[id]?.contains(ref.url) ?? false) }
         if !fresh.isEmpty { _ = try? await link(fresh, to: id, source: .branch) }
     }
 
     /// A finished `git push` in a thread: GitLab prints the MR's URL ("View merge request for …"); it is linked. Each
-    /// tool part is looked at once; `…/merge_requests/new` links are not MRs.
+    /// tool part is looked at once while remembered; seeing it again (after a relaunch, or when the message comes back
+    /// into the cache) links nothing already linked or unlinked by the person (F10). `…/merge_requests/new` links are
+    /// not MRs.
     public func noticeCommand(partID: String, sessionID: SessionID, command: String, output: String) async {
-        guard !seenOutputParts.contains(partID) else { return }
-        seenOutputParts.insert(partID)
-        if seenOutputParts.count > 4_096 { seenOutputParts.removeAll() }
+        guard seenOutputParts.insert(partID).inserted else { return }
+        seenOutputOrder.append(partID)
+        if seenOutputOrder.count > Self.seenOutputLimit {
+            let excess = seenOutputOrder.count - Self.seenOutputLimit
+            for old in seenOutputOrder.prefix(excess) { seenOutputParts.remove(old) }
+            seenOutputOrder.removeFirst(excess)
+        }
         guard command.contains("git push") || command.contains("git-push") else { return }
-        let refs = MergeRequestRef.find(in: output, instances: instances, limit: 4).filter { ref in !links(for: sessionID).contains { $0.ref == ref } }
+        let refs = MergeRequestRef.find(in: output, instances: instances, limit: 4).filter { ref in
+            !links(for: sessionID).contains { $0.ref == ref } && !(unlinked[sessionID]?.contains(ref.url) ?? false)
+        }
         guard !refs.isEmpty else { return }
         _ = try? await link(refs, to: sessionID, source: .output)
     }

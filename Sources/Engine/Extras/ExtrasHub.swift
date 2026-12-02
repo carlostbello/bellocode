@@ -105,16 +105,7 @@ public final class ExtrasHub {
             Task { [weak self] in
                 for await change in lineage {
                     guard let self else { return }
-                    let sessions = Array(change.sessions.values)
-                    for session in sessions {
-                        if session.isArchived { self.archived.insert(session.id) } else { self.archived.remove(session.id) }
-                    }
-                    self.mergeRequests.ingest(sessions)
-                    self.gitLabWork.ingest(sessions)
-                    if !change.removedSessions.isEmpty {
-                        self.mergeRequests.removed(change.removedSessions)
-                        self.gitLabWork.removed(change.removedSessions)
-                    }
+                    await self.applyLineage(change)
                 }
             })
         let outputs = store.observe(.commandOutputs)
@@ -123,11 +114,7 @@ public final class ExtrasHub {
             Task { [weak self] in
                 for await change in outputs {
                     guard let self else { return }
-                    for message in change.messages.values {
-                        for hint in MergeRequestHints.commands(in: message) {
-                            await self.mergeRequests.noticeCommand(partID: hint.partID, sessionID: message.sessionID, command: hint.command, output: hint.output)
-                        }
-                    }
+                    await self.applyCommandOutputs(change)
                 }
             })
         await mergeRequests.start()
@@ -148,6 +135,48 @@ public final class ExtrasHub {
             let cards = Set(await scheduleCards().map(\.subjectID))
             for task in schedules.tasks where task.approval == .pending && task.createdBy != nil && !cards.contains(task.id) {
                 await raiseScheduleCard(task, requestedBy: nil)
+            }
+        }
+    }
+
+    /// Archive state, MR links and watches, and issue links follow the thread list. A dropped batch (overflow, or the
+    /// store's reload signal) carries none of its changes, removals included: everything is rebuilt from the engine's
+    /// complete session index instead (rule 12, A14).
+    func applyLineage(_ change: ChangeSet) async {
+        if change.overflowed {
+            let sessions = await core.allSessions().sessions
+            log.notice("lineage changes were dropped; rebuilding merge request and issue links from \(sessions.count) threads")
+            archived = Set(sessions.filter(\.isArchived).map(\.id))
+            mergeRequests.reconcile(sessions)
+            gitLabWork.reconcile(sessions)
+            return
+        }
+        let sessions = Array(change.sessions.values)
+        for session in sessions {
+            if session.isArchived { archived.insert(session.id) } else { archived.remove(session.id) }
+        }
+        mergeRequests.ingest(sessions)
+        gitLabWork.ingest(sessions)
+        if !change.removedSessions.isEmpty {
+            mergeRequests.removed(change.removedSessions)
+            gitLabWork.removed(change.removedSessions)
+        }
+    }
+
+    /// Finished push commands whose output names an MR are auto-linked. After a dropped batch the messages in the
+    /// engine's cache are scanned again, so a push output in the lost batch is still seen (A14); a part already seen,
+    /// an MR already linked and one the person unlinked are skipped, so the rescan changes nothing else.
+    func applyCommandOutputs(_ change: ChangeSet) async {
+        let messages: [Message]
+        if change.overflowed {
+            messages = await core.cachedMessages(where: MergeRequestHints.mayContain)
+            log.notice("command output changes were dropped; rescanning \(messages.count) cached messages for merge request links")
+        } else {
+            messages = Array(change.messages.values)
+        }
+        for message in messages {
+            for hint in MergeRequestHints.commands(in: message) {
+                await mergeRequests.noticeCommand(partID: hint.partID, sessionID: message.sessionID, command: hint.command, output: hint.output)
             }
         }
     }
@@ -878,6 +907,23 @@ extension ExtrasHub: MergeRequestHost {
         return box.value
     }
 
+    public func writeLinks(
+        _ sessionID: SessionID,
+        unlinked transform: @escaping @Sendable ([LinkedMergeRequest], [String]) -> ([LinkedMergeRequest], [String])
+    ) async throws -> (links: [LinkedMergeRequest], unlinked: [String]) {
+        let box = LinksBox()
+        let unlinkedBox = UnlinkedBox()
+        try await core.mergeSessionMetadata(sessionID) { raw in
+            let (links, unlinked) = transform(LinkedMergeRequest.decode(fromMetadata: raw), UnlinkedMergeRequests.decode(fromMetadata: raw))
+            box.set(links)
+            unlinkedBox.set(unlinked)
+            var object = LinkedMergeRequest.encode(links, intoMetadata: raw)
+            UnlinkedMergeRequests.encode(unlinked, into: &object)
+            return object
+        }
+        return (box.value, unlinkedBox.value)
+    }
+
     public func wake(_ sessionID: SessionID, text: String, url: String) async throws {
         try await core.postSynthetic(
             sessionID, text: text, metadata: .object(["bellocode": .object(["wake": .string("merge_request"), "url": .string(url)])]))
@@ -926,6 +972,13 @@ private final class IssueLinksBox: Sendable {
     private let stored = Mutex<[LinkedIssue]>([])
     func set(_ value: [LinkedIssue]) { stored.withLock { $0 = value } }
     var value: [LinkedIssue] { stored.withLock { $0 } }
+}
+
+/// Carries the unlinked list written inside the metadata transform back out.
+private final class UnlinkedBox: Sendable {
+    private let stored = Mutex<[String]>([])
+    func set(_ value: [String]) { stored.withLock { $0 = value } }
+    var value: [String] { stored.withLock { $0 } }
 }
 
 /// Carries the links written inside the metadata transform back out.

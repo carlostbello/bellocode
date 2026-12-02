@@ -2320,6 +2320,11 @@ actor EngineCore {
         pipeline.state.queue.values.filter { $0.sessionID == sessionID }.sorted { $0.id < $1.id }
     }
 
+    /// Messages in the in-memory cache that pass `predicate` (a consumer's rescan after its change batch overflowed).
+    func cachedMessages(where predicate: @Sendable (Message) -> Bool) -> [Message] {
+        pipeline.state.messages.messages(where: predicate)
+    }
+
     /// Every session and status (the orchestration graph's seed and its reload after an overflow).
     func allSessions() -> (sessions: [Session], statuses: [SessionAttention]) {
         let sessions = Array(pipeline.state.sessions.values)
