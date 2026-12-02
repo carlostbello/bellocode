@@ -17,6 +17,10 @@ struct SchedulerDispatchTests {
         var names: [String] = []
         /// Threads created, in order.
         var created: [SessionID] = []
+        /// The project and mode each thread was created with, in order.
+        var launches: [(directory: String, mode: PermissionMode?)] = []
+        /// Each delivered prompt with its thread, in order.
+        var deliveries: [(thread: SessionID, prompt: String)] = []
         /// Names whose run waits at `createThread` until `open(_:)`.
         var held: Set<String> = []
         var waiting: [String: CheckedContinuation<Void, Never>] = [:]
@@ -39,6 +43,7 @@ struct SchedulerDispatchTests {
             }
             let id = SessionID("ses_run\(created.count + 1)")
             created.append(id)
+            launches.append((directory, permissionMode))
             titles[id] = name
             await onCreate?(name)
             return id
@@ -51,6 +56,7 @@ struct SchedulerDispatchTests {
             }
             if !sendFailures.isEmpty { throw sendFailures.removeFirst() }
             names.append(titles[thread] ?? thread.rawValue)
+            deliveries.append((thread, prompt))
         }
 
         func threadExists(_ id: SessionID) -> Bool { titles[id] != nil }
@@ -300,5 +306,91 @@ struct SchedulerDispatchTests {
         #expect(runner.names == ["Nightly"])
         #expect(service.task(task.id)?.lastRun?.sessionID == runner.created[0])
         #expect(!service.deferred.contains(task.id))
+    }
+
+    // MARK: V05
+
+    /// A run deferred after its thread was created, then edited (another project, prompt and mode), creates a thread
+    /// for the edited task on the retry: the thread made for the old definition receives nothing.
+    @Test func aDeferredRetryAfterAnEditDoesNotReuseTheOldThread() async throws {
+        let clock = ManualWallClock(start)
+        let (service, runner, _) = try make(clock)
+        let task = try await service.create(once("Nightly", at: start.addingTimeInterval(60)))
+        runner.sendFailures = [EngineError.offline]
+        clock.advance(by: 60)
+        await service.tick()
+        #expect(runner.created.count == 1)
+        #expect(service.deferred.contains(task.id))
+        var edited = try #require(service.task(task.id))
+        edited.directory = "/b"
+        edited.prompt = "do B"
+        edited.permissionMode = .ask
+        try await service.update(edited)
+        clock.advance(by: service.deferralRetry)
+        await service.tick()
+        #expect(runner.created.count == 2, "a thread for the edited task")
+        #expect(runner.launches.last?.directory == "/b" && runner.launches.last?.mode == .ask)
+        #expect(runner.deliveries.count == 1)
+        #expect(runner.deliveries.first?.thread == runner.created[1], "nothing is sent into the thread made for the old definition")
+        #expect(runner.deliveries.first?.prompt.hasSuffix("do B") == true)
+        #expect(service.task(task.id)?.lastRun?.sessionID == runner.created[1])
+    }
+
+    // MARK: V04
+
+    /// The process dies after the claim was saved and before anything is sent. The next launch finds the claim: the
+    /// one-off is recorded as failed with the reason (history and last run), and it is not sent again.
+    @Test func aCrashAfterTheClaimIsRecordedAtLaunchNotLost() async throws {
+        let clock = ManualWallClock(start)
+        let (service, runner, store) = try make(clock)
+        await service.start()
+        let task = try await service.create(once("Report", at: start.addingTimeInterval(60)))
+        runner.held = ["Report"]
+        try await waitUntil("the timer sleeps", timeout: .seconds(30)) { clock.sleeperCount > 0 }
+        clock.advance(by: 60)
+        try await waitUntil("the run reaches the runner", timeout: .seconds(30)) { runner.isWaiting("Report") }
+        // What a second launch reads at this point (the process dies here).
+        let (relaunched, again, _) = try make(clock, store: store)
+        await relaunched.start()
+        let current = try #require(relaunched.task(task.id))
+        #expect(current.pendingDispatch == nil, "the interrupted claim is settled")
+        #expect(!current.enabled, "the one-off stays spent: it may have reached opencode")
+        let history = try await store.scheduleRuns(task.id)
+        #expect(history.count == 1, "the occurrence has a history entry")
+        guard case .failed(let reason) = current.lastRun?.outcome else {
+            Issue.record("expected a failed run, got \(String(describing: current.lastRun))")
+            relaunched.shutdown()
+            runner.open("Report")
+            service.shutdown()
+            return
+        }
+        #expect(reason.contains("quit"), "\(reason)")
+        #expect(again.names.isEmpty && again.created.isEmpty, "never dispatched twice")
+        relaunched.shutdown()
+        service.shutdown()
+        runner.open("Report")
+    }
+
+    /// The run was recorded but the task's own save was lost before a crash: the launch does not record it again.
+    @Test func aRunRecordedBeforeACrashIsNotRecordedTwice() async throws {
+        let clock = ManualWallClock(start)
+        let (service, runner, store) = try make(clock)
+        await service.start()
+        let task = try await service.create(once("Report", at: start.addingTimeInterval(60)))
+        runner.onCreate = { _ in try? await refuseScheduleUpdates(store) }
+        try await waitUntil("the timer sleeps", timeout: .seconds(30)) { clock.sleeperCount > 0 }
+        clock.advance(by: 60)
+        try await waitUntil("the run is sent", timeout: .seconds(30)) { runner.names.count == 1 }
+        try await waitUntil("the run ends", timeout: .seconds(30)) { service.running.isEmpty && service.task(task.id)?.lastRun == nil }
+        service.shutdown()
+        try await allowScheduleUpdates(store)
+        let (relaunched, again, _) = try make(clock, store: store)
+        await relaunched.start()
+        let history = try await store.scheduleRuns(task.id)
+        #expect(history.count == 1, "one entry, the started run")
+        #expect(relaunched.task(task.id)?.lastRun?.succeeded == true)
+        #expect(relaunched.task(task.id)?.pendingDispatch == nil)
+        #expect(again.names.isEmpty)
+        relaunched.shutdown()
     }
 }

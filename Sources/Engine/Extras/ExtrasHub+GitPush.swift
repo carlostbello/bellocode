@@ -99,7 +99,7 @@ extension ExtrasHub {
         let subject = AppRequest.makeID("gps")
         pendingGitPushes[subject] = pending
         let title = force ? "Force push \(plan.branch) (rewrites origin/\(plan.branch))" : "Push \(plan.branch) to origin"
-        await core.putAppRequest(
+        try await core.putAppRequest(
             AppRequest(
                 id: AppRequest.makeID("gps"), sessionID: caller.sessionID,
                 kind: .approval(AppApproval(
@@ -109,14 +109,15 @@ extension ExtrasHub {
         return ClientMCPResult(text: "Asked the user to approve this push (a card shows the remote, branch and commits). Nothing was pushed yet. You are woken with the result; end your turn now.")
     }
 
-    /// Whether `branch` is the repository's default branch: GitLab's `default_branch` when the remote is a configured
-    /// instance, else the `origin/HEAD` the remote reported. Nil when neither answers. A `main`/`master` name is
-    /// only ever taken as a yes, never as proof that another branch is not the default (F06).
+    /// Whether `branch` is the repository's default branch. Only GitLab's current `default_branch` (a configured
+    /// instance answering now) can say no. The local `origin/HEAD` is a record of what the remote said when it was
+    /// cloned or last set, which goes stale when the default changes, and a `main`/`master` name is a guess: both are
+    /// only ever taken as a yes, never as proof that a branch is not the default (F06, V13). Nil otherwise.
     func isDefaultBranch(_ branch: String, instance: ForgeProject?, repository: GitRepository) async -> Bool? {
         if let instance, let info = try? await mergeRequests.projectInfo(instance), let name = info.defaultBranch, !name.isEmpty {
             return name == branch
         }
-        if let recorded = try? await repository.recordedRemoteHead(remote: "origin") { return recorded == branch }
+        if let recorded = try? await repository.recordedRemoteHead(remote: "origin"), recorded == branch { return true }
         return ["main", "master"].contains(branch) ? true : nil
     }
 

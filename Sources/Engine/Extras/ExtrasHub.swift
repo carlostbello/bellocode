@@ -165,14 +165,15 @@ public final class ExtrasHub {
         }
     }
 
-    /// Finished push commands whose output names an MR are auto-linked. After a dropped batch the messages in the
-    /// engine's cache are scanned again, so a push output in the lost batch is still seen (A14); a part already seen,
-    /// an MR already linked and one the person unlinked are skipped, so the rescan changes nothing else.
+    /// Finished push commands whose output names an MR are auto-linked. After a dropped batch the messages are
+    /// scanned again from the store (the newest `rescanLimit` that may name an MR) and the engine's cache, so a push
+    /// output in the lost batch is still seen even when it was evicted from the cache meanwhile (A14); a part already
+    /// seen, an MR already linked and one the person unlinked are skipped, so the rescan changes nothing else.
     func applyCommandOutputs(_ change: ChangeSet) async {
         let messages: [Message]
         if change.overflowed {
-            messages = await core.cachedMessages(where: MergeRequestHints.mayContain)
-            log.notice("command output changes were dropped; rescanning \(messages.count) cached messages for merge request links")
+            messages = await core.rescanMessages(containing: "merge_requests", limit: Self.rescanLimit, where: MergeRequestHints.mayContain)
+            log.notice("command output changes were dropped; rescanning \(messages.count) stored and cached messages for merge request links")
         } else {
             messages = Array(change.messages.values)
         }
@@ -182,6 +183,9 @@ public final class ExtrasHub {
             }
         }
     }
+
+    /// Stored messages a rescan after a dropped batch reads at most (the newest ones that may name an MR).
+    static let rescanLimit = 512
 
     func stop() {
         tasks.cancelAll()
@@ -373,7 +377,8 @@ public final class ExtrasHub {
                     allowsAlways: task.approved == nil && caution == nil,
                     digest: current.digest)),
             received: .now)
-        await core.putAppRequest(request)
+        // Refused only past the open-request limit (A16): the task still waits for approval, shown in Settings.
+        do { try await core.putAppRequest(request) } catch { log.error("the approval card for a scheduled task was refused: too many open requests") }
     }
 
     private func projectTask(_ arguments: JSONValue, _ caller: ExtrasCaller) throws -> ScheduledTask {
@@ -558,7 +563,7 @@ public final class ExtrasHub {
         let prompt = SecretPrompt(label: String(label.prefix(80)), reason: String(reason.prefix(400)), setupURL: url, delivery: delivery,
                                   suggestion: suggestion, projectDirectory: caller.projectDirectory)
         let request = AppRequest(id: AppRequest.makeID("sec"), sessionID: caller.sessionID, kind: .secret(prompt), received: .now)
-        await core.putAppRequest(request)
+        try await core.putAppRequest(request)
         return ClientMCPResult(
             text: "Asked the user for “\(prompt.label)” in a private card. You will be woken with a message when they save it (with a one-use reference, never the value) or decline. End your turn now; do not ask for the value in chat.")
     }
@@ -587,7 +592,7 @@ public final class ExtrasHub {
                         detail: "The visual asks to load content from: \(result.needsApproval.joined(separator: ", ")). Until you allow it, it shows without those resources.",
                         scope: result.needsApproval.joined(separator: ", "), subjectID: result.id)),
                 received: .now)
-            await core.putAppRequest(request)
+            try await core.putAppRequest(request)
         }
         return ClientMCPResult(text: result.text)
     }
@@ -851,7 +856,7 @@ extension ExtrasHub {
                     detail: "Secret: “\(entry.label)” as $\(name)\nRuns in: \(caller.directory) (one-shot container: \(access.joined(separator: ", ")))\nCommand:\n\(command)",
                     scope: caller.projectDirectory, subjectID: id, allowsAlways: true, digest: digest)),
             received: .now)
-        await core.putAppRequest(request)
+        try await core.putAppRequest(request)
         return ClientMCPResult(
             text: "Asked the user to approve this exact command for “\(entry.label)” (a card shows it). If they allow it, it runs and you are woken with its output; if not, you are told. End your turn now.")
     }

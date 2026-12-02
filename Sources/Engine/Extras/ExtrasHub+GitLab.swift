@@ -291,7 +291,7 @@ extension ExtrasHub {
         if pendingGitLabWrites.count >= Self.maxPendingGitLabWrites, let oldest = pendingGitLabWrites.keys.sorted().first { pendingGitLabWrites[oldest] = nil }
         let subject = AppRequest.makeID("glw")
         pendingGitLabWrites[subject] = pending
-        await core.putAppRequest(
+        try await core.putAppRequest(
             AppRequest(
                 id: AppRequest.makeID("glw"), sessionID: caller.sessionID,
                 kind: .approval(AppApproval(action: .gitlabWrite, title: title, detail: detail, scope: "\(instanceURL) · \(projectPath)", subjectID: subject, allowsAlways: false, digest: digest)),
@@ -348,11 +348,11 @@ extension ExtrasHub {
     }
 
     /// Puts a pending write on its card (no "Always"): host, project, MR, SHA and the exact request are in `detail`.
-    func raiseGitLabCard(_ pending: PendingGitLabWrite, title: String, detail: String, scope: String) async {
+    func raiseGitLabCard(_ pending: PendingGitLabWrite, title: String, detail: String, scope: String) async throws {
         if pendingGitLabWrites.count >= Self.maxPendingGitLabWrites, let oldest = pendingGitLabWrites.keys.sorted().first { pendingGitLabWrites[oldest] = nil }
         let subject = AppRequest.makeID("glw")
         pendingGitLabWrites[subject] = pending
-        await core.putAppRequest(
+        try await core.putAppRequest(
             AppRequest(
                 id: AppRequest.makeID("glw"), sessionID: pending.sessionID,
                 kind: .approval(AppApproval(action: .gitlabWrite, title: title, detail: detail, scope: scope, subjectID: subject, allowsAlways: false, digest: pending.digest)),
@@ -391,7 +391,7 @@ extension ExtrasHub {
                 if case .approval(let approval) = request.kind { approval.action == .gitlabBabysit && approval.subjectID == subject } else { false }
             }
             guard !existing else { continue }
-            await core.putAppRequest(
+            try await core.putAppRequest(
                 AppRequest(
                     id: AppRequest.makeID("gbs"), sessionID: caller.sessionID,
                     kind: .approval(

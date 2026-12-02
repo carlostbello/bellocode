@@ -76,7 +76,7 @@ struct AppRequestDurabilityTests {
             var cache = StoreBatch()
             cache.sessions = [Fixtures.session("ses_cache")]
             await engine.core.enqueueWritesForTesting(cache)
-            await engine.core.putAppRequest(card)
+            try await engine.core.putAppRequest(card)
             let deadline = ContinuousClock.now + .seconds(20)
             while await engine.core.statistics.cacheWritesDropped < 1, ContinuousClock.now < deadline { await Task.yield() }
             #expect(await engine.core.statistics.cacheWritesDropped == 1, "the cache part was given up")

@@ -67,12 +67,15 @@ extension GitLabProvider {
         return project
     }
 
-    /// Whether `branch` of `project` is protected, and whether the token's user may push to it (nil: unknown).
+    /// Whether `branch` of `project` is protected, and whether the token's user may push to it (nil: unknown). Nil
+    /// when the branch is not on GitLab. A response without a `protected` flag throws: an incomplete answer is unknown,
+    /// never "not protected" (V13).
     @concurrent
     public func branchProtection(_ instance: GitLabInstance, project: String, branch: String) async throws -> (protected: Bool, canPush: Bool?)? {
         do {
             let object = try Self.object(try await get("projects/\(Self.encode(project))/repository/branches/\(Self.encode(branch))", instance, cached: false))
-            return (object["protected"] as? Bool ?? false, object["can_push"] as? Bool)
+            guard let protected = object["protected"] as? Bool else { throw ForgeError.unexpected("GitLab did not say whether the branch is protected.") }
+            return (protected, object["can_push"] as? Bool)
         } catch ForgeError.notFound {
             return nil
         }

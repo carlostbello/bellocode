@@ -763,6 +763,24 @@ public actor ProjectionStore {
         }
     }
 
+    /// The newest `limit` messages whose own row or any part contains `text` in its stored JSON, oldest first: a
+    /// coarse filter for a rescan after a dropped change batch (A14); the caller checks the decoded messages. Scans the
+    /// tables, so it is for that rare path only.
+    public func messages(containing text: String, limit: Int) async throws -> [Message] {
+        try await read("messagesContaining") { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT id, json FROM message WHERE id IN (
+                        SELECT message_id FROM part WHERE instr(CAST(json AS TEXT), ?) > 0
+                        UNION SELECT id FROM message WHERE instr(CAST(json AS TEXT), ?) > 0)
+                    ORDER BY created DESC, id DESC LIMIT ?
+                    """,
+                arguments: [text, text, limit])
+            return try Self.assemble(rows.reversed(), db: db)
+        }
+    }
+
     public func messages(ids: [MessageID]) async throws -> [Message] {
         guard !ids.isEmpty else { return [] }
         return try await read("messagesByID") { db in

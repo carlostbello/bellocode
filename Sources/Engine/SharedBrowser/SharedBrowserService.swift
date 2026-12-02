@@ -495,7 +495,7 @@ public final class SharedBrowserService {
             kind: .approval(AppApproval(action: .browserMCP, title: "Let agents use the shared Chrome", detail: detail, scope: directory,
                                         subjectID: subject, allowsAlways: true, digest: SHA256Hex.of("browserMCP\n" + directory))),
             received: .now)
-        await engine.core.putAppRequest(request)
+        do { try await engine.core.putAppRequest(request) } catch { return .error(ExtrasError.message(error)) }
         return ClientMCPResult(text: "Asked the person to allow the shared Chrome for this project (a card shows it). If they allow it you are woken and the chrome_* tools appear. End your turn now.")
     }
 

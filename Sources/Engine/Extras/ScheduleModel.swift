@@ -148,6 +148,10 @@ public struct ScheduledTask: Hashable, Sendable, Codable, Identifiable {
     /// The definition the user approved (created by the user, approved on a card, or created under a project grant).
     /// A task runs only while its current definition is exactly this one.
     public var approved: ScheduleDefinition?
+    /// A timed occurrence claimed for dispatch whose outcome is not recorded yet (V04). Saved in the same write as the
+    /// claim and cleared with the recorded run (or the occurrence given back), so a launch finds every claim a crash
+    /// interrupted and records it instead of losing it.
+    public var pendingDispatch: PendingDispatch?
 
     public init(
         id: String = ScheduledTask.makeID(), name: String, prompt: String, rule: ScheduleRule,
@@ -206,6 +210,27 @@ public struct ScheduledTask: Hashable, Sendable, Codable, Identifiable {
     public var summary: String { rule.summary(timeZone: timeZone) }
 }
 
+/// An occurrence a timed run claimed, saved with the claim (`ScheduledTask.pendingDispatch`, V04).
+public struct PendingDispatch: Hashable, Sendable, Codable {
+    /// The run's ID: the recorded run carries it, so a launch can tell whether the outcome was recorded.
+    public var runID: String
+    public var due: Date
+    public var started: Date
+    public var trigger: ScheduleRun.Trigger
+    public var missed: Int
+    /// A skipped catch-up (its reason): nothing is sent for it.
+    public var skipped: String?
+
+    public init(runID: String, due: Date, started: Date, trigger: ScheduleRun.Trigger, missed: Int, skipped: String? = nil) {
+        self.runID = runID
+        self.due = due
+        self.started = started
+        self.trigger = trigger
+        self.missed = missed
+        self.skipped = skipped
+    }
+}
+
 /// One run (or a skipped one) of a task. History is bounded (`historyLimit` per task).
 public struct ScheduleRun: Hashable, Sendable, Codable, Identifiable {
     public enum Trigger: String, Hashable, Sendable, Codable {
@@ -236,7 +261,7 @@ public struct ScheduleRun: Hashable, Sendable, Codable, Identifiable {
     public var missed: Int
 
     public init(scheduleID: String, started: Date, due: Date, trigger: Trigger, outcome: Outcome, missed: Int = 0) {
-        id = "bsrun_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
+        id = Self.makeID()
         self.scheduleID = scheduleID
         self.started = started
         self.due = due
@@ -244,6 +269,8 @@ public struct ScheduleRun: Hashable, Sendable, Codable, Identifiable {
         self.outcome = outcome
         self.missed = missed
     }
+
+    public static func makeID() -> String { "bsrun_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased() }
 
     public var sessionID: SessionID? { if case .started(let id) = outcome { id } else { nil } }
 

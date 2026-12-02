@@ -343,11 +343,10 @@ public final class Engine {
         await git.loadGlobalPreferences()
         subscribeRoot()
         if let snapshot = try? await core.loadCache() { applyLaunchSnapshot(snapshot) }
-        // Clone staging folders left beside a project by a crash mid-clone (exact name pattern only).
-        let projectDirectories = root.projects.map(\.directory)
-        tasks.set("clone-staging-cleanup", Task { [weak self] in
-            _ = await self?.gitProjects.removeLeftoverStaging(projectDirectories: projectDirectories)
-        })
+        // Clones an earlier launch did not finish: their recorded, provably owned staging folders are removed and they
+        // count as failed (V01, A13). Sends to those folders wait for this.
+        let cloneLedger = gitProjects.beginLoading()
+        tasks.set("clone-staging-cleanup", Task { _ = await cloneLedger.value })
         // The helper's configuration exists before the server (and its shell) starts.
         await environments.writeConfigNow()
         // The plugin reads the trust file when each location is set up.

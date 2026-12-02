@@ -156,6 +156,8 @@ actor EngineCore {
         var cacheWritesDropped = 0
         /// Times the app request rows waiting to be written were compacted into a snapshot (A16).
         var appRequestWritesCompacted = 0
+        /// New app requests refused because `openAppRequestLimit` were open (A16).
+        var appRequestsRefused = 0
         var duplicatesDropped = 0
         /// Events fully reduced and committed (after `events`, which counts receipt).
         var eventsApplied = 0
@@ -698,6 +700,11 @@ actor EngineCore {
         guard status != storage else { return }
         storage = status
         bus.publish([.storage(status)])
+    }
+
+    /// For tests: drops a session's messages from the in-memory cache (as eviction does once they are written).
+    func evictCachedMessagesForTesting(in sessionID: SessionID) {
+        pipeline.state.messages.removeAll(in: sessionID)
     }
 
     /// For tests: queues writes as a reduction would.
@@ -2445,6 +2452,21 @@ actor EngineCore {
         pipeline.state.messages.messages(where: predicate)
     }
 
+    /// Messages passing `predicate` for a rescan after a dropped change batch (A14), oldest first: the newest `limit`
+    /// in the store whose JSON contains `text` (written first, so nothing pending is missed) and every cached one. A
+    /// message evicted from the cache before the rescan is still found. Bounded by `limit` plus the cache.
+    func rescanMessages(containing text: String, limit: Int, where predicate: @Sendable (Message) -> Bool) async -> [Message] {
+        await flushWrites()
+        var byID: [MessageID: Message] = [:]
+        do {
+            for message in try await store.messages(containing: text, limit: limit) where predicate(message) { byID[message.id] = message }
+        } catch {
+            EngineSignposts.log.error("the rescan could not read stored messages; only cached ones are scanned")
+        }
+        for message in pipeline.state.messages.messages(where: predicate) { byID[message.id] = message }
+        return byID.values.sorted { ($0.created.milliseconds, $0.id.rawValue) < ($1.created.milliseconds, $1.id.rawValue) }
+    }
+
     /// Every session and status (the orchestration graph's seed and its reload after an overflow).
     func allSessions() -> (sessions: [Session], statuses: [SessionAttention]) {
         let sessions = Array(pipeline.state.sessions.values)
@@ -2479,9 +2501,23 @@ actor EngineCore {
 // MARK: - App requests (docs/features/orchestration-extras.md)
 
 extension EngineCore {
+    /// Open app requests at most (A16, rule 5). The open set is otherwise unbounded (agents raise cards, and a
+    /// producer's own cap forgets a subject without closing its card), and a write failure copies every open card into
+    /// the retry batch. Kept below `appRequestWriteLimit`, so a compacted batch is always below the compaction
+    /// threshold again and compaction runs at most once per that many changes, never on each.
+    static let openAppRequestLimit = 128
+
     /// Adds one of BelloCode's own requests (secret, app approval) to the pending set: pinned in the thread, counted in
-    /// "Needs you", persisted like the others (no value is ever in it) and kept across resyncs.
-    func putAppRequest(_ request: AppRequest) {
+    /// "Needs you", persisted like the others (no value is ever in it) and kept across resyncs. A new request past
+    /// `openAppRequestLimit` is refused with a reason the caller passes on (the card is not raised, nothing is
+    /// dropped); replacing an open request by its ID is always accepted.
+    func putAppRequest(_ request: AppRequest) throws {
+        if pipeline.state.pending[request.id] == nil,
+           pipeline.state.pending.values.reduce(0, { $0 + ($1.isAppOwned ? 1 : 0) }) >= Self.openAppRequestLimit
+        {
+            statistics.appRequestsRefused += 1
+            throw ExtrasError("\(Self.openAppRequestLimit) requests are already waiting for the person, so this one was not shown. Nothing was done; end your turn and say what you need.")
+        }
         var reduction = Reduction()
         pipeline.state.putPending(.app(request), into: &reduction)
         commitAppRequestChange(reduction)
