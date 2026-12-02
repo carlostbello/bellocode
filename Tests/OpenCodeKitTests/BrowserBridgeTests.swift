@@ -208,21 +208,54 @@ struct BrowserAttachmentTests {
         await harness.stop()
     }
 
+    /// A local cancel while the command runs: it is stopped and answered `cancelled`.
     @Test func localCancelAnswersCancelled() async throws {
         let harness = try await BridgeHarness.start()
+        let (started, signal) = AsyncStream<Void>.makeStream()
         let attachment = harness.attachment(tabs: [sampleTab]) { _ in
+            signal.yield()
             try? await Task.sleep(for: .seconds(30))
             return .success(BrowserResult(value: "late"))
         }
         try await attachment.start()
-        async let outcome = harness.server.issueBrowserCommand(sessionID: harness.sessionID, action: ["type": "click", "tabID": .string(sampleTab.id), "ref": "e1"])
-        try await eventually(timeout: .seconds(30)) { await !attachment.runningRequestIDs.isEmpty }
+        async let outcome = harness.server.issueBrowserCommand(
+            sessionID: harness.sessionID, action: ["type": "click", "tabID": .string(sampleTab.id), "ref": "e1"], timeout: .seconds(30))
+        // Barrier: the command was retrieved and is being performed.
+        for await _ in started { break }
         await attachment.cancelAll()
         let result = await outcome
         #expect(result.failureCode == "cancelled")
         if case .failure(_, let message) = result { #expect(message.contains("user stopped")) } else {
             Issue.record("expected a failure, got \(result)")
         }
+        await attachment.stop()
+        await harness.stop()
+    }
+
+    /// W6 (the flake under load): a local cancel that lands while the command is still being retrieved used to end the
+    /// retrieval, so nothing answered and the agent waited for the server's timeout. It is answered `cancelled` once
+    /// retrieved, and never performed.
+    @Test func localCancelBeforeRetrievalAnswersCancelled() async throws {
+        let harness = try await BridgeHarness.start()
+        let performed = Locked(false)
+        let attachment = harness.attachment(tabs: [sampleTab]) { _ in
+            performed.withLock { $0 = true }
+            return .success(BrowserResult(value: "ran"))
+        }
+        try await attachment.start()
+        let gate = "browser-command-retrieval"
+        await harness.server.injectHTTPFault(
+            HTTPFault(pathPrefix: "/api/rpc/\(BrowserContract.rpcID)/command", action: .holdRequest(gate: gate)))
+        async let outcome = harness.server.issueBrowserCommand(
+            sessionID: harness.sessionID, action: ["type": "click", "tabID": .string(sampleTab.id), "ref": "e1"], timeout: .seconds(20))
+        // The retrieval has reached the server and is held there.
+        try await eventually(timeout: .seconds(30)) { await harness.server.heldResponseCount(gate: gate) == 1 }
+        await attachment.cancelAll()
+        await harness.server.releaseResponses(gate: gate)
+        let result = await outcome
+        #expect(result.failureCode == "cancelled", "\(result)")
+        #expect(!performed.withLock { $0 }, "a command cancelled before it was retrieved is not performed")
+        #expect(await attachment.runningRequestIDs.isEmpty)
         await attachment.stop()
         await harness.stop()
     }
