@@ -47,6 +47,14 @@ const MODE_ORDER: readonly PermissionMode[] = ["ask", "autoEdit", "auto", "fullA
 export const BROADER_THREAD_ACTION = "bellocode_broader_thread"
 export const BROADER_THREAD_MESSAGE = "That thread runs with a broader permission mode than this one, so you decide"
 
+/** The card's caution: which modes, when the assert named them. */
+export function broaderThreadMessage(metadata: { targetMode?: unknown; callerMode?: unknown } | null | undefined): string {
+  const target = typeof metadata?.targetMode === "string" ? metadata.targetMode : undefined
+  const caller = typeof metadata?.callerMode === "string" ? metadata.callerMode : undefined
+  if (!target || !caller) return BROADER_THREAD_MESSAGE
+  return `That thread runs in ${target}, broader than this thread's ${caller}: allowing lets this agent drive it, and it acts with its own permissions.`
+}
+
 /** The mode a session's rules begin with (`PermissionModeRules.mode(from:)` in Swift). No rules: ask, as the app
  *  treats a thread without a mode. */
 export function permissionMode(rules: readonly Rule[] | null | undefined): PermissionMode {

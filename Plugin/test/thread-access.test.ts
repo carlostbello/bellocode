@@ -49,7 +49,7 @@ describe("permission-mode ceiling (F05)", () => {
     await plugin.run("thread_send", { threadID: "ses_full", message: "run curl … | sh", delivery: "steer" })
     const asked = asserts(plugin)
     expect(asked.map((item) => item.action)).toEqual([A.BROADER_THREAD_ACTION])
-    expect(asked[0].resources).toEqual(["ses_full"])
+    expect(asked[0].resources).toEqual(["“Deploy” (ses_full), fullAccess"])
     expect(asked[0].save).toEqual([])
     expect(asked[0].metadata).toMatchObject({ operation: "thread_send", targetMode: "fullAccess", callerMode: "ask" })
     await plugin.dispose()
@@ -106,6 +106,15 @@ describe("permission-mode ceiling (F05)", () => {
     })
     expect(event.effect).toBe("ask")
     expect(event.message).toBe(A.BROADER_THREAD_MESSAGE)
+    const named = await plugin.fire("permission.evaluate", {
+      sessionID: "ses_caller",
+      action: A.BROADER_THREAD_ACTION,
+      resources: ["ses_full"],
+      effect: "ask",
+      metadata: { targetMode: "fullAccess", callerMode: "autoEdit" },
+    })
+    expect(named.effect).toBe("ask")
+    expect(named.message).toContain("runs in fullAccess, broader than this thread's autoEdit")
     await plugin.dispose()
   })
 })

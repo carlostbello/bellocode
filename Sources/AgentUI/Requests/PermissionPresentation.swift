@@ -118,6 +118,20 @@ public struct PermissionPresentation: Hashable, Sendable {
             title = "Keep repeating the same step"
             targets = resources
             caution = "The agent called the same tool with the same input several times in a row."
+        case "bellocode_other_project":
+            // BelloCode's plugin: an agent reads, lists or drives threads of another project.
+            kind = .other
+            symbolName = "arrow.triangle.branch"
+            title = "Use another project's threads"
+            targets = resources
+            caution = "The agent wants to see or act on threads of another project."
+        case "bellocode_broader_thread":
+            // BelloCode's plugin (F05): an agent sends to or stops a thread that may do more without asking than it may.
+            kind = .other
+            symbolName = "lock.open"
+            title = "Drive a thread with broader permissions"
+            targets = resources
+            caution = request.message ?? "That thread runs with a broader permission mode than this one."
         default:
             kind = .other
             symbolName = "wrench.and.screwdriver"

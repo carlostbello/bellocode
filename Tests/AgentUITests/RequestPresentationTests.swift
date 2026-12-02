@@ -31,6 +31,19 @@ struct PermissionPresentationTests {
         if kind == .other { #expect(presentation.title.hasPrefix("Use “")) }
     }
 
+    /// The plugin's own approvals read as what they are, never "Use “bellocode broader thread”" (F05, F11).
+    @Test func bellocodeThreadApprovalsAreNamed() {
+        let broader = PermissionPresentation(
+            request("bellocode_broader_thread", ["“Deploy” (ses_1), fullAccess"], message: "That thread runs in fullAccess, broader than this thread's ask."),
+            directory: "/p", projectName: "App")
+        #expect(broader.title == "Drive a thread with broader permissions")
+        #expect(broader.caution?.contains("fullAccess") == true)
+        #expect(!broader.allowAlways.isAvailable, "never saved")
+        let other = PermissionPresentation(request("bellocode_other_project", ["/other"], always: ["/other"]), directory: "/p", projectName: "App")
+        #expect(other.title == "Use another project's threads")
+        #expect(other.allowAlways.isAvailable)
+    }
+
     @Test func commandShowsTheCommandAndTheProjectScopeOfAlways() {
         let presentation = PermissionPresentation(
             request("shell", ["npm test"], always: ["npm *"]), directory: "/Users/me/app", projectName: "app")

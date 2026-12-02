@@ -427,7 +427,7 @@ export default {
           await ctx.permission.assert({
             ...invocation(tool),
             action: A.BROADER_THREAD_ACTION,
-            resources: [target.id],
+            resources: [`${target.title ? `“${L.oneLine(target.title, 80)}” ` : ""}(${target.id}), ${targetMode}`],
             save: [],
             metadata: { operation: action, threadID: target.id, title: target.title ?? null, targetMode, callerMode },
           })
@@ -570,10 +570,10 @@ export default {
         }
         const mode = await modeOfSession(event.sessionID)
         const decided = A.autoEffect(mode, effectIn)
-        if (event.action === A.BROADER_THREAD_ACTION && event.effect === "allow") {
+        if (event.action === A.BROADER_THREAD_ACTION) {
           // Whatever the caller's rules or saved grants say, the user decides (F05).
-          event.effect = "ask"
-          event.message = A.BROADER_THREAD_MESSAGE
+          if (event.effect === "allow") event.effect = "ask"
+          event.message = A.broaderThreadMessage(event.metadata)
         } else if (decided.changed) {
           event.effect = decided.effect
           event.message = mode === "unknown" ? A.UNKNOWN_MODE_MESSAGE : A.AUTO_MESSAGE
