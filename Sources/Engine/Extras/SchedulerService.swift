@@ -32,7 +32,8 @@ public protocol ScheduleRunner: AnyObject {
 ///   reschedules the timer can cancel a run half way.
 /// - Each task is read again and decided again (enabled, approved as defined, still due) immediately before it runs.
 /// - A timed occurrence is claimed durably before anything is sent: the advanced schedule (a one-off disabled) is saved
-///   first, and a failed save sends nothing. A failed save afterwards cannot replay it. A run that did not reach
+///   first, and a failed save sends nothing. A failed save afterwards cannot replay it. A manual run (Run Now) is marked
+///   pending the same way, without moving the schedule, and settled by its ID (W16). A run that did not reach
 ///   opencode gives the occurrence back (and reuses the thread it already created when it is retried).
 /// - The timer only wakes for work a pass can do: it parks while dispatch is disarmed and skips running, deferred
 ///   and backed-off tasks until their time.
@@ -420,13 +421,16 @@ public final class SchedulerService {
         reschedule()
     }
 
-    /// Runs a task now ("Run Now"); its schedule is unchanged.
+    /// Runs a task now ("Run Now"); its schedule is unchanged. Like a timed run it is marked pending (with its ID)
+    /// before anything is sent and settled by that ID, so every delivery gets exactly one history entry (W16): an
+    /// earlier run whose record is not saved yet is recorded first, and while it cannot be, or the marker cannot be
+    /// saved, nothing is sent and this throws.
     public func runNow(_ id: String) async throws {
         guard let task = task(id) else { throw ExtrasError("No scheduled task \(id).") }
         guard task.isApprovedAsDefined else { throw ExtrasError("This task waits for your approval.") }
         guard !running.contains(id) else { throw ExtrasError("It is already running.") }
         let now = clock.now()
-        await execute(id, trigger: .manual, due: now, missed: 0)
+        if let refusal = await execute(id, trigger: .manual, due: now, missed: 0) { throw ExtrasError(refusal) }
     }
 
     /// Approves an agent-created task as the card showed it (and, with `always`, lets agents create tasks in its
@@ -489,8 +493,10 @@ public final class SchedulerService {
 
     // MARK: Running
 
-    private func execute(_ id: String, trigger: ScheduleRun.Trigger, due: Date, missed: Int) async {
-        guard var task = task(id), !running.contains(id) else { return }
+    /// Returns why a manual run sent nothing because it could not be recorded (W16); nil otherwise.
+    @discardableResult
+    private func execute(_ id: String, trigger: ScheduleRun.Trigger, due: Date, missed: Int) async -> String? {
+        guard var task = task(id), !running.contains(id) else { return nil }
         // The definition must be exactly the approved one (whatever path changed it).
         guard task.isApprovedAsDefined else {
             await mutating {
@@ -505,7 +511,7 @@ public final class SchedulerService {
             try? await store.recordScheduleRun(run)
             reschedule()
             await needsApproval?(task, nil)
-            return
+            return nil
         }
         running.insert(id)
         defer {
@@ -520,9 +526,23 @@ public final class SchedulerService {
         var claimed: ScheduledTask?
         if trigger != .manual {
             let pending = PendingDispatch(runID: runID, due: due, started: started, trigger: trigger, missed: missed)
-            guard let advanced = await claim(id, due: due, from: started, pending: pending) else { return }
+            guard let advanced = await claim(id, due: due, from: started, pending: pending) else { return nil }
             claimed = advanced
             task = advanced
+        } else {
+            // A manual run is marked the same way, without moving the schedule (W16). An earlier run's record still
+            // waiting, or a leftover marker, is settled first; a marker is never overwritten or cleared by another run.
+            let unsaved = "Its run history cannot be saved right now, so nothing was sent (a run is never delivered without its record). Try again in a moment."
+            if let run = unrecorded[id] {
+                await finish(id, run: run)
+                guard unrecorded[id] == nil else { return unsaved }
+            }
+            if self.task(id)?.pendingDispatch != nil {
+                guard await settleClaim(id, reason: "its outcome could not be recorded; it was not run again, so it cannot run twice") else { return unsaved }
+            }
+            let pending = PendingDispatch(runID: runID, due: due, started: started, trigger: trigger, missed: missed)
+            guard let marked = await mark(id, pending: pending) else { return unsaved }
+            task = marked
         }
         // The ceiling is checked again at each timed run (V08), after the claim and immediately before anything is
         // sent: a destination thread widened since the approval (or a task approved before the check existed) gets
@@ -599,7 +619,7 @@ public final class SchedulerService {
             if let createdThread { deferredThreads[id] = (due, ThreadLaunch(task), createdThread) }
             if await giveBack(id, due: due, claimed: claimed) {
                 deferred.insert(id)
-                return
+                return nil
             }
             // The occurrence could not be given back (storage): it is spent; record why rather than keep it pending.
             deferredUntil[id] = nil
@@ -609,7 +629,7 @@ public final class SchedulerService {
                 outcome: .failed("opencode was unreachable and the retry could not be saved"), missed: missed)
             run.id = runID
             await finish(id, run: run)
-            return
+            return nil
         }
         if trigger != .manual {
             deferred.remove(id)
@@ -621,6 +641,7 @@ public final class SchedulerService {
         run.id = runID
         await finish(task.id, run: run)
         if let refusal { await holdForApproval(id, caution: refusal, refused: due) }
+        return nil
     }
 
     // MARK: Permission ceiling (V08)
@@ -761,6 +782,22 @@ public final class SchedulerService {
         }
     }
 
+    /// Marks a manual run pending (its ID saved on the task) before anything is sent, the schedule unchanged (W16).
+    /// Returns the saved task, or nil: another run's marker is outstanding, or the save failed.
+    private func mark(_ id: String, pending: PendingDispatch) async -> ScheduledTask? {
+        await mutating {
+            guard var task = self.task(id), task.pendingDispatch == nil else { return nil }
+            task.pendingDispatch = pending
+            do {
+                try await persist(task)
+                return task
+            } catch {
+                log.error("manual run \(id, privacy: .public) not started: its marker could not be saved")
+                return nil
+            }
+        }
+    }
+
     /// Undoes `claim` after a run that did not reach opencode, unless the task was changed in between (then the change
     /// wins). Returns false when the occurrence could not be given back.
     private func giveBack(_ id: String, due: Date, claimed: ScheduledTask) async -> Bool {
@@ -781,9 +818,10 @@ public final class SchedulerService {
     }
 
     /// Records a run on the task (a thread that no longer exists disables the task, so it does not fail forever). The
-    /// schedule itself was already moved on by `claim`. The claim of a timed run is cleared only once its history entry
-    /// is saved (R07): otherwise the run is kept and recorded again on a later pass, and until then the task claims no
-    /// further occurrence, so a run is never delivered without its record (and a launch still finds the claim).
+    /// schedule itself was already moved on by `claim`. The claim of a timed run (the marker of a manual one, W16) is
+    /// cleared only once its history entry is saved (R07): otherwise the run is kept and recorded again on a later pass,
+    /// and until then the task claims no further occurrence, so a run is never delivered without its record (and a
+    /// launch still finds the claim).
     /// Everything is settled by the run's own ID (B3): another run recorded meanwhile (Run Now) neither drops the
     /// waiting record nor clears the claim.
     private func finish(_ id: String, run: ScheduleRun) async {
@@ -798,8 +836,9 @@ public final class SchedulerService {
                     log.error("scheduled run \(id, privacy: .public) not recorded; its claim is kept")
                     unrecorded[id] = run
                     deferredUntil[id] = clock.now().addingTimeInterval(deferralRetry)
-                    return
                 }
+                // The task row is left alone, so saving it cannot clear the visible storage error (W16).
+                return
             }
             guard var task = self.task(id) else { return }
             task.lastRun = run

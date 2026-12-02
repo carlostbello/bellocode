@@ -319,7 +319,8 @@ before each timed run: if the thread an agent's task messages has since been giv
 approved, nothing is sent, the run shows as failed with the reason, and the task waits for you on a card (Deny pauses it).
 Settings ▸ Scheduled Tasks (Window ▸ Scheduled Tasks…, ⌃⌘E, or the menu bar item) lists tasks with their next and last
 run: edit, switch off, Run Now, Open Thread, or Delete (with Undo). Tasks run while BelloCode is open, even with no
-window; a run missed while the Mac slept or the app was closed is caught up once if the task allows it. Details:
+window; a run missed while the Mac slept or the app was closed is caught up once if the task allows it. Every run
+that is sent gets a history entry: while run history cannot be saved, Run Now sends nothing and says so. Details:
 [features/orchestration-extras.md](features/orchestration-extras.md).
 
 ## 15. Terminal

@@ -223,7 +223,8 @@ public struct ScheduledTask: Hashable, Sendable, Codable, Identifiable {
     public var summary: String { rule.summary(timeZone: timeZone) }
 }
 
-/// An occurrence a timed run claimed, saved with the claim (`ScheduledTask.pendingDispatch`, V04).
+/// An occurrence a timed run claimed, saved with the claim (`ScheduledTask.pendingDispatch`, V04), or a manual run
+/// marked pending before it is sent (W16).
 public struct PendingDispatch: Hashable, Sendable, Codable {
     /// The run's ID: the recorded run carries it, so a launch can tell whether the outcome was recorded.
     public var runID: String
