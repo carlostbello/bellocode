@@ -2554,10 +2554,14 @@ extension EngineCore {
     /// What a session's rules let it do, read from the server (the projection keeps only the recognised mode, which
     /// cannot tell no rules from custom ones). Falls back to the known mode; nil when neither is available (FV02).
     func permissionBreadth(_ id: SessionID) async -> PermissionBreadth? {
-        if let client = try? await currentClient(), let info = try? await client.session(id.rawValue) {
-            return PermissionBreadth(rules: info.permissions)
-        }
+        if let breadth = await serverPermissionBreadth(id) { return breadth }
         return knownSession(id)?.permissionMode.map(PermissionBreadth.mode)
+    }
+
+    /// What a session's rules let it do, read from the server now; nil when they cannot be read (no cached fallback).
+    func serverPermissionBreadth(_ id: SessionID) async -> PermissionBreadth? {
+        guard let client = try? await currentClient(), let info = try? await client.session(id.rawValue) else { return nil }
+        return PermissionBreadth(rules: info.permissions)
     }
 
     /// Transient text from the session's model and context (`session.generate`); history unchanged.

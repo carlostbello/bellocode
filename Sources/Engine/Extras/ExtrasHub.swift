@@ -92,6 +92,7 @@ public final class ExtrasHub {
         gitLabWork.host = self
         schedules.needsApproval = { [weak self] task, caution in await self?.raiseScheduleCard(task, requestedBy: nil, caution: caution) }
         schedules.permissionBreadth = { [weak self] thread in await self?.core.permissionBreadth(thread) }
+        schedules.serverPermissionBreadth = { [weak self] thread in await self?.core.serverPermissionBreadth(thread) }
         schedules.defaultModel = { [weak self] task in await self?.scheduledRunModel(task) }
     }
 

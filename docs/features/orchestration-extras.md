@@ -34,7 +34,10 @@ live (launch before the server is ready, a reconnect). A run that cannot reach o
 refused, 503) keeps its due occurrence (no record, a one-off stays enabled; `SchedulerService.deferred`) and is retried
 30 s later or on the next arm, sending into the thread it already created if it got that far (F12), but only while the task still asks for the same
 project, agent, model and mode and the thread exists; after such an edit the retry creates a new thread and the old one
-receives nothing (1.0.3 V05); a rejection, timeout
+receives nothing (1.0.3 V05). Before reusing it the retry reads that thread's rules from the server: the task's
+mode reuses it; other rules (changed while opencode was unreachable) or rules that cannot be read get a new thread, as
+a new dispatch; rules broader than an agent task's approved ceiling send nothing, record why and ask for approval again
+(1.0.3 W12, W11 item 3; `SchedulerDispatchTests`); a rejection, timeout
 or unknown delivery is recorded as before. **Dispatch (1.0.3: A02, A06, A09, F02, F03, F07):** ticks are single-flight
 (a wake, arm or launch tick during a pass joins it and asks for one more pass); each pass runs in its own task, so a
 reschedule never cancels a run, and tasks due at the same minute all run in that pass as on time. Each task is re-read

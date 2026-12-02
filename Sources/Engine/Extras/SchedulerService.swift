@@ -69,6 +69,9 @@ public final class SchedulerService {
     /// What a thread's rules let it do (`EngineCore.permissionBreadth`), for the permission ceiling of agent-created
     /// tasks (V08). nil (tests without a server): no ceiling is recorded or checked.
     @ObservationIgnored var permissionBreadth: (@MainActor (SessionID) async -> PermissionBreadth?)?
+    /// A thread's rules read from the server now, nil when they cannot be read (`EngineCore.serverPermissionBreadth`):
+    /// a deferred retry checks the thread it created with it before sending there (W11). Unset: `permissionBreadth`.
+    @ObservationIgnored var serverPermissionBreadth: (@MainActor (SessionID) async -> PermissionBreadth?)?
     /// The model of a new-thread run whose task names none (Settings ▸ Models ▸ Delegated threads and scheduled tasks;
     /// nil: opencode's default, or the agent's own model).
     @ObservationIgnored public var defaultModel: (@MainActor (ScheduledTask) async -> ModelSelection?)?
@@ -467,7 +470,19 @@ public final class SchedulerService {
         // The ceiling is checked again at each timed run (V08), after the claim and immediately before anything is
         // sent: a destination thread widened since the approval (or a task approved before the check existed) gets
         // nothing. The person's Run Now is theirs to make; an agent's Run Now was checked by the hub.
-        let refusal = trigger == .manual ? nil : await ceilingRefusal(task)
+        var refusal = trigger == .manual ? nil : await ceilingRefusal(task)
+        // A retry of an occurrence whose thread was created before opencode became unreachable sends there (F12), only
+        // to a thread made for this task as it is now (V05) and still running with the task's mode on the server (W11).
+        var reusable: SessionID?
+        if refusal == nil, trigger != .manual, case .newThread = task.destination, let runner, let reuse = deferredThreads[id],
+            reuse.due == due, reuse.launch == ThreadLaunch(task), runner.threadExists(reuse.thread)
+        {
+            switch await reuseDecision(task, thread: reuse.thread) {
+            case .reuse: reusable = reuse.thread
+            case .createAnew: break
+            case .refuse(let reason): refusal = reason
+            }
+        }
         let outcome: ScheduleRun.Outcome
         var unreachable = refusal == nil && runner == nil
         var createdThread: SessionID?
@@ -478,13 +493,10 @@ public final class SchedulerService {
             do {
                 switch task.destination {
                 case .newThread:
-                    // A retry of an occurrence whose thread was created before opencode became unreachable sends there (F12).
-                    // Only a thread made for this task as it is now: an edit since (project, agent, model, mode)
-                    // gets a new thread, and the stale one receives nothing (V05).
+                    // The thread a deferred retry may reuse (above); otherwise a new one, and a stale one receives nothing.
                     let thread: SessionID
-                    let launch = ThreadLaunch(task)
-                    if trigger != .manual, let reuse = deferredThreads[id], reuse.due == due, reuse.launch == launch, runner.threadExists(reuse.thread) {
-                        thread = reuse.thread
+                    if let reusable {
+                        thread = reusable
                     } else {
                         let title = "\(task.name) · \(Self.runTitle(started, timeZone: task.timeZone))"
                         var model = task.model
@@ -563,29 +575,49 @@ public final class SchedulerService {
         return PermissionCeiling.order[max(creatorRank, runRank)]
     }
 
-    /// Why a timed run of an agent-created task may not be sent: it is now broader than its approved ceiling (a task
-    /// approved before the ceiling was recorded uses its creator's current mode, failing closed when that is unknown).
-    /// nil: it may run. A destination thread that no longer exists is left to the run's own check.
-    private func ceilingRefusal(_ task: ScheduledTask) async -> String? {
+    /// The ceiling a timed run of an agent-created task is held to: the one approved for it, or (a task approved before
+    /// the ceiling was recorded) its creator's current mode, failing closed when that is unknown. nil: no ceiling (the
+    /// person's own task, or no server).
+    private func ceiling(_ task: ScheduledTask) async -> (rank: Int, text: String)? {
         guard let creator = task.createdBy, let permissionBreadth else { return nil }
+        if let ceiling = task.approvedCeiling { return (PermissionCeiling.rank(ceiling), "the \(ceiling.rawValue) approved for it") }
+        let own = await permissionBreadth(creator)
+        return (PermissionCeiling.callerRank(own), "the thread that created it (\(own?.label ?? "unknown"))")
+    }
+
+    /// Why a timed run of an agent-created task may not be sent: it is now broader than its approved ceiling. nil: it
+    /// may run. A destination thread that no longer exists is left to the run's own check.
+    private func ceilingRefusal(_ task: ScheduledTask) async -> String? {
+        guard task.createdBy != nil, permissionBreadth != nil else { return nil }
         if case .thread(let thread) = task.destination, runner?.threadExists(thread) == false { return nil }
         let run = await runBreadth(task)
-        let ceilingRank: Int
-        let ceilingText: String
-        if let ceiling = task.approvedCeiling {
-            ceilingRank = PermissionCeiling.rank(ceiling)
-            ceilingText = "the \(ceiling.rawValue) approved for it"
-        } else {
-            let own = await permissionBreadth(creator)
-            ceilingRank = PermissionCeiling.callerRank(own)
-            ceilingText = "the thread that created it (\(own?.label ?? "unknown"))"
-        }
-        guard PermissionCeiling.targetRank(run) > ceilingRank else { return nil }
+        guard let limit = await ceiling(task), PermissionCeiling.targetRank(run) > limit.rank else { return nil }
         let subject = switch task.destination {
         case .newThread: "its new thread would run with \(run?.label ?? "unknown permissions")"
         case .thread(let thread): "its destination thread \(thread.rawValue) now runs with \(run?.label ?? "unknown permissions")"
         }
-        return "not sent: \(subject), broader than \(ceilingText); it waits for your approval"
+        return "not sent: \(subject), broader than \(limit.text); it waits for your approval"
+    }
+
+    enum ReuseDecision: Equatable {
+        case reuse
+        case createAnew
+        case refuse(String)
+    }
+
+    /// W11: whether a deferred retry may send into the thread it created for this occurrence, by that thread's rules read
+    /// from the server now (anything may have changed them while opencode was unreachable). The task's mode: reuse it.
+    /// Rules broader than the approved ceiling (an agent's task): refused, and the task asks for approval again, as for a
+    /// destination thread widened after its approval (V08). Other rules, or rules that cannot be read: a new thread, as
+    /// for a new dispatch; the old one receives nothing.
+    private func reuseDecision(_ task: ScheduledTask, thread: SessionID) async -> ReuseDecision {
+        guard let read = serverPermissionBreadth ?? permissionBreadth else { return .reuse }
+        guard let actual = await read(thread) else { return .createAnew }
+        if let limit = await ceiling(task), PermissionCeiling.targetRank(actual) > limit.rank {
+            return .refuse(
+                "not sent: the thread it created for this run, \(thread.rawValue), now runs with \(actual.label), broader than \(limit.text); it waits for your approval")
+        }
+        return actual == PermissionBreadth(created: task.permissionMode) ? .reuse : .createAnew
     }
 
     /// A timed run was refused by the ceiling: the task waits for the person's approval (a card, as at creation).
