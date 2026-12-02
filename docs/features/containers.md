@@ -238,6 +238,20 @@ inside a project-container project is no workspace root there, and the other pro
 win. Any path inside a conflicted root is refused unless a workspace root deeper than it contains the path (a project
 opened inside that folder keeps it), in every execution mode (1.0.3 B2).
 
+**The helper decides with the app's function (1.0.3 W16).** Matching workspace roots by length could still disagree
+with the app: a symlinked worktree folder let the physical path match the outer project's root while the configured
+spelling was refused, and a shared-workspace project nested in a project-container project ran in the outer project's
+container (and home volume), since the shared workspace's roots are the code roots, not the project's folder. The app
+now writes every project into the helper's configuration (`ExecHelperConfig.projects`: its folder and worktree roots,
+exactly the roots its own ownership uses, and the index of the workspace its commands run in), and both sides decide
+with one function in ContainerKit (`LocationOwnership.claim` + `owner`), comparing every root and the location
+canonically (`LocationOwnership.canonical`: `realpath` of the longest existing prefix, so `/var` and `/private/var`,
+or a symlinked folder and its target, are one folder). The helper runs a command in the owning project's workspace, at
+the directory as mounted there (`Workspace.mounted`); a directory the app would refuse is refused (exit 126, "more than
+one project"); a directory no project claims runs only in the shared workspace, inside its roots. A configuration
+without `projects` (an earlier version's) is matched by roots as before, now refusing an ambiguity found for either the
+given or the physical spelling (`ExecHelperConfig.decide`).
+
 **Worktree mounts.** A project's container mounts its own worktree folder whole: `~/.bellocode/worktrees/<name>-<hash>`,
 or with a custom worktree parent `<parent>/<name>-<hash>` (1.0.3 W10: never the parent itself, which several projects
 may share). Worktrees earlier versions made beside other projects' (directly in a custom parent, or in the old shared

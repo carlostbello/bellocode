@@ -4,7 +4,7 @@ import Foundation
 /// project's environment changes; read on every command, so a fix (Rancher started, image chosen) applies to the next
 /// command without restarting anything. Holds no secrets (non-secret environment values only).
 public struct ExecHelperConfig: Codable, Sendable, Equatable {
-    public static let currentVersion = 4
+    public static let currentVersion = 5
 
     /// Why commands in a workspace cannot run now, and the fix the user sees in the app.
     public struct Blocked: Codable, Sendable, Equatable {
@@ -91,6 +91,32 @@ public struct ExecHelperConfig: Codable, Sendable, Equatable {
         public func contains(_ path: String) -> Bool {
             roots.contains { path == $0 || path.hasPrefix($0.hasSuffix("/") ? $0 : $0 + "/") }
         }
+
+        /// `path` as it is mounted in the container: itself when a root contains it as spelled, otherwise translated
+        /// from its canonical form to the spelling of the deepest root containing it canonically. nil: no root does.
+        public func mounted(_ path: String) -> String? {
+            if contains(path) { return path }
+            let real = LocationOwnership.canonical(path)
+            let inside = roots.compactMap { root -> (String, String)? in
+                let canonical = LocationOwnership.canonical(root)
+                return real == canonical || real.hasPrefix(canonical == "/" ? "/" : canonical + "/") ? (root, canonical) : nil
+            }.max { $0.1.count < $1.1.count }
+            return inside.map { $0.0 + real.dropFirst($0.1.count) }
+        }
+    }
+
+    /// A project the app knows, with the roots that claim locations for it (its folder first, then its worktree
+    /// folders, as the app's ownership uses them) and the index in `workspaces` of the workspace its commands run in
+    /// (1.0.3 W16).
+    public struct OwnedProject: Codable, Sendable, Equatable {
+        public var directory: String
+        public var roots: [String]
+        public var workspace: Int
+        public init(directory: String, roots: [String], workspace: Int) {
+            self.directory = directory
+            self.roots = roots
+            self.workspace = workspace
+        }
     }
 
     public var version: Int
@@ -112,6 +138,10 @@ public struct ExecHelperConfig: Codable, Sendable, Equatable {
     /// location whose deepest root is one of these (both projects claim it), so the helper refuses it too: the two never
     /// pick different projects for one folder.
     public var conflictedRoots: [String]?
+    /// Every project the app knows (1.0.3 W16). When present, the helper decides which project owns a directory with
+    /// `LocationOwnership`, exactly as the app does, and runs the command in that project's workspace; a directory the
+    /// app would refuse is refused. Only a directory no project claims falls back to the shared workspace's roots.
+    public var projects: [OwnedProject]?
 
     public init(socket: String, workspaces: [Workspace], runtimeBlocked: Blocked? = nil, epoch: String? = nil, generation: Int? = nil,
                 mcpServers: [ImageMCPSpec]? = nil, mcpLogDirectory: String? = nil) {
@@ -125,7 +155,7 @@ public struct ExecHelperConfig: Codable, Sendable, Equatable {
         self.mcpLogDirectory = mcpLogDirectory
     }
 
-    enum CodingKeys: String, CodingKey { case version, socket, workspaces, runtimeBlocked, epoch, generation, mcpServers, mcpLogDirectory, trustedRoots, conflictedRoots }
+    enum CodingKeys: String, CodingKey { case version, socket, workspaces, runtimeBlocked, epoch, generation, mcpServers, mcpLogDirectory, trustedRoots, conflictedRoots, projects }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -139,6 +169,7 @@ public struct ExecHelperConfig: Codable, Sendable, Equatable {
         mcpServers = try c.decodeIfPresent([ImageMCPSpec].self, forKey: .mcpServers)
         mcpLogDirectory = try c.decodeIfPresent(String.self, forKey: .mcpLogDirectory)
         conflictedRoots = try c.decodeIfPresent([String].self, forKey: .conflictedRoots)
+        projects = try c.decodeIfPresent([OwnedProject].self, forKey: .projects)
     }
 
     /// What the app requires of the installed configuration (S4 in docs/reviews/deep-review-1.md): written *before*
@@ -184,37 +215,64 @@ public struct ExecHelperConfig: Codable, Sendable, Equatable {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
-    /// The workspace for a working directory: the one with the longest matching root. nil when none matches, or when
-    /// two workspaces match equally deep (two projects claiming the same folder, 1.0.3 W10): a command never runs in
-    /// a container picked by chance.
+    /// The workspace for a working directory, or nil: no workspace, or one the app would refuse (`decide`).
     public func workspace(for directory: String) -> Workspace? {
-        if case .one(let workspace, _) = match((directory as NSString).standardizingPath, resolvingRoots: false) { workspace } else { nil }
+        if case .run(let workspace, _) = decide(directory: directory) { workspace } else { nil }
     }
 
-    /// The workspace for a working directory and that directory as it is mounted in the container. The process's
-    /// current directory is a resolved path (`/private/var/…`, `/private/tmp/…`) while roots are kept as the user
-    /// opened them (`/var/…`): when the plain lookup finds nothing, each root's resolved form is matched and the
-    /// directory is translated back to the mounted spelling. An ambiguous match (two workspaces equally deep) is
-    /// refused (nil).
+    /// The workspace for a working directory and that directory as it is mounted in the container (the process's
+    /// current directory is a resolved path, `/private/var/…`, while roots are kept as the user opened them). nil
+    /// when nothing may run there (`decide`).
     public func resolve(directory: String) -> (workspace: Workspace, directory: String)? {
-        let path = (directory as NSString).standardizingPath
-        switch match(path, resolvingRoots: false) {
-        case .one(let workspace, _): return (workspace, path)
-        case .ambiguous: return nil
-        case .none: break
-        }
-        let resolved = (path as NSString).resolvingSymlinksInPath
-        guard case .one(let workspace, let root) = match(resolved, resolvingRoots: true) else { return nil }
-        let real = (root as NSString).resolvingSymlinksInPath
-        return (workspace, root + resolved.dropFirst(real.count))
+        if case .run(let workspace, let mounted) = decide(directory: directory) { (workspace, mounted) } else { nil }
     }
 
-    /// Two workspaces claim `directory` equally deep (the helper says so instead of "not in a project").
+    /// Nothing may run in `directory` because more than one project claims it (the helper says so instead of "not in
+    /// a project").
     public func isAmbiguous(directory: String) -> Bool {
+        if case .ambiguous = decide(directory: directory) { true } else { false }
+    }
+
+    /// Where a command in a directory runs.
+    public enum Decision: Equatable {
+        /// In this workspace, at the directory as it is mounted there.
+        case run(Workspace, directory: String)
+        /// More than one project claims it: refused.
+        case ambiguous
+        /// No project or workspace claims it: refused.
+        case none
+    }
+
+    /// The one decision for a directory. With `projects` (1.0.3 W16): the project `LocationOwnership` gives it, as the
+    /// app decides from the same roots (canonically, so every spelling of a folder gets one answer), runs it in that
+    /// project's workspace; a claimed directory no single project owns is refused; a directory no project claims runs
+    /// only in the shared workspace, inside its roots. Without `projects` (a configuration from an earlier version):
+    /// the longest workspace root, refusing any ambiguity found for the given or the resolved spelling.
+    public func decide(directory: String) -> Decision {
         let path = (directory as NSString).standardizingPath
-        if case .ambiguous = match(path, resolvingRoots: false) { return true }
-        if case .ambiguous = match((path as NSString).resolvingSymlinksInPath, resolvingRoots: true) { return true }
-        return false
+        guard let projects else { return legacyDecision(path) }
+        let owned = projects.map { LocationOwnership.Project(directory: $0.directory, roots: $0.roots) }
+        if let claim = LocationOwnership.claim(path, projects: owned) {
+            guard let owner = LocationOwnership.owner(claim), let project = projects.first(where: { $0.directory == owner }),
+                  workspaces.indices.contains(project.workspace)
+            else { return .ambiguous }
+            let workspace = workspaces[project.workspace]
+            return workspace.mounted(path).map { .run(workspace, directory: $0) } ?? .none
+        }
+        let shared = workspaces.filter { $0.mode == .sharedWorkspace }
+        guard shared.count == 1, let mounted = shared[0].mounted(path) else { return .none }
+        return .run(shared[0], directory: mounted)
+    }
+
+    private func legacyDecision(_ path: String) -> Decision {
+        let resolved = (path as NSString).resolvingSymlinksInPath
+        let plain = match(path, resolvingRoots: false), physical = match(resolved, resolvingRoots: true)
+        if case .ambiguous = plain { return .ambiguous }
+        if case .ambiguous = physical { return .ambiguous }
+        if case .one(let workspace, _) = plain { return .run(workspace, directory: path) }
+        guard case .one(let workspace, let root) = physical else { return .none }
+        let real = (root as NSString).resolvingSymlinksInPath
+        return .run(workspace, directory: root + resolved.dropFirst(real.count))
     }
 
     private enum Match {

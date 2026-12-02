@@ -527,7 +527,9 @@ struct SchedulerDispatchTests {
 
         try await service.runNow(task.id)
         #expect(runner.names.count == 2)
-        #expect(service.task(task.id)?.pendingDispatch == claim, "a manual run leaves the outstanding claim alone")
+        // W16: Run Now records the waiting timed run (by its own ID) before its own run, and settles only its own marker.
+        #expect(try await store.scheduleRuns(task.id).contains { $0.id == claim.runID }, "the timed run is recorded first")
+        #expect(service.task(task.id)?.pendingDispatch == nil, "both runs are settled")
 
         clock.advance(by: 300)
         await service.tick()
@@ -540,6 +542,74 @@ struct SchedulerDispatchTests {
         #expect(history.filter { $0.trigger == .manual }.count == 1)
         #expect(history.filter { $0.trigger == .scheduled }.count == 2)
         #expect(try await store.schedules().first { $0.id == task.id }?.pendingDispatch == nil, "every claim is settled")
+    }
+
+    /// W16 (Astra's re-check): the history-insert fault stays active through two Run Nows after a timed run whose entry
+    /// failed. Nothing is sent that could not be recorded: both Run Nows are refused while the timed run's record waits.
+    /// A manual run whose own entry fails keeps its marker (its ID), refuses a further Run Now and holds back the next
+    /// occurrence until it is recorded. After recovery and a restart on the same database every delivery has exactly
+    /// one history entry, each manual ID included, and no claim or marker remains.
+    @Test func runNowWhileHistoryCannotBeSavedNeverDeliversWithoutARecord() async throws {
+        let directory = Fixtures.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appending(path: "projection.sqlite")
+        let clock = ManualWallClock(start)
+        let (service, runner, store) = try make(clock, store: try ProjectionStore(location: .file(url)))
+        let task = try await service.create(ScheduledTask(name: "Digest", prompt: "p", rule: .interval(minutes: 5), directory: "/r", created: start))
+        func refuseHistory() async throws {
+            try await store.writer.write { db in
+                try db.execute(sql: "CREATE TRIGGER refuse_run_history BEFORE INSERT ON app_schedule_run BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END")
+            }
+        }
+        func allowHistory() async throws {
+            try await store.writer.write { db in try db.execute(sql: "DROP TRIGGER refuse_run_history") }
+        }
+        try await refuseHistory()
+        clock.advance(by: 300)
+        await service.tick()
+        #expect(runner.names.count == 1)
+        let timed = try #require(service.task(task.id)?.pendingDispatch)
+        for _ in 0..<2 {
+            await #expect(throws: ExtrasError.self) { try await service.runNow(task.id) }
+        }
+        #expect(runner.names.count == 1, "a Run Now that could not be recorded sends nothing")
+        #expect(service.task(task.id)?.pendingDispatch == timed, "the timed run's claim is left alone")
+        #expect(service.lastError != nil, "the storage problem stays visible")
+
+        try await allowHistory()
+        try await service.runNow(task.id)
+        #expect(runner.names.count == 2, "Run Now records the waiting timed run first, then runs")
+        #expect(try await store.scheduleRuns(task.id).contains { $0.id == timed.runID })
+
+        try await refuseHistory()
+        try await service.runNow(task.id)
+        #expect(runner.names.count == 3, "delivered; its record waits")
+        let manual = try #require(service.task(task.id)?.pendingDispatch, "the manual run keeps its marker")
+        #expect(manual.trigger == .manual)
+        await #expect(throws: ExtrasError.self) { try await service.runNow(task.id) }
+        clock.advance(by: 300)
+        await service.tick()
+        #expect(runner.names.count == 3, "no later run is delivered before the manual run is recorded")
+        #expect(try await store.schedules().first { $0.id == task.id }?.pendingDispatch == manual, "the marker is saved")
+
+        try await allowHistory()
+        clock.advance(by: service.deferralRetry)
+        await service.tick()
+        #expect(runner.names.count == 4, "the due occurrence follows once the manual run is recorded")
+        service.shutdown()
+
+        let (relaunched, again, reopened) = try make(clock, store: try ProjectionStore(location: .file(url)))
+        await relaunched.start()
+        clock.advance(by: 300)
+        await relaunched.tick()
+        let history = try await reopened.scheduleRuns(task.id)
+        #expect(runner.names.count + again.names.count == 5)
+        #expect(history.count == runner.names.count + again.names.count, "every delivery has its history entry")
+        #expect(Set(history.map(\.id)).count == history.count, "exactly one entry each")
+        #expect(history.filter { $0.trigger == .manual }.count == 2)
+        #expect(history.first { $0.id == manual.runID }?.succeeded == true, "the manual run is recorded as delivered")
+        #expect(relaunched.task(task.id)?.pendingDispatch == nil, "no claim or marker remains")
+        relaunched.shutdown()
     }
 
     /// The run was recorded but the task's own save was lost before a crash: the launch does not record it again.

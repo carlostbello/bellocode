@@ -211,6 +211,11 @@ Project Environment… (Settings ▸ Environment); the header, context line and 
 | **Project container** | The project needs its own image, services or caches, or has a `.devcontainer/devcontainer.json` (opt in; BelloCode builds it locally, refuses root users and asks before running lifecycle commands). |
 | **Host shell, docker only** | Weaker isolation: one plain `docker …` command per call, run with Rancher Desktop's CLI under a sandbox. No terminals. |
 
+A folder runs in the mode of the project that owns it: the deepest project folder containing it (a project opened
+inside another keeps its own mode), or, in a worktree folder, the project whose repository it checks out. A folder two
+projects claim (one project's worktree folder placed inside another project) runs nowhere until you move it; this
+holds however the folder is spelled, symbolic links included.
+
 Commands inside a container run as your numeric user, never root and never by name; BelloCode verifies the image's
 user before anything starts, and recreates an older workspace once when it does not meet that. Inside the
 workspace, `docker` and `docker compose` work through a filtered endpoint that only lets a project manage its own
@@ -273,8 +278,8 @@ Details: [features/secrets.md](features/secrets.md).
   clean worktrees when a thread is settled or archived, and pull the default branch automatically. A worktree with
   submodules initialized in it is never removed by BelloCode: Git keeps those submodules' repositories inside the
   worktree's own Git folder, so removing it would delete any submodule commits not pushed elsewhere, and Undo could not
-  bring them back. Remove Worktree… says so and names the submodule; save or push its commits, then remove the
-  worktree with Git.
+  bring them back. This holds even when the worktree's folder is missing or was moved. Remove Worktree… says so and
+  names the submodule; save or push its commits, then remove the worktree with Git.
 - **Rewind:** Git ▸ Edit Last Prompt from Here… takes the thread back to before your last prompt so you can edit and
   resend it; reverting the files too is offered only when no other thread works in the same checkout, and has Undo.
 
@@ -319,7 +324,8 @@ before each timed run: if the thread an agent's task messages has since been giv
 approved, nothing is sent, the run shows as failed with the reason, and the task waits for you on a card (Deny pauses it).
 Settings ▸ Scheduled Tasks (Window ▸ Scheduled Tasks…, ⌃⌘E, or the menu bar item) lists tasks with their next and last
 run: edit, switch off, Run Now, Open Thread, or Delete (with Undo). Tasks run while BelloCode is open, even with no
-window; a run missed while the Mac slept or the app was closed is caught up once if the task allows it. Details:
+window; a run missed while the Mac slept or the app was closed is caught up once if the task allows it. Every run
+that is sent gets a history entry: while run history cannot be saved, Run Now sends nothing and says so. Details:
 [features/orchestration-extras.md](features/orchestration-extras.md).
 
 ## 15. Terminal

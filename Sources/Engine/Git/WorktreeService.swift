@@ -127,6 +127,9 @@ public enum WorktreeError: Error, Sendable, Equatable, CustomStringConvertible {
     /// (`.git/worktrees/<name>/modules`). Removing the worktree deletes that folder, and with it any submodule commits
     /// that exist nowhere else, which the hold cannot bring back (B1). Nothing was moved or removed.
     case submoduleRepositories([String])
+    /// The worktree's admin folder (`<common git dir>/worktrees/<id>`), which `git worktree remove` deletes, could not
+    /// be identified, so whether it holds submodule repositories is unknown (B1). Nothing was moved or removed.
+    case adminFolderUnknown(String)
 
     public var description: String { userMessage }
 
@@ -144,6 +147,8 @@ public enum WorktreeError: Error, Sendable, Equatable, CustomStringConvertible {
             "The checkout and its files were restored, but what was staged could not be: git no longer has those versions. The index now matches the branch's last commit."
         case .submoduleRepositories(let names):
             "The worktree has \(names.count == 1 ? "an initialized submodule" : "initialized submodules") (\(names.map { "“\($0)”" }.joined(separator: ", "))) whose repository Git keeps inside the worktree's own Git folder. Removing the worktree would delete \(names.count == 1 ? "that repository" : "those repositories"), including commits that exist nowhere else, and Undo could not bring them back. Nothing was removed. Push or copy the submodule's commits first, then remove the worktree with Git (git worktree remove --force)."
+        case .adminFolderUnknown:
+            "BelloCode could not find which of the repository's Git folders belongs to this worktree, so it cannot tell whether removing it would delete submodule commits. Nothing was removed. Run git worktree repair in the project, or remove the worktree with Git."
         case .setupNeedsContainer:
             "Setup scripts run only in the project's container, and container execution is not available in this build. The script was not run."
         }
@@ -345,15 +350,22 @@ public struct WorktreeService: Sendable {
     /// is refused without `force` (`WorktreeError.filesAtRisk`, nothing touched); with `force` those files are moved
     /// to the Trash first (`RemovedWorktree.heldContents`), so `restore` can put them back. A worktree whose initialized
     /// submodules keep their repositories in its admin folder is always refused, `force` or not
-    /// (`WorktreeError.submoduleRepositories`, nothing touched): `git worktree remove` deletes that folder (B1).
+    /// (`WorktreeError.submoduleRepositories`, nothing touched): `git worktree remove` deletes that folder (B1). That is
+    /// decided from the admin folder, never from the checkout, so a missing or moved checkout is refused the same way;
+    /// when the admin folder cannot be identified, removal is refused (`WorktreeError.adminFolderUnknown`).
     public func remove(directory: String, projectDirectory: String, deleteBranch: Bool, force: Bool) async throws -> RemovedWorktree {
         let project = GitRepository(directory: projectDirectory, runner: runner)
         let known = try await project.worktrees()
         let standardized = (directory as NSString).standardizingPath
-        guard let entry = known.first(where: { ($0.path as NSString).standardizingPath == standardized || realPath($0.path) == realPath(directory) }),
+        let canonical = Self.canonical(directory)
+        guard let entry = known.first(where: {
+            ($0.path as NSString).standardizingPath == standardized || realPath($0.path) == realPath(directory) || Self.canonical($0.path) == canonical
+        }),
               !entry.isMain
         else { throw WorktreeError.notAWorktree(directory) }
-        let submodules = try await submoduleRepositories(of: entry.path, projectDirectory: projectDirectory)
+        let admins = try await adminDirectories(of: entry.path, projectDirectory: projectDirectory)
+        guard !admins.isEmpty else { throw WorktreeError.adminFolderUnknown(entry.path) }
+        let submodules = admins.flatMap(submoduleRepositories(inAdmin:))
         guard submodules.isEmpty else { throw WorktreeError.submoduleRepositories(submodules) }
         var held: URL?
         if FileManager.default.fileExists(atPath: entry.path) {
@@ -394,13 +406,11 @@ public struct WorktreeService: Sendable {
             heldContents: held?.path)
     }
 
-    /// The submodule repositories kept in the worktree's admin folder (`<admin>/modules/<name>`, where `git submodule
-    /// update --init` puts them in a linked worktree), by name; `worktree remove` deletes them with that folder (B1).
-    /// A submodule whose `.git` is a folder inside the checkout is not listed: it moves with the held files. Nested
-    /// submodules live inside their parent's repository, so the top-level name covers them. When the admin folder
-    /// cannot be found, an empty list.
-    func submoduleRepositories(of directory: String, projectDirectory: String) async throws -> [String] {
-        guard let admin = try await adminDirectory(of: directory, projectDirectory: projectDirectory) else { return [] }
+    /// The submodule repositories kept in an admin folder (`<admin>/modules/<name>`, where `git submodule update
+    /// --init` puts them in a linked worktree), by name; `worktree remove` and `worktree prune` delete them with that
+    /// folder (B1). Nested submodules live inside their parent's repository, so the top-level name covers them. Any
+    /// non-empty `modules` folder counts: when no repository is recognised in it, its entries are named.
+    func submoduleRepositories(inAdmin admin: String) -> [String] {
         let modules = URL(filePath: admin, directoryHint: .isDirectory).appending(path: "modules", directoryHint: .isDirectory)
         let fileManager = FileManager.default
         var found: [String] = []
@@ -422,33 +432,61 @@ public struct WorktreeService: Sendable {
                 }
             }
         }
+        if found.isEmpty, let top = try? fileManager.contentsOfDirectory(atPath: modules.path), !top.isEmpty { return top.sorted() }
         return found.sorted()
     }
 
-    /// The worktree's admin folder (`<common git dir>/worktrees/<id>`): asked of the checkout when it exists, otherwise
-    /// found by the `gitdir` file that points back at it.
-    private func adminDirectory(of directory: String, projectDirectory: String) async throws -> String? {
-        if FileManager.default.fileExists(atPath: (directory as NSString).appendingPathComponent(".git")) {
-            let output = try await GitRepository(directory: directory, runner: runner).git(["rev-parse", "--absolute-git-dir"], allowFailure: true)
-            let path = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if output.status == 0, !path.isEmpty { return path }
-        }
+    /// The repository's admin folders (`<common git dir>/worktrees/<id>`), each with the checkout its `gitdir` file
+    /// points back at (resolved the way Git does: a relative path against the admin folder), canonical; nil when the
+    /// file is missing or unreadable.
+    private func adminFolders(projectDirectory: String) async throws -> [(admin: String, checkout: String?)] {
         let common = try await GitRepository(directory: projectDirectory, runner: runner).git(["rev-parse", "--git-common-dir"]).text
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let commonPath = common.hasPrefix("/") ? common : (projectDirectory as NSString).appendingPathComponent(common)
         let worktrees = (commonPath as NSString).appendingPathComponent("worktrees")
-        let link = (directory as NSString).appendingPathComponent(".git")
-        for id in (try? FileManager.default.contentsOfDirectory(atPath: worktrees)) ?? [] {
+        return ((try? FileManager.default.contentsOfDirectory(atPath: worktrees)) ?? []).sorted().map { id in
             let admin = (worktrees as NSString).appendingPathComponent(id)
             guard let data = FileManager.default.contents(atPath: (admin as NSString).appendingPathComponent("gitdir")),
                   let text = String(data: data, encoding: .utf8)
-            else { continue }
+            else { return (admin, nil) }
             let target = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if (target as NSString).standardizingPath == (link as NSString).standardizingPath || realPath(target) == realPath(link) {
-                return admin
-            }
+            guard !target.isEmpty else { return (admin, nil) }
+            let link = target.hasPrefix("/") ? target : (admin as NSString).appendingPathComponent(target)
+            return (admin, Self.canonical((link as NSString).deletingLastPathComponent))
         }
-        return nil
+    }
+
+    /// The admin folders of the worktree at `directory` (normally one): those whose `gitdir` points back at it. Found
+    /// from the admin side only, so the checkout's own state (missing, moved, relative links) does not matter (B1).
+    func adminDirectories(of directory: String, projectDirectory: String) async throws -> [String] {
+        let checkout = Self.canonical(directory)
+        return try await adminFolders(projectDirectory: projectDirectory).filter { $0.checkout == checkout }.map(\.admin)
+    }
+
+    /// `git worktree prune`, unless any admin folder holds submodule repositories: prune deletes the admin folder of a
+    /// worktree whose checkout is missing, and with it those repositories (B1). Skipping it only leaves stale entries.
+    private func pruneKeepingSubmoduleRepositories(_ project: GitRepository, projectDirectory: String) async throws {
+        let folders = try await adminFolders(projectDirectory: projectDirectory)
+        guard !folders.contains(where: { !submoduleRepositories(inAdmin: $0.admin).isEmpty }) else { return }
+        _ = try await project.git(["worktree", "prune"], allowFailure: true)
+    }
+
+    /// `path` with every symbolic link in its longest existing prefix resolved (`realpath`: `/var` → `/private/var`) and
+    /// the rest appended, so a missing checkout compares equal however it is spelled.
+    static func canonical(_ path: String) -> String {
+        var existing = (path as NSString).standardizingPath
+        var rest: [String] = []
+        while !FileManager.default.fileExists(atPath: existing), existing != "/" {
+            rest.insert((existing as NSString).lastPathComponent, at: 0)
+            existing = (existing as NSString).deletingLastPathComponent
+        }
+        var resolved = existing
+        if let real = realpath(existing, nil) {
+            resolved = String(cString: real)
+            free(real)
+        }
+        for component in rest { resolved = (resolved as NSString).appendingPathComponent(component) }
+        return resolved
     }
 
     /// Moves everything in the worktree except its `.git` link into a sibling folder (a rename on the same volume),
@@ -602,7 +640,7 @@ public struct WorktreeService: Sendable {
         if removed.branchDeleted, let branch = removed.branch {
             _ = try await project.git(["branch", branch, removed.head])
         }
-        _ = try await project.git(["worktree", "prune"], allowFailure: true)
+        try await pruneKeepingSubmoduleRepositories(project, projectDirectory: removed.projectDirectory)
         let held = removed.heldContents.map { URL(filePath: $0, directoryHint: .isDirectory) }
         let heldExists = held.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
         var arguments = ["worktree", "add", "--quiet"]
