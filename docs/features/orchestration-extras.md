@@ -71,7 +71,9 @@ broader of its creator's mode and the run's breadth then. Each timed or catch-up
 before anything is sent, reads the run's breadth again (the destination thread's rules from the server; for a new
 thread, the task's mode); when it is broader than the ceiling nothing is sent, the run is recorded as failed with the
 reason, the task goes back to pending and a card "Approve a scheduled task again" with the caution is raised (no
-"Always"; Deny pauses the task). Approving records the new breadth. A task approved before 1.0.3 has no recorded
+"Always"; Deny pauses the task). Approving records the new breadth. A one-off's claim turns it off, so its refused
+occurrence is kept on the task (`refusedOccurrence`): approving runs it once at the next pass, Deny drops it (1.0.3 W12,
+R04). A task approved before 1.0.3 has no recorded
 ceiling and is checked against its creator's current mode (unknown counts as Ask). The person's own tasks and the
 person's Run Now have no ceiling. **Approval binding (M6-B, review C2):** a task stores the definition the user
 approved (name, prompt, rule, time zone, project, destination, agent, model, permission mode, catch-up) and runs (timer,

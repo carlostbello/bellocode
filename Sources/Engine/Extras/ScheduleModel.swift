@@ -157,6 +157,9 @@ public struct ScheduledTask: Hashable, Sendable, Codable, Identifiable {
     /// breadth then. Each timed run checks the run's breadth again against it. nil: approved before 1.0.3's check (the
     /// creator's current mode stands in) or created by the person (no ceiling).
     public var approvedCeiling: PermissionMode?
+    /// A one-off's occurrence the ceiling refused (V08, R04): its claim turned the task off, so it is kept for the
+    /// person's decision. Approving the task again runs it once; declining drops it. nil otherwise.
+    public var refusedOccurrence: Date?
 
     public init(
         id: String = ScheduledTask.makeID(), name: String, prompt: String, rule: ScheduleRule,

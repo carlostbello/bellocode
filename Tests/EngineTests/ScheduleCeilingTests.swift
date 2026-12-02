@@ -129,6 +129,45 @@ struct ScheduleCeilingTests {
         service.shutdown()
     }
 
+    /// R04: the ceiling refused a one-off's only occurrence, whose claim had turned the task off. Approving it again runs
+    /// that occurrence once; declining instead drops it and the task stays off.
+    @Test func approvingARefusedOneOffAgainRunsIt() async throws {
+        for approves in [true, false] {
+            let breadths = Breadths()
+            breadths.values = [creator: .mode(.auto), destination: .mode(.autoEdit)]
+            let (service, clock, runner, _, cautions) = try make(breadths)
+            runner.existing.insert(destination)
+            await service.start()
+            let created = try await service.create(
+                ScheduledTask(
+                    name: "Once", prompt: "p", rule: .once(start.addingTimeInterval(600)), directory: "/repo",
+                    destination: .thread(destination), approval: .pending, createdBy: creator, created: start))
+            try await service.approve(created.id, digest: created.definition.digest, always: false)
+            breadths.values[destination] = .mode(.fullAccess)
+            clock.advance(by: 600)
+            await service.tick()
+            #expect(runner.sent.isEmpty, "refused")
+            #expect(cautions().count == 1)
+            let refused = try #require(service.task(created.id))
+            #expect(refused.approval == .pending && refused.refusedOccurrence == start.addingTimeInterval(600))
+            if approves {
+                try await service.approve(created.id, digest: refused.definition.digest, always: false)
+                #expect(service.task(created.id)?.isActive == true, "approved and on again")
+                await service.tick()
+                #expect(runner.sent.count == 1, "approving runs the refused occurrence")
+                #expect(service.task(created.id)?.isActive == false, "a one-off: spent once it ran")
+                #expect(service.task(created.id)?.refusedOccurrence == nil)
+            } else {
+                _ = try await service.revertToApproved(created.id)
+                await service.tick()
+                #expect(runner.sent.isEmpty, "declined: nothing runs")
+                #expect(service.task(created.id)?.refusedOccurrence == nil)
+                #expect(service.task(created.id)?.isActive == false)
+            }
+            service.shutdown()
+        }
+    }
+
     /// The ceiling recorded at approval survives a relaunch (it is part of the saved task).
     @Test func theApprovedCeilingIsSaved() async throws {
         let breadths = Breadths()

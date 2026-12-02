@@ -322,6 +322,7 @@ public final class SchedulerService {
         task.approval = old.approval
         task.pendingDispatch = old.pendingDispatch
         task.approvedCeiling = old.approvedCeiling
+        task.refusedOccurrence = old.refusedOccurrence
         if consent {
             if task.approval == .approved {
                 task.approved = task.definition
@@ -396,6 +397,12 @@ public final class SchedulerService {
             task.approved = task.definition
             // The person approves the run as broad as it is now (V08): a later widening asks again.
             task.approvedCeiling = await currentCeiling(task)
+            // R04: a one-off whose only occurrence the ceiling refused runs it now that the person said yes.
+            if task.refusedOccurrence != nil {
+                task.refusedOccurrence = nil
+                task.enabled = true
+                task.nextRun = clock.now()
+            }
             if always { try await setProjectGrant(task.directory, true) }
             try await persist(task)
         }
@@ -411,6 +418,7 @@ public final class SchedulerService {
             guard var task = task(id), let approved = task.approved else { return nil }
             let ruleChanged = approved.rule != task.rule || approved.timeZoneID != task.timeZoneID
             if task.definition == approved { task.enabled = false }
+            task.refusedOccurrence = nil
             task.definition = approved
             task.approval = .approved
             if ruleChanged {
@@ -551,7 +559,7 @@ public final class SchedulerService {
         var run = ScheduleRun(scheduleID: task.id, started: started, due: due, trigger: trigger, outcome: outcome, missed: missed)
         run.id = runID
         await finish(task.id, run: run)
-        if let refusal { await holdForApproval(id, caution: refusal) }
+        if let refusal { await holdForApproval(id, caution: refusal, refused: due) }
     }
 
     // MARK: Permission ceiling (V08)
@@ -620,11 +628,13 @@ public final class SchedulerService {
         return actual == PermissionBreadth(created: task.permissionMode) ? .reuse : .createAnew
     }
 
-    /// A timed run was refused by the ceiling: the task waits for the person's approval (a card, as at creation).
-    private func holdForApproval(_ id: String, caution: String) async {
+    /// A timed run was refused by the ceiling: the task waits for the person's approval (a card, as at creation). A
+    /// one-off whose claim turned it off keeps the refused occurrence, so approving it runs it (R04).
+    private func holdForApproval(_ id: String, caution: String, refused due: Date) async {
         let held: ScheduledTask? = await mutating {
             guard var task = self.task(id) else { return nil }
             task.approval = .pending
+            if !task.enabled, task.nextRun == nil { task.refusedOccurrence = due }
             try? await persist(task)
             return task
         }
