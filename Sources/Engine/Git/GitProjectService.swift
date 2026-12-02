@@ -1,6 +1,7 @@
 import BelloCore
 import Foundation
 import Observation
+import os
 
 /// One background clone (T3 Code: "the project opens right away while the clone runs in the background: you can write
 /// your first prompt, and sending waits until the files are in place").
@@ -24,10 +25,11 @@ public final class GitCloneJob: Identifiable {
     @ObservationIgnored var task: Task<Void, Never>?
     @ObservationIgnored private var waiters: [CheckedContinuation<Void, Never>] = []
 
-    init(url: String, destination: String, name: String) {
+    init(url: String, destination: String, name: String, state: State = .cloning) {
         self.url = url
         self.destination = destination
         self.name = name
+        self.state = state
     }
 
     public var isFinished: Bool { state == .finished }
@@ -57,8 +59,20 @@ public final class GitProjectService {
     @ObservationIgnored let git: GitService
     @ObservationIgnored let provider: @MainActor () -> GitLabProvider?
     @ObservationIgnored let addProject: @MainActor (String) async -> Void
-    /// Staging folders of clones running in this process: never removed as leftovers.
-    @ObservationIgnored private var activeStaging: Set<String> = []
+    /// Every clone that has not finished, by standardized destination (V01, V02, A13): the durable authority for
+    /// "this folder is not the project yet" and for which staging folder the app created. Kept in the store
+    /// (`git.unfinishedClones`) so it survives relaunch, Retry and the 16-job display cap. A finished clone removes
+    /// its record; a failed or cancelled one keeps it (with the reason) until a retry finishes.
+    @ObservationIgnored private(set) var unfinished: [String: CloneRecord] = [:]
+    /// Identifies this process's clones in the ledger: a record of another owner was left by an earlier launch (one
+    /// engine owns a data root at a time).
+    @ObservationIgnored let owner = UUID().uuidString
+    @ObservationIgnored private var loading: Task<[String], Never>?
+    @ObservationIgnored private var saving: Task<Bool, Never>?
+    static let ledgerKey = "git.unfinishedClones"
+    /// Records kept at most. A new clone past it is refused with a reason (rule 5), never a record dropped.
+    static let ledgerLimit = 64
+    static let log = Logger(subsystem: "dev.bellocode.engine", category: "clone")
 
     init(git: GitService, provider: @escaping @MainActor () -> GitLabProvider?, addProject: @escaping @MainActor (String) async -> Void) {
         self.git = git
@@ -75,12 +89,26 @@ public final class GitProjectService {
     public func job(for directory: String) -> GitCloneJob? { clones.last { $0.destination == directory } }
 
     /// The clone Git ▸ Retry Clone starts again: the one for `directory` when it failed or was cancelled, otherwise the
-    /// most recent failed or cancelled clone; nil when there is none.
+    /// most recent failed or cancelled clone; nil when there is none. A clone that did not finish in an earlier launch,
+    /// or whose job left the display list, comes from its durable record.
     public func retryableJob(preferring directory: String?) -> GitCloneJob? {
         func retryable(_ job: GitCloneJob) -> Bool { job.state != .cloning && job.state != .finished }
-        if let directory, let job = job(for: directory) { return retryable(job) ? job : nil }
-        return clones.last(where: retryable)
+        if let directory {
+            if let job = job(for: directory) { return retryable(job) ? job : nil }
+            return unfinished[Self.key(directory)].flatMap(Self.restoredJob)
+        }
+        if let job = clones.last(where: retryable) { return job }
+        return unfinished.values.filter { $0.failure != nil }.max { $0.started < $1.started }.flatMap(Self.restoredJob)
     }
+
+    private static func restoredJob(_ record: CloneRecord) -> GitCloneJob? {
+        guard let failure = record.failure else { return nil }
+        return GitCloneJob(
+            url: record.url, destination: record.destination, name: GitRemoteURL(record.url)?.projectPath ?? (record.destination as NSString).lastPathComponent,
+            state: .failed(failure))
+    }
+
+    nonisolated static func key(_ directory: String) -> String { (directory as NSString).standardizingPath }
 
     public func searchProjects(_ instance: GitLabInstance, search: String) async throws -> [GitLabProjectSummary] {
         guard let provider = provider() else { return [] }
@@ -95,29 +123,57 @@ public final class GitProjectService {
     /// a complete clone is moved into place, with one `rename(2)`, which succeeds only while the destination is still
     /// empty. Anything the person (or an editor) put there meanwhile is never touched: the clone then fails with a
     /// conflict. Cleanup after any failure removes the staging folder and nothing else.
+    ///
+    /// Before git runs, the clone is recorded in the store with its staging path and a random token; the staging
+    /// folder is created by the app and holds that token in `.bellocode-clone-owner` (git clones into its `repo`
+    /// subfolder). Launch cleanup removes only a recorded staging folder whose owner file holds the recorded token
+    /// (V01). Everything is checked before anything changes: a refused clone leaves no job, folder or record (V02).
     @discardableResult
     public func clone(url: String, into destination: String) throws -> GitCloneJob {
         let manager = FileManager.default
-        if manager.fileExists(atPath: destination), !Self.isEmptyForClone(destination) {
-            throw GitError.failed(command: "clone", status: 1, message: "The folder \((destination as NSString).abbreviatingWithTildeInPath) already exists and is not empty.")
+        let key = Self.key(destination)
+        var isDirectory: ObjCBool = false
+        if manager.fileExists(atPath: destination, isDirectory: &isDirectory) {
+            guard isDirectory.boolValue else {
+                throw GitError.failed(command: "clone", status: 1, message: "\((destination as NSString).abbreviatingWithTildeInPath) is a file, not a folder.")
+            }
+            guard Self.isEmptyForClone(destination) else {
+                throw GitError.failed(command: "clone", status: 1, message: "The folder \((destination as NSString).abbreviatingWithTildeInPath) already exists and is not empty.")
+            }
+        }
+        if let current = unfinished[key], current.failure == nil {
+            throw GitError.failed(command: "clone", status: 1, message: "\((destination as NSString).abbreviatingWithTildeInPath) is already being cloned.")
+        }
+        if unfinished[key] == nil, unfinished.count >= Self.ledgerLimit {
+            pruneRecordsWithoutFolders()
+            if unfinished.count >= Self.ledgerLimit {
+                throw GitError.failed(
+                    command: "clone", status: 1,
+                    message: "\(unfinished.count) clones that did not finish are still listed. Retry them or delete their empty folders first.")
+            }
         }
         let parent = (destination as NSString).deletingLastPathComponent
         try manager.createDirectory(atPath: parent, withIntermediateDirectories: true)
+        try manager.createDirectory(atPath: destination, withIntermediateDirectories: true)
         let job = GitCloneJob(url: url, destination: destination, name: GitRemoteURL(url)?.projectPath ?? (destination as NSString).lastPathComponent)
         clones.append(job)
         if clones.count > 16 { clones.removeFirst(clones.count - 16) }
         let runner = git.runner
-        try manager.createDirectory(atPath: destination, withIntermediateDirectories: true)
         let staging = Self.stagingPath(for: destination)
-        activeStaging.insert(staging)
+        let token = UUID().uuidString
+        unfinished[key] = CloneRecord(url: url, destination: destination, staging: staging, token: token, owner: owner, started: .now, failure: nil)
         let add = addProject
         Task { await add(destination) }
         job.task = Task { [weak self, weak job] in
             let result: GitCloneJob.State
             do {
-                _ = try await runner.run(["clone", "--quiet", "--", url, staging], in: parent, timeout: .seconds(1_800), writableRoots: [parent])
+                // Recorded before the staging folder exists: launch cleanup can always tell it is the app's.
+                guard await self?.save() == true else { throw CloneConflict(message: "The clone could not be recorded, so it was not started. Choose Git ▸ Retry Clone.") }
                 try Task.checkCancellation()
-                try Self.moveIntoPlace(staging, destination)
+                try Self.createStaging(staging, token: token)
+                _ = try await runner.run(["clone", "--quiet", "--", url, Self.stagedRepository(staging)], in: parent, timeout: .seconds(1_800), writableRoots: [parent])
+                try Task.checkCancellation()
+                try Self.moveIntoPlace(Self.stagedRepository(staging), destination)
                 result = .finished
             } catch is CancellationError {
                 result = .cancelled
@@ -126,12 +182,123 @@ public final class GitProjectService {
             } catch {
                 result = .failed((error as? GitError)?.userMessage ?? "The clone failed.")
             }
-            if result != .finished { Self.discardStaging(staging) }
-            self?.activeStaging.remove(staging)
+            Self.discardStaging(staging, token: token)
+            self?.recordOutcome(result, key: key, token: token)
             if result == .finished { self?.git.refreshAll(under: destination) }
             job?.finish(result)
+            _ = await self?.save()
         }
         return job
+    }
+
+    /// The clone's record after it ended: a finished clone has none, an ended one keeps its reason (A13). A record
+    /// replaced since (another clone of the destination) is left alone.
+    private func recordOutcome(_ result: GitCloneJob.State, key: String, token: String) {
+        guard var record = unfinished[key], record.token == token else { return }
+        switch result {
+        case .finished: unfinished[key] = nil
+        case .failed(let message):
+            record.failure = message
+            record.staging = nil
+            unfinished[key] = record
+        case .cancelled, .cloning:
+            record.failure = Self.cancelledReason
+            record.staging = nil
+            unfinished[key] = record
+        }
+    }
+
+    nonisolated static let cancelledReason = "The clone was cancelled."
+    nonisolated static let interruptedReason = "BelloCode quit before the clone finished."
+
+    // MARK: Ledger
+
+    /// Loads the unfinished clones and settles the ones an earlier launch left (W6, V01): a recorded staging folder is
+    /// removed only when it is a real folder (never a link) whose owner file holds the recorded token; anything else is
+    /// left where it is. Such a clone is then a failed one ("quit before it finished"), so its empty folder refuses a
+    /// send until a retry finishes (A13). Records whose folder is gone are dropped. Returns the staging folders removed.
+    /// Called once at launch; the work runs off the main actor.
+    @discardableResult
+    public func start() async -> [String] { await beginLoading().value }
+
+    /// Starts the launch load (once; later calls return the same task). Synchronous, so a send asked for right after
+    /// launch already waits for it.
+    @discardableResult
+    public func beginLoading() -> Task<[String], Never> {
+        if let loading { return loading }
+        let task = Task<[String], Never> { [weak self] in
+            guard let self, let store = self.git.store else { return [] }
+            let stored: [CloneRecord]
+            do {
+                stored = try await store.preference(Self.ledgerKey, as: [CloneRecord].self) ?? []
+            } catch {
+                Self.log.error("the unfinished clone records are unreadable; none were settled")
+                return []
+            }
+            let settled = await Self.settle(stored, owner: self.owner)
+            for record in settled.records where self.unfinished[Self.key(record.destination)] == nil {
+                self.unfinished[Self.key(record.destination)] = record
+            }
+            if settled.records != stored {
+                let snapshot = self.unfinished.values.sorted { $0.destination < $1.destination }
+                if (try? await store.setPreference(Self.ledgerKey, snapshot)) == nil {
+                    Self.log.error("the settled clone records could not be saved")
+                }
+            }
+            return settled.removed
+        }
+        loading = task
+        return task
+    }
+
+    @concurrent
+    nonisolated static func settle(_ records: [CloneRecord], owner: String) async -> (records: [CloneRecord], removed: [String]) {
+        var kept: [CloneRecord] = []
+        var removed: [String] = []
+        for var record in records where record.owner != owner {
+            if let staging = record.staging {
+                if removeOwnedStaging(staging, token: record.token) { removed.append(staging) }
+                record.staging = nil
+            }
+            if record.failure == nil { record.failure = interruptedReason }
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: record.destination, isDirectory: &isDirectory), isDirectory.boolValue else { continue }
+            kept.append(record)
+        }
+        return (kept, removed.sorted())
+    }
+
+    /// Drops ended records whose destination folder no longer exists (nothing is left to send into).
+    private func pruneRecordsWithoutFolders() {
+        for (key, record) in unfinished where record.failure != nil {
+            var isDirectory: ObjCBool = false
+            if !FileManager.default.fileExists(atPath: record.destination, isDirectory: &isDirectory) || !isDirectory.boolValue { unfinished[key] = nil }
+        }
+        Task { _ = await save() }
+    }
+
+    /// Writes the ledger, after the launch load and after every earlier write (each write takes the newest state when
+    /// it runs, so the last one always reflects every change made before it was asked for). True when it is durable
+    /// (or there is no store).
+    private func save() async -> Bool {
+        guard let store = git.store else { return true }
+        let previous = saving
+        let loading = loading
+        let task = Task<Bool, Never> { [weak self] in
+            _ = await previous?.value
+            _ = await loading?.value
+            guard let self else { return false }
+            let snapshot = self.unfinished.values.sorted { $0.destination < $1.destination }
+            do {
+                try await store.setPreference(Self.ledgerKey, snapshot)
+                return true
+            } catch {
+                Self.log.error("the unfinished clone records could not be saved")
+                return false
+            }
+        }
+        saving = task
+        return await task.value
     }
 
     /// A folder only this clone uses: hidden, beside the destination (same volume, so the final move is a rename).
@@ -181,68 +348,76 @@ public final class GitProjectService {
         unlink(path)
     }
 
-    /// Whether `entry` is exactly a staging folder name `stagingPath(for:)` makes for a destination named `name`:
-    /// `.<name>.bellocode-clone-` and eight lowercase hexadecimal digits.
-    nonisolated static func isStagingName(_ entry: String, forDestinationNamed name: String) -> Bool {
-        let prefix = ".\(name).bellocode-clone-"
-        guard entry.hasPrefix(prefix) else { return false }
-        let suffix = entry.dropFirst(prefix.count)
-        return suffix.count == 8 && suffix.allSatisfy { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+    /// The owner file the app writes into a staging folder it created; it holds the clone's recorded token.
+    nonisolated static let ownerFile = ".bellocode-clone-owner"
+
+    /// Where git clones inside the staging folder (the folder itself holds the owner file, so git cannot use it).
+    nonisolated static func stagedRepository(_ staging: String) -> String { (staging as NSString).appendingPathComponent("repo") }
+
+    /// Creates the staging folder (never an existing one: `mkdir` fails if anything has the name) and its owner file.
+    nonisolated static func createStaging(_ staging: String, token: String) throws {
+        guard mkdir(staging, 0o700) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let owner = (staging as NSString).appendingPathComponent(ownerFile)
+        let descriptor = open(owner, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(descriptor) }
+        let bytes = Array(token.utf8)
+        guard write(descriptor, bytes, bytes.count) == bytes.count else { throw POSIXError(.EIO) }
     }
 
-    /// Removes the staging folders a clone left beside these project folders when the app died mid-clone (W6). Only
-    /// folders (never a symbolic link) whose name is exactly the pattern for that project's name, and none of a clone
-    /// running in this process; anything else is never touched. Returns the paths removed. Called at launch, off the
-    /// main actor.
-    public func removeLeftoverStaging(projectDirectories: [String]) async -> [String] {
-        await Self.removeLeftoverStaging(projectDirectories, keeping: activeStaging)
+    /// Whether `staging` is provably the staging folder of the clone with `token`: a staging-named folder (not a
+    /// symbolic link) holding a regular owner file (not a link) whose content is exactly the token.
+    nonisolated static func ownsStaging(_ staging: String, token: String) -> Bool {
+        guard (staging as NSString).lastPathComponent.contains(".bellocode-clone-"), !token.isEmpty else { return false }
+        var info = stat()
+        guard lstat(staging, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { return false }
+        let owner = (staging as NSString).appendingPathComponent(ownerFile)
+        let descriptor = open(owner, O_RDONLY | O_NOFOLLOW)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size == off_t(token.utf8.count) else { return false }
+        var buffer = [UInt8](repeating: 0, count: token.utf8.count)
+        guard read(descriptor, &buffer, buffer.count) == buffer.count else { return false }
+        return buffer == Array(token.utf8)
     }
 
-    @concurrent
-    nonisolated static func removeLeftoverStaging(_ projectDirectories: [String], keeping active: Set<String>) async -> [String] {
-        var removed: [String] = []
-        for destination in Set(projectDirectories.map { ($0 as NSString).standardizingPath }) {
-            let parent = (destination as NSString).deletingLastPathComponent
-            let name = (destination as NSString).lastPathComponent
-            guard !name.isEmpty, name != "/", let entries = try? FileManager.default.contentsOfDirectory(atPath: parent) else { continue }
-            for entry in entries where isStagingName(entry, forDestinationNamed: name) {
-                let path = (parent as NSString).appendingPathComponent(entry)
-                var info = stat()
-                guard !active.contains(path), lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { continue }
-                if (try? FileManager.default.removeItem(atPath: path)) != nil { removed.append(path) }
-            }
-        }
-        return removed.sorted()
+    /// Removes `staging` when it is provably this clone's (`ownsStaging`); anything else is left untouched. Returns
+    /// whether it was removed.
+    @discardableResult
+    nonisolated static func removeOwnedStaging(_ staging: String, token: String) -> Bool {
+        guard ownsStaging(staging, token: token) else { return false }
+        return (try? FileManager.default.removeItem(atPath: staging)) != nil
     }
 
-    /// Removes a clone's private staging folder (only ever a path made by `stagingPath(for:)`).
-    nonisolated static func discardStaging(_ staging: String) {
-        guard (staging as NSString).lastPathComponent.contains(".bellocode-clone-") else { return }
-        try? FileManager.default.removeItem(atPath: staging)
+    /// Removes a clone's private staging folder after it ended (only one it provably created).
+    nonisolated static func discardStaging(_ staging: String, token: String) {
+        removeOwnedStaging(staging, token: token)
     }
 
     /// Why a send must not start work in `directory`, or nil when it may. A clone still running there is waited for
-    /// first; afterwards only a finished clone (or no clone at all) lets the send go ahead. A clone that had already
-    /// failed or been cancelled before the send refuses too (A13): its folder is empty, not the project.
+    /// first; afterwards only a finished clone (or no clone at all) lets the send go ahead. A clone that failed, was
+    /// cancelled or was cut short by a quit refuses, whenever it ended (A13): its folder is not the project. The
+    /// authority is the durable record, so neither a relaunch, a refused retry nor the display cap lets a send through.
+    /// A folder the person made a repository themselves (it has `.git`) is theirs and may be sent to.
     public func sendRefusal(for directory: String) async -> String? {
-        guard let job = job(for: directory) else { return nil }
-        await job.waitUntilDone()
-        switch job.state {
-        case .finished: return nil
-        case .failed(let message):
-            // A conflict message already names Retry Clone; say it once.
-            let next = message.contains("Retry Clone") ? "" : " Choose Git ▸ Retry Clone, then send again."
-            return "The clone failed, so nothing was sent: \(message)\(next)"
-        case .cancelled: return "The clone was cancelled, so nothing was sent. Choose Git ▸ Retry Clone, then send again."
-        case .cloning: return "The clone has not finished, so nothing was sent."
-        }
+        _ = await loading?.value
+        if let job = job(for: directory) { await job.waitUntilDone() }
+        guard let record = unfinished[Self.key(directory)] else { return nil }
+        guard let message = record.failure else { return "The clone has not finished, so nothing was sent." }
+        if FileManager.default.fileExists(atPath: (record.destination as NSString).appendingPathComponent(".git")) { return nil }
+        if message == Self.cancelledReason { return "The clone was cancelled, so nothing was sent. Choose Git ▸ Retry Clone, then send again." }
+        // A conflict message already names Retry Clone; say it once.
+        let next = message.contains("Retry Clone") ? "" : " Choose Git ▸ Retry Clone, then send again."
+        return "The clone failed, so nothing was sent: \(message)\(next)"
     }
 
-    /// Starts the same clone again after a failure or cancel.
+    /// Starts the same clone again after a failure or cancel. The new clone replaces the old job only once it has
+    /// started; a refused retry throws and leaves the failed job and its record as they were (V02).
     @discardableResult
     public func retry(_ job: GitCloneJob) throws -> GitCloneJob {
+        let again = try clone(url: job.url, into: job.destination)
         clones.removeAll { $0 === job }
-        return try clone(url: job.url, into: job.destination)
+        return again
     }
 
     /// Creates a private project on `instance`, adds it as `origin` (HTTPS) and pushes the current branch when there
@@ -277,4 +452,19 @@ public final class GitProjectService {
         await addProject(directory)
         return directory
     }
+}
+
+/// One clone that has not finished (`GitProjectService.unfinished`): its record in the store.
+struct CloneRecord: Codable, Sendable, Equatable {
+    var url: String
+    var destination: String
+    /// The staging folder the app created (and the only one launch cleanup may remove), while it may exist.
+    var staging: String?
+    /// Written into the staging folder's owner file: proof the folder is this clone's.
+    var token: String
+    /// The process (`GitProjectService.owner`) that runs or ran it.
+    var owner: String
+    var started: Date
+    /// Why it did not finish; nil while it runs.
+    var failure: String?
 }
