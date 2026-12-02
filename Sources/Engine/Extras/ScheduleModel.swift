@@ -162,6 +162,9 @@ public struct ScheduledTask: Hashable, Sendable, Codable, Identifiable {
     /// A one-off's occurrence the ceiling refused (V08, R04): its claim turned the task off, so it is kept for the
     /// person's decision. Approving the task again runs it once; declining drops it. nil otherwise.
     public var refusedOccurrence: Date?
+    /// An agent's change turned the task back on and the person has not answered it yet (R05 of the 1.0.3 Astra
+    /// re-verification): declining the change pauses the task again, whatever else the change did. nil otherwise.
+    public var enabledByAgent: Bool?
 
     public init(
         id: String = ScheduledTask.makeID(), name: String, prompt: String, rule: ScheduleRule,

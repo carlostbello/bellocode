@@ -382,6 +382,35 @@ struct ScheduleApprovalBindingTests {
         service.shutdown()
     }
 
+    /// R05 (1.0.3 Astra re-verification): the person paused an approved task; an agent changes its prompt and turns it
+    /// back on in one edit. Declining restores the approved prompt and leaves it paused, so nothing runs.
+    @Test func decliningAnEditThatAlsoTurnedThePausedTaskOnKeepsItPaused() async throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let (service, clock, runner, store) = try make(start)
+        await service.start()
+        let created = try await service.create(agentTask(start))
+        try await service.approve(created.id, digest: created.definition.digest, always: false)
+        try await service.setEnabled(created.id, false)
+        var edited = try #require(service.task(created.id))
+        edited.prompt = "Something else"
+        edited.enabled = true
+        #expect(try await service.update(edited, consent: false), "the agent's change waits")
+        let reverted = try #require(try await service.revertToApproved(created.id))
+        #expect(reverted.prompt == created.prompt, "the approved prompt is back")
+        #expect(!reverted.enabled, "the task stays paused as the person left it")
+        #expect(try await store.schedules().first { $0.id == created.id }?.enabled == false, "saved paused")
+        clock.advance(by: 1800)
+        await service.tick()
+        #expect(runner.started.isEmpty, "the declined change does not restart it")
+        // A change that only edits a running task is declined without pausing it.
+        try await service.setEnabled(created.id, true)
+        var prompt = try #require(service.task(created.id))
+        prompt.prompt = "Another"
+        #expect(try await service.update(prompt, consent: false))
+        #expect(try await service.revertToApproved(created.id)?.isActive == true)
+        service.shutdown()
+    }
+
     @Test func aRunRefusesADefinitionThatNoLongerMatchesItsApproval() async throws {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         let store = try ProjectionStore(location: .inMemory)

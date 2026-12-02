@@ -82,7 +82,8 @@ catch-up, Run Now) only while its definition equals it; a mismatch found at run 
 again. Any agent change to those fields, or an agent turning a paused task back on, makes it pending and replaces its
 card with a before/after card naming the asking thread (no "Always"); the card carries the SHA-256 of the definition
 it shows, and approval applies only to exactly that (a stale card approves nothing). Deny on a change card restores
-the approved version. "Always in This Project" covers creation only, never changes. The user's own edits in Settings
+the approved version; when the same change also turned a paused task back on (`enabledByAgent`), Deny pauses it again
+too, so declining never restarts it (1.0.3 W14, R5). "Always in This Project" covers creation only, never changes. The user's own edits in Settings
 keep the approval; Settings' Approve binds to the definition the editor shows. UI: Settings ▸ Scheduled Tasks (Window ▸ Scheduled Tasks… ⌃⌘E): list, switch, next run, last result
 with Open Thread, inline editor, Run Now, Delete with Undo, revoke project grants. Tasks are listed by name
 (case-insensitive), then ID (v1.0.1 NF23). The menu-bar item's Scheduled Tasks… brings BelloCode forward before opening

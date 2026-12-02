@@ -324,6 +324,7 @@ public final class SchedulerService {
         task.pendingDispatch = old.pendingDispatch
         task.approvedCeiling = old.approvedCeiling
         task.refusedOccurrence = old.refusedOccurrence
+        task.enabledByAgent = old.enabledByAgent
         // Who last changed it is the scheduler's record too; an agent other than the creator is recorded (R05).
         if let editor, editor != old.createdBy { task.editedBy = editor } else { task.editedBy = old.editedBy }
         if consent {
@@ -331,9 +332,15 @@ public final class SchedulerService {
                 task.approved = task.definition
                 task.approvedCeiling = ceiling
             }
+            // The person turned it on or off: that is theirs, so declining the agent's change keeps it.
+            if task.enabled != old.enabled { task.enabledByAgent = nil }
         } else if task.definition != old.approved || (task.enabled && !old.enabled) {
             task.approval = .pending
         }
+        // An agent's change that turns it on is remembered until answered, so declining it pauses the task again even
+        // when the same change also altered the definition (R05). Turned off again, there is nothing to undo.
+        if !consent, task.enabled, !old.enabled { task.enabledByAgent = true }
+        if !task.enabled { task.enabledByAgent = nil }
         let now = clock.now()
         task.updated = now
         if task.rule != old.rule || task.timeZoneID != old.timeZoneID || (task.enabled && !old.enabled) {
@@ -398,6 +405,7 @@ public final class SchedulerService {
             }
             task.approval = .approved
             task.approved = task.definition
+            task.enabledByAgent = nil
             // The person approves the run as broad as it is now (V08): a later widening asks again.
             task.approvedCeiling = await currentCeiling(task)
             // R04: a one-off whose only occurrence the ceiling refused runs it now that the person said yes.
@@ -414,13 +422,15 @@ public final class SchedulerService {
 
     /// Declining an agent's change: back to the definition the user approved (approved again), or nil when there was
     /// never one (the caller deletes the task). With nothing to revert (an agent turned it back on, or a timed run was
-    /// refused by the ceiling, V08) declining pauses it, so the declined run does not happen anyway.
+    /// refused by the ceiling, V08) declining pauses it, so the declined run does not happen anyway. A change that turned
+    /// a paused task back on is declined as a whole: the task is paused again as well as reverted (R05).
     @discardableResult
     public func revertToApproved(_ id: String) async throws -> ScheduledTask? {
         let reverted = try await mutatingThrowing { () async throws -> ScheduledTask? in
             guard var task = task(id), let approved = task.approved else { return nil }
             let ruleChanged = approved.rule != task.rule || approved.timeZoneID != task.timeZoneID
-            if task.definition == approved { task.enabled = false }
+            if task.definition == approved || task.enabledByAgent == true { task.enabled = false }
+            task.enabledByAgent = nil
             task.refusedOccurrence = nil
             task.definition = approved
             task.approval = .approved
