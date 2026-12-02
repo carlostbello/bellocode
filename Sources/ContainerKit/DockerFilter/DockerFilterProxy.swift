@@ -27,6 +27,8 @@ public final class DockerFilterProxy: Sendable {
     private let scopes = Mutex<[String: DockerScope]>([:])
     private let connections = Mutex<[Int: (FileStream, Task<Void, Never>?)]>([:])
     private let counter = Mutex(0)
+    /// The last refusal ID given, process-wide (a proxy started again after a runtime restart continues it).
+    private static let refusalSequence = Mutex<UInt64>(0)
     /// Refused requests (scope key, method, route, message), newest last, bounded: the app surfaces them.
     private let refusals = Mutex<[Refusal]>([])
     private let onAfter: @Sendable (String, AfterAction) -> Void
@@ -38,14 +40,18 @@ public final class DockerFilterProxy: Sendable {
     /// held back on disk until it was judged, so this also bounds that spool.
     public static let maxStreamedBody = 4 * 1024 * 1024 * 1024
 
-    public struct Refusal: Sendable, Equatable {
+    public struct Refusal: Sendable, Equatable, Identifiable {
+        /// Assigned once when the refusal is recorded, unique in this process (A23): rows keep their identity when
+        /// newer refusals are shown above them.
+        public var id: UInt64
         public var scope: String
         public var method: String
         public var path: String
         public var message: String
         public var date: Date
 
-        public init(scope: String, method: String, path: String, message: String, date: Date) {
+        public init(id: UInt64, scope: String, method: String, path: String, message: String, date: Date) {
+            self.id = id
             self.scope = scope
             self.method = method
             self.path = path
@@ -390,7 +396,11 @@ public final class DockerFilterProxy: Sendable {
     static let forwardedHeaders: Set<String> = ["content-type", "x-registry-auth", "x-registry-config", "accept", "user-agent", "x-docker-expose-session-uuid", "x-docker-expose-session-name", "x-docker-expose-session-sharedkey", "x-docker-expose-session-grpc-method"]
 
     func record(scope: DockerScope, request: DockerAPIRequest, message: String) {
-        let refusal = Refusal(scope: scope.key, method: request.method, path: request.path, message: message, date: Date())
+        let id = Self.refusalSequence.withLock { value -> UInt64 in
+            value += 1
+            return value
+        }
+        let refusal = Refusal(id: id, scope: scope.key, method: request.method, path: request.path, message: message, date: Date())
         refusals.withLock { list in
             list.append(refusal)
             if list.count > 50 { list.removeFirst(list.count - 50) }

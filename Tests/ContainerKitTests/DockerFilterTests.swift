@@ -252,6 +252,10 @@ struct DockerFilterTests {
         #expect(host.body.contains("BelloCode refused this Docker request"))
         #expect(host.body.contains("named volume"))
         #expect(proxy.recentRefusals.count >= 50, "every refusal is recorded for the app (bounded)")
+        // A23: each refusal carries an ID assigned once when it was recorded: unique and in order.
+        let ids = proxy.recentRefusals.map(\.id)
+        #expect(Set(ids).count == ids.count)
+        #expect(ids == ids.sorted())
     }
 
     @Test func requestsWithoutTheTokenAreRefusedBeforeAnything() async throws {

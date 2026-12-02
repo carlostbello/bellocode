@@ -30,7 +30,7 @@ extension SnapshotRunner {
         let sharedEnvironment = environments.environment(for: shared)
         _ = await waitUntil(timeout: .seconds(5)) { sharedEnvironment.phase == .ready }
         let refusal = "BelloCode refused this Docker request: mounting /Users/dev/.ssh is not allowed: only folders inside \((shared as NSString).deletingLastPathComponent) can be mounted. Use a path in the project, or a named volume."
-        environments.recordDockerRefusal(.init(scope: sharedEnvironment.containerKey, method: "POST", path: "/containers/create", message: refusal, date: Date()))
+        environments.recordDockerRefusal(.init(id: 1, scope: sharedEnvironment.containerKey, method: "POST", path: "/containers/create", message: refusal, date: Date()))
 
         // 1. A thread in the shared workspace: header and context line, the agent's docker request refused.
         // A thread that is not already running a turn (the mock has some that are).
