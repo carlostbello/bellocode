@@ -209,7 +209,7 @@ struct ProjectMCPWorktreeTests {
         _ = try await fixture.startServer()
         let worktree = fixture.base + "/worktrees/project/feature"
         let elsewhere = fixture.base + "/unrelated"
-        service.setThreadLocations([worktree, fixture.project, elsewhere])
+        await service.setThreadLocations([worktree, fixture.project, elsewhere])
         #expect(await fixture.waitFor { transport.state.withLock { $0.locations[worktree]?["tools"] } == "connected" },
                 "the worktree location has the project's server")
         let cwd = transport.state.withLock { $0.cwds[worktree]?["tools"] }
@@ -218,10 +218,51 @@ struct ProjectMCPWorktreeTests {
         #expect(service.registeredMCPNames(worktree) == ["tools"])
 
         // The location is no longer served (the thread was archived, or more active locations took its place).
-        service.setThreadLocations([fixture.project])
+        await service.setThreadLocations([fixture.project])
         #expect(await fixture.waitFor { transport.state.withLock { $0.locations[worktree]?["tools"] } == nil }, "removed there")
         #expect(transport.state.withLock { $0.locations[fixture.project]?["tools"] } == "connected", "kept at the project folder")
         #expect(service.environment(for: fixture.project).mcpPendingRemoval.isEmpty)
+    }
+}
+
+/// V09: two projects with the same custom worktree parent. Each worktree location gets the servers of the project whose
+/// repository it is a checkout of, whatever the folder names or path lengths.
+@MainActor
+@Suite("Project MCP servers with a shared worktree parent", .timeLimit(.minutes(1)))
+struct ProjectMCPSharedParentTests {
+    @Test func aSharedWorktreeParentRoutesEachWorktreeToItsOwnRepository() async throws {
+        let fixture = try await MCPServiceFixture()
+        defer { fixture.stop() }
+        let service = fixture.service
+        let transport = fixture.transport
+        let shared = fixture.base + "/shared"
+        service.worktreeParent = { _ in shared }
+        // The fixture's project (longer folder name) and a second project, both real repositories.
+        let other = fixture.base + "/web"
+        try FileManager.default.createDirectory(atPath: other, withIntermediateDirectories: true)
+        func git(_ arguments: String..., in directory: String) async throws {
+            _ = try await TempRepo.testRunner.run(arguments, in: directory)
+        }
+        for repository in [fixture.project, other] {
+            try Data("x\n".utf8).write(to: URL(filePath: repository + "/README.md"))
+            try await git("init", "-q", "-b", "main", in: repository)
+            try await git("add", "-A", in: repository)
+            try await git("commit", "-q", "-m", "initial", in: repository)
+        }
+        let projectWorktree = shared + "/feature-a", otherWorktree = shared + "/feature-b"
+        try await git("worktree", "add", "-q", "-b", "a", projectWorktree, in: fixture.project)
+        try await git("worktree", "add", "-q", "-b", "b", otherWorktree, in: other)
+        _ = service.environment(for: other)
+        _ = try await fixture.startServer()
+
+        await service.setThreadLocations([fixture.project, other, projectWorktree, otherWorktree + "/src"])
+        #expect(service.threadLocationOwners[projectWorktree] == fixture.project)
+        #expect(service.threadLocationOwners[otherWorktree + "/src"] == other,
+                "the other project's worktree is not given to the project with the longer folder")
+        #expect(await fixture.waitFor { transport.state.withLock { $0.locations[projectWorktree]?["tools"] } == "connected" })
+        #expect(transport.state.withLock { $0.locations[otherWorktree + "/src"]?["tools"] } == nil,
+                "the project's servers are not registered in the other project's worktree")
+        #expect(service.mcpLocations(service.environment(for: other)) == [other, otherWorktree + "/src"])
     }
 }
 

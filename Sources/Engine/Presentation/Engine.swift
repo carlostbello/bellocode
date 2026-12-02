@@ -588,7 +588,7 @@ public final class Engine {
             let present = Set(await Self.existingDirectories(wanted.filter { !projects.contains($0) }))
             let directories = wanted.filter { projects.contains($0) || present.contains($0) }
             // Project MCP servers follow the same locations (worktrees included).
-            self.environments.setThreadLocations(directories)
+            await self.environments.setThreadLocations(directories)
             // Checked on connect, and again once a location exists if no check could run before.
             if checkPlugin || orchestration.pluginStatus == .unknown, let first = projects.first ?? self.configuration.defaultDirectory {
                 await orchestration.checkPlugin(directory: first)

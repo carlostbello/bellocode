@@ -162,6 +162,8 @@ public final class EnvironmentService {
     /// not itself a project folder.
     @ObservationIgnored var threadLocations: [String] = []
     @ObservationIgnored var threadLocationOwners: [String: String] = [:]
+    /// Counts `setThreadLocations` calls: only the latest applies its (asynchronously verified) owners.
+    @ObservationIgnored var threadLocationsRequest = 0
     /// Thread locations (not the project folder) where a project's servers are registered or being removed.
     @ObservationIgnored var mcpExtraLocations: [String: Set<String>] = [:]
     /// Delay before retrying an unconfirmed removal after `attempt` failures (tests shorten it).
