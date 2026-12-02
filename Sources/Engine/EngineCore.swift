@@ -2616,13 +2616,24 @@ extension EngineCore {
         let description = hold.map { hold in
             "Held, not started (\(hold.reason)): " + String((text.split(separator: "\n").first.map(String.init) ?? text).prefix(140))
         }
+        // The message itself says it was held (R14): a later check for it (after a lost answer or a relaunch) recovers
+        // the disposition with it instead of taking it for a wake.
+        var stored = metadata
+        if let hold {
+            var object: [String: JSONValue] = if case .object(let existing) = metadata { existing } else { [:] }
+            object[Self.heldWakeMetadataKey] = .string(hold.reason)
+            stored = .object(object)
+        }
         try await call {
             try await $0.postSynthetic(
-                sessionID: sessionID.rawValue, text: text, description: description, metadata: metadata, resume: resume && hold == nil)
+                sessionID: sessionID.rawValue, text: text, description: description, metadata: stored, resume: resume && hold == nil)
         }
         if hold != nil { EngineSignposts.log.info("a wake was posted without starting a run: the thread is held") }
         return hold
     }
+
+    /// A synthetic message's metadata key that marks it as posted into a held thread (its value: the hold's reason).
+    static let heldWakeMetadataKey = "bellocode_held"
 
     /// The hold a thread is under now, read from the server (the plugin writes the interrupt hold; the event may lag),
     /// else from the projection when the server cannot be asked.

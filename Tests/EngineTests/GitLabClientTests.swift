@@ -275,6 +275,8 @@ struct JobLogTests {
 final class RecordingHost: MergeRequestHost {
     var links: [SessionID: [LinkedMergeRequest]] = [:]
     var wakes: [(SessionID, String)] = []
+    /// Indexes into `wakes` of posts made while `wakeHold` was set (the message records it, R14).
+    var heldPosts: Set<Int> = []
     var pauses: [SessionID: MergeRequestPause] = [:]
     /// The next wake is accepted by the "server" but the answer is lost (throws after recording).
     var loseNextAnswer = false
@@ -294,6 +296,7 @@ final class RecordingHost: MergeRequestHost {
             throw ExtrasError("refused")
         }
         wakes.append((sessionID, text))
+        if wakeHold != nil { heldPosts.insert(wakes.count - 1) }
         if loseNextAnswer {
             loseNextAnswer = false
             throw ExtrasError("connection lost")
@@ -302,7 +305,10 @@ final class RecordingHost: MergeRequestHost {
     }
     func pause(_ sessionID: SessionID) -> MergeRequestPause { pauses[sessionID] ?? .none }
     func checkout(of sessionID: SessionID) async -> (remote: String, branch: String)? { ("git@code.corp.test:platform/rocket.git", "feat/checklist") }
-    func wakeDelivered(_ sessionID: SessionID, wakeID: String) async -> Bool? { wakes.contains { $0.0 == sessionID && $0.1.contains(wakeID) } }
+    func wakeDelivered(_ sessionID: SessionID, wakeID: String) async -> PostedWake? {
+        guard let index = wakes.firstIndex(where: { $0.0 == sessionID && $0.1.contains(wakeID) }) else { return .absent }
+        return heldPosts.contains(index) ? .held(reason: "it was stopped") : .started
+    }
 }
 
 @Suite(.timeLimit(.minutes(3)))
@@ -341,6 +347,40 @@ struct GitLabPollingTests {
         #expect(host.wakes.allSatisfy { $0.1.contains("BEGIN UNTRUSTED GITLAB CONTENT (log excerpt of failed job unit-tests") })
         #expect(host.wakes.allSatisfy { !$0.1.contains(GitLabWorld.token) && !$0.1.contains("glpat-abcdefghijklmnopqrstu") })
         #expect(host.wakes[0].1.contains("Synthetic message from BelloCode"))
+        service.shutdown()
+    }
+
+    /// R14 (1.0.3 Astra re-verification): a post into a held thread whose answer was lost, recovered after a relaunch,
+    /// keeps its disposition: logged as held and not counted as a wake (nothing ran).
+    @Test func aRecoveredHeldPostIsNotCountedAsAWake() async throws {
+        let server = GitLabWorld.server()
+        let store = try ProjectionStore(location: .inMemory)
+        let host = RecordingHost()
+        host.wakeHold = .stopped
+        let clock = ManualWallClock(Date(timeIntervalSince1970: 1_800_000_000))
+        do {
+            let (service, clock, _) = try await make(server, store: store, host: host, clock: clock)
+            try await service.setWatching(GitLabWorld.ref, for: threadA, true)
+            await service.waitForFetches()
+            await service.pollDue()
+            GitLabWorld.failPipeline(server)
+            host.loseNextAnswer = true
+            clock.advance(by: 120)
+            await service.pollDue()
+            #expect(host.wakes.count == 1)
+            #expect(service.watch(threadA, GitLabWorld.ref.url)?.pending != nil)
+            service.shutdown()
+        }
+        let (service, clock2, _) = try await make(server, store: store, host: host, clock: clock)
+        clock2.advance(by: 1)
+        await service.pollDue()
+        #expect(host.wakes.count == 1, "found, not posted again")
+        let record = try #require(service.watch(threadA, GitLabWorld.ref.url))
+        #expect(record.pending == nil)
+        #expect(record.wakes == 0, "a held post is not a wake")
+        #expect(record.lastWake == nil)
+        await service.loadWakeLog(threadA, GitLabWorld.ref.url)
+        #expect(service.wakeLog(threadA, GitLabWorld.ref.url).first?.outcome == .held, "logged as held")
         service.shutdown()
     }
 

@@ -62,6 +62,11 @@ struct ThreadAccessTests {
         // FV03: the held wake's transcript note says it was held, not delivered; the other has no such label.
         #expect(await fixture.harness.server.syntheticDescription(containing: "wake-held")?.hasPrefix("Held, not started (it was stopped by") == true)
         #expect(await fixture.harness.server.syntheticDescription(containing: "wake-free") == nil)
+        // R14: the held message records its disposition, so a later check for it recovers it as held, not as a wake.
+        let posted = await fixture.harness.server.syntheticMetadata(containing: "wake-held")
+        #expect(posted?[EngineCore.heldWakeMetadataKey]?.stringValue?.hasPrefix("it was stopped by") == true, "\(String(describing: posted))")
+        #expect(posted?["bellocode"]?["wake"]?.stringValue == "merge_request", "the wake's own metadata is kept")
+        #expect(await fixture.harness.server.syntheticMetadata(containing: "wake-free")?[EngineCore.heldWakeMetadataKey] == nil)
     }
 
     /// The person's Stop holds the app's wakes too: a push result after a stopped run does not restart the thread.

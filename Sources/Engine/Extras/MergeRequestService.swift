@@ -21,13 +21,21 @@ public protocol MergeRequestHost: AnyObject {
     func pause(_ sessionID: SessionID) -> MergeRequestPause
     /// The thread checkout's `origin` remote and branch.
     func checkout(of sessionID: SessionID) async -> (remote: String, branch: String)?
-    /// Whether a wake with this ID is already in the thread (true/false), or unknown (nil: the server cannot be asked).
-    /// Used after a relaunch or a lost answer, so an observed event is not posted twice.
-    func wakeDelivered(_ sessionID: SessionID, wakeID: String) async -> Bool?
+    /// Whether a wake with this ID is already in the thread, and how it was posted (R14), or unknown (nil: the server
+    /// cannot be asked). Used after a relaunch or a lost answer, so an observed event is not posted twice.
+    func wakeDelivered(_ sessionID: SessionID, wakeID: String) async -> PostedWake?
+}
+
+/// A wake found in its thread (R14): absent, posted and started, or posted into a held thread without a run.
+public enum PostedWake: Sendable, Equatable {
+    case absent
+    case started
+    /// The hold's reason, as recorded on the message.
+    case held(reason: String)
 }
 
 extension MergeRequestHost {
-    public func wakeDelivered(_ sessionID: SessionID, wakeID: String) async -> Bool? { false }
+    public func wakeDelivered(_ sessionID: SessionID, wakeID: String) async -> PostedWake? { .absent }
 
     /// A host without the unlinked list keeps the links only.
     public func writeLinks(
@@ -817,14 +825,18 @@ public final class MergeRequestService {
     private func deliverPending(_ key: String, generation: Int?, ref: MergeRequestRef, terminalState: MergeRequestState? = nil) async {
         guard var record = watches[key], var pending = record.pending, let host else { return }
         if pending.attempts > 0 {
+            // Found: finished with the disposition it was posted with, so a held post is not counted as a wake (R14).
             switch await host.wakeDelivered(record.sessionID, wakeID: pending.id) {
-            case true?:
+            case .started?:
                 await finishDelivery(key, generation: generation, ref: ref, pending, terminalState: terminalState)
+                return
+            case .held(let reason)?:
+                await finishDelivery(key, generation: generation, ref: ref, pending, terminalState: terminalState, heldReason: reason)
                 return
             case nil:
                 nextPoll[key] = clock.now().addingTimeInterval(baseInterval)
                 return
-            case false?:
+            case .absent?:
                 break
             }
             guard isCurrent(key, generation) else { return }
@@ -873,20 +885,20 @@ public final class MergeRequestService {
         }
         // Withdrawn while the wake was being posted: record nothing for the old watch.
         guard isCurrent(key, generation) else { return }
-        await finishDelivery(key, generation: generation, ref: ref, pending, terminalState: terminalState, hold: hold)
+        await finishDelivery(key, generation: generation, ref: ref, pending, terminalState: terminalState, heldReason: hold?.reason)
     }
 
-    /// `hold`: the thread was held (stopped), so the wake was posted without starting a run (FV03). It is logged as held,
-    /// not delivered, and is not counted as a wake (nothing ran); it still counts toward the hourly budget, the bound on
-    /// posts per watch (R06).
+    /// `heldReason`: the thread was held (stopped), so the wake was posted without starting a run (FV03), whether seen
+    /// now or recovered from the message (R14). It is logged as held, not delivered, and is not counted as a wake
+    /// (nothing ran); it still counts toward the hourly budget, the bound on posts per watch (R06).
     private func finishDelivery(
-        _ key: String, generation: Int?, ref: MergeRequestRef, _ pending: PendingWake, terminalState: MergeRequestState?, hold: WakeHold? = nil
+        _ key: String, generation: Int?, ref: MergeRequestRef, _ pending: PendingWake, terminalState: MergeRequestState?, heldReason: String? = nil
     ) async {
         guard var record = watches[key] else { return }
         record.baseline = pending.next
         record.pending = nil
         record.recentWakes = (record.recentWakes ?? []) + [clock.now()]
-        if hold == nil {
+        if heldReason == nil {
             record.wakes += 1
             record.lastWake = clock.now()
             record.lastWakeText = pending.summary
@@ -894,10 +906,10 @@ public final class MergeRequestService {
         if pending.terminal { stop(&record, key, terminalState ?? pending.next.terminalReported ?? .closed) }
         watches[key] = record
         try? await store.saveMergeRequestWatch(record)
-        if let hold {
+        if let heldReason {
             log.info("merge request wake posted to a held thread")
             await appendLog(
-                key, record, .held, "Posted, not started: \(hold.reason). It waits for you to resume the thread or send: \(pending.summary)",
+                key, record, .held, "Posted, not started: \(heldReason). It waits for you to resume the thread or send: \(pending.summary)",
                 id: pending.id)
         } else {
             log.info("merge request wake posted")

@@ -92,6 +92,12 @@ extension MockOpenCodeServer {
         return state.syntheticDescriptions[index]
     }
 
+    /// The metadata of the first synthetic text containing `fragment`.
+    public func syntheticMetadata(containing fragment: String) -> JSONValue? {
+        guard let index = state.syntheticLog.firstIndex(where: { $0.contains(fragment) }), index < state.syntheticMetadata.count else { return nil }
+        return state.syntheticMetadata[index]
+    }
+
     public var syntheticDeliveries: [(text: String, held: Bool)] { Array(zip(state.syntheticLog, state.syntheticHeldLog)).map { (text: $0.0, held: $0.1) } }
 
     /// Every session environment set through `PUT /api/session/{id}/environment` (tests: what agent shells receive).
