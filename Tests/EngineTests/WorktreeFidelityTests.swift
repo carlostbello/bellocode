@@ -49,6 +49,54 @@ struct WorktreeFidelityTests {
         #expect(try await repo.git("status", "--porcelain", in: created.directory) == before)
     }
 
+    /// V03: with Git's split index the worktree's index names a `sharedindex.*` file that `worktree remove` deletes.
+    /// Remove then Undo still brings back the staged version, the working bytes, and a readable index.
+    @Test func undoRestoresAWorktreeWithASplitIndex() async throws {
+        let repo = try await TempRepo.make(files: ["a.txt": "base\n"])
+        defer { repo.remove() }
+        let service = WorktreeService.holding(in: repo)
+        let created = try await service.create(
+            WorktreeCreation(projectDirectory: repo.path, branch: "split", base: "main", parentDirectory: repo.base.appending(path: "wt").path, copyOnWrite: false))
+        let directory = created.directory
+        try await repo.git("config", "core.splitIndex", "true", in: directory)
+        try Data("index-only\n".utf8).write(to: URL(filePath: directory + "/a.txt"))
+        try await repo.git("add", "a.txt", in: directory)
+        try await repo.git("update-index", "--split-index", in: directory)
+        try Data("working\n".utf8).write(to: URL(filePath: directory + "/a.txt"))
+        let gitDirectory = try await repo.git("rev-parse", "--absolute-git-dir", in: directory).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: gitDirectory).contains { $0.hasPrefix("sharedindex.") }, "the index is split")
+        let before = try await repo.git("status", "--porcelain", in: directory)
+
+        let removed = try await service.remove(directory: directory, projectDirectory: repo.path, deleteBranch: true, force: true)
+        try await service.restore(removed)
+
+        #expect(try await repo.git("show", ":a.txt", in: directory) == "index-only\n", "the staged version is back in the index")
+        #expect(FileManager.default.contents(atPath: directory + "/a.txt") == Data("working\n".utf8))
+        #expect(try await repo.git("status", "--porcelain", in: directory) == before)
+        #expect(!FileManager.default.fileExists(atPath: try #require(removed.heldContents)), "the holding folder is consumed")
+    }
+
+    /// V03: a held index that cannot be read (here, one that names a shared index which is gone, as a removal before
+    /// this fix saved it) never strands the files: Undo puts them back with an index matching HEAD and says the staged
+    /// versions were lost.
+    @Test func anUnreadableHeldIndexStillPutsTheFilesBack() async throws {
+        let repo = try await TempRepo.make(files: ["a.txt": "base\n"])
+        defer { repo.remove() }
+        let service = WorktreeService.holding(in: repo)
+        let created = try await service.create(
+            WorktreeCreation(projectDirectory: repo.path, branch: "bad", base: "main", parentDirectory: repo.base.appending(path: "wt").path, copyOnWrite: false))
+        let directory = created.directory
+        try Data("staged\n".utf8).write(to: URL(filePath: directory + "/a.txt"))
+        try await repo.git("add", "a.txt", in: directory)
+        try Data("working\n".utf8).write(to: URL(filePath: directory + "/a.txt"))
+        let removed = try await service.remove(directory: directory, projectDirectory: repo.path, deleteBranch: true, force: true)
+        let savedIndex = try #require(removed.heldContents) + "/" + WorktreeService.heldIndex
+        try Data("DIRC not an index".utf8).write(to: URL(filePath: savedIndex))
+        await #expect(throws: WorktreeError.self) { try await service.restore(removed) }
+        #expect(FileManager.default.contents(atPath: directory + "/a.txt") == Data("working\n".utf8), "the working file is back")
+        #expect(try await repo.git("show", ":a.txt", in: directory) == "base\n", "the index matches HEAD")
+    }
+
     /// A08: a project opened at a tracked subdirectory gets a pristine worktree from the fast checkout: every file at
     /// its repository-relative path, nothing extra at the root.
     @Test func copyOnWriteCheckoutOfASubdirectoryProjectKeepsRepositoryPaths() async throws {
