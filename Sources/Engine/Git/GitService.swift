@@ -79,18 +79,20 @@ public struct WorkspacePreferences: Codable, Sendable, Hashable {
     }
 
     /// The worktrees of `projectDirectory` directly inside `folder`: a subfolder counts only when its `.git` file
-    /// points into the project's `.git/worktrees/<id>` and that entry's `gitdir` points back at it (the project's own
-    /// record, which another project's container cannot write). Read from files; no git process. At most 500 entries.
+    /// points into the `worktrees/<id>` of the project's repository (its common git directory, which may be above the
+    /// project folder: a project opened at `repo/sample`, R4) and that entry's `gitdir` points back at it (the
+    /// repository's own record, which another project's container cannot write). Read from files; no git process. At
+    /// most 500 entries.
     public static func ownWorktrees(in folder: String, projectDirectory: String) -> [String] {
         let fileManager = FileManager.default
-        let project = URL(filePath: projectDirectory).resolvingSymlinksInPath().standardizedFileURL.path
-        guard let names = try? fileManager.contentsOfDirectory(atPath: folder) else { return [] }
+        guard let common = LocationOwnership.projectRepository(projectDirectory),
+              let names = try? fileManager.contentsOfDirectory(atPath: folder) else { return [] }
         var result: [String] = []
         for name in names.sorted().prefix(500) {
             let candidate = (folder as NSString).appendingPathComponent(name)
             guard let link = try? String(contentsOfFile: candidate + "/.git", encoding: .utf8), link.hasPrefix("gitdir:") else { continue }
             let gitdir = URL(filePath: link.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath().standardizedFileURL.path
-            guard gitdir.hasPrefix(project + "/.git/worktrees/"),
+            guard gitdir.hasPrefix(common + "/worktrees/"),
                   let back = try? String(contentsOfFile: gitdir + "/gitdir", encoding: .utf8)
             else { continue }
             let backPath = URL(filePath: back.trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath().standardizedFileURL.path

@@ -57,7 +57,8 @@ enum LocationOwnership {
             guard let checkout = repository(containing: location, within: candidate.root) else { continue }
             identified = true
             let own = projectRepositories[candidate.project] ?? {
-                let value = repository(containing: candidate.project, within: candidate.project)
+                // The project's own repository may be above its folder (a project opened at `repo/sample`, R4).
+                let value = projectRepository(candidate.project)
                 projectRepositories[candidate.project] = .some(value)
                 return value
             }()
@@ -96,6 +97,10 @@ enum LocationOwnership {
         }
         return nil
     }
+
+    /// The git common directory of the repository a project folder is in: its own `.git`, or the nearest one above it
+    /// (a project opened at a subfolder of its repository, R4). nil when it is in no repository.
+    static func projectRepository(_ project: String) -> String? { repository(containing: project, within: "/") }
 
     private static func standardized(_ path: String) -> String { (path as NSString).standardizingPath }
 
