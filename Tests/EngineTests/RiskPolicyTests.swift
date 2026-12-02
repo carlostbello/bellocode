@@ -117,6 +117,13 @@ struct RiskPolicyTests {
         #expect(categories(verdict) == [.crossProject])
     }
 
+    /// F05: sending to or stopping a thread with a broader permission mode is always the person's decision in Auto,
+    /// never a reviewer's or a deterministic allow.
+    @Test func broaderThreadAlwaysEscalates() {
+        let verdict = RiskPolicy.decide(RiskPolicy.Action(action: "bellocode_broader_thread", resources: ["ses_full"]), in: Self.context)
+        #expect(categories(verdict) == [.broaderThread])
+    }
+
     // MARK: Hard denies
 
     @Test(arguments: [

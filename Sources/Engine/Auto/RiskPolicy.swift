@@ -10,7 +10,7 @@ import Foundation
 /// escalated or reviewed, never allowed deterministically.
 public enum RiskPolicy {
     /// Bumped whenever a list or rule changes. Every Auto decision and audit entry records it.
-    public static let version = "bellocode-auto-5"
+    public static let version = "bellocode-auto-6"
 
     /// Where the session works, and what it must never touch.
     public struct Context: Sendable, Equatable {
@@ -545,6 +545,9 @@ public enum RiskPolicy {
             if let outside = canonical.first(where: { !context.inside($0) }) ?? (canonical.isEmpty ? "" : nil) {
                 found.append(RiskFinding(.outsidePath, outside.isEmpty ? "" : context.label(outside)))
             }
+        case "bellocode_broader_thread":
+            // Driving a thread that may do more without asking: always the person's decision, never a reviewer's (F05).
+            found.append(RiskFinding(.broaderThread, action.resources.first ?? ""))
         case "bellocode_other_project":
             // Another project's threads: in scope when that project is inside a configured code root.
             // Only a directory target can be in a root (the plugin sends the project's directory; an ID cannot).

@@ -335,13 +335,24 @@ public final class OrchestrationService {
             guard let reveal = revealThread, reveal(node.id) else { return .error("No BelloCode window is open.") }
             return ClientMCPResult(text: "Showing \"\(node.title)\" in BelloCode.")
         case AppTools.queue:
-            return await queueTool(node, action: call.arguments["action"]?.stringValue ?? "list", item: call.arguments["messageID"]?.stringValue)
+            return await queueTool(
+                node, caller: caller, action: call.arguments["action"]?.stringValue ?? "list", item: call.arguments["messageID"]?.stringValue)
         default:
             return .error("Unknown tool \(call.tool).")
         }
     }
 
-    private func queueTool(_ node: TaskNode, action: String, item: String?) async -> ClientMCPResult {
+    private func queueTool(_ node: TaskNode, caller: SessionID, action: String, item: String?) async -> ClientMCPResult {
+        // Steering pushes a queued prompt into another thread's current run: not for a thread whose permission mode is
+        // broader than the caller's (F05, the plugin's thread_send ceiling).
+        if action == "steer", node.id != caller {
+            let own = await core.knownSession(caller)?.permissionMode
+            let target = await core.knownSession(node.id)?.permissionMode
+            if PermissionCeiling.isBroader(target, than: own) {
+                return .error(
+                    "\"\(node.title)\" runs with a broader permission mode (\((target ?? .ask).rawValue)) than this thread (\((own ?? .ask).rawValue)), so only the user can steer its queue.")
+            }
+        }
         let queued = await core.queuedPrompts(node.id)
         switch action {
         case "list":

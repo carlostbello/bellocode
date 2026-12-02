@@ -85,6 +85,9 @@ extension MockOpenCodeServer {
     /// Synthetic texts admitted so far (tests: what woke a thread, and that no secret value was ever posted).
     public var syntheticTexts: [String] { state.syntheticLog }
 
+    /// Synthetic texts with whether each was admitted without a run (`resume: false`): what a wake did to a thread.
+    public var syntheticDeliveries: [(text: String, held: Bool)] { Array(zip(state.syntheticLog, state.syntheticHeldLog)).map { (text: $0.0, held: $0.1) } }
+
     /// Every session environment set through `PUT /api/session/{id}/environment` (tests: what agent shells receive).
     public var environmentText: String { String(describing: state.environments) }
 

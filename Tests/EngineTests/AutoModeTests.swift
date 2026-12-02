@@ -268,6 +268,8 @@ struct InterruptResumeTests {
         try await waitUntil("released") { thread.heldInterrupt == nil }
         let requests = await harness.server.recordedRequests()
         #expect(requests.contains { $0.hasPrefix("POST") && $0.hasSuffix("/synthetic") }, "Resume starts a run with a note")
+        // The person's Resume is the one synthetic message that passes the wake hold (F04).
+        #expect(await harness.server.syntheticDeliveries.last.map { $0.text.hasPrefix("[BelloCode resume]") && !$0.held } == true)
         let stored = try await harness.client.session(target.id.rawValue).metadata
         #expect(stored?["bellocode_interrupt"]?["held"] == false)
     }

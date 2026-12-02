@@ -29,7 +29,7 @@ things; implement T3's Auto; agents may interrupt other threads; MCP servers alw
   still ask for everything except saved grants (reviewed only once the plugin loads).
 - Non-waking synthetic input (`resume: false`) is parked in the **inbox** until the next run (probe).
 
-## Policy (`RiskPolicy`, version `bellocode-auto-5`, pure and unit-tested; precedence below, a model can override none)
+## Policy (`RiskPolicy`, version `bellocode-auto-6`, pure and unit-tested; precedence below, a model can override none)
 1. **opencode's configured denies** (never reach BelloCode).
 2. **Hard deny** (reply `reject` with the reason): BelloCode/opencode data and config (`~/.config/opencode`,
    `~/.local/share|state/opencode`, `~/Library/Application Support/BelloCode`, `bellocode-exec.json`), `~/Library/Keychains`,
@@ -49,7 +49,7 @@ things; implement T3's Auto; agents may interrupt other threads; MCP servers alw
    option neither knows read as recursive with and without a value, GW02); the same scan for `diff -r`,
    `git diff --no-index` and `git grep --no-index`/`--untracked`/`--no-exclude-standard`; paths outside the project and its worktrees
    after `~`, `..`, `cd` and symlink resolution (`/tmp` exempt for container commands); cross-project
-   (`bellocode_other_project`); agent/MCP/isolation config (`opencode.json*`, `.opencode/`, `.mcp.json`, `.devcontainer/`,
+   (`bellocode_other_project`); sending to or stopping a thread with a broader permission mode (`bellocode_broader_thread`, F05); agent/MCP/isolation config (`opencode.json*`, `.opencode/`, `.mcp.json`, `.devcontainer/`,
    `.git/hooks`, `.git/config`, `git config`, proxy/TLS env vars, firewall tools; written by output redirections or by any
    program that is not read-only, N05); credential-bearing or uploading network
    requests (auth headers, `-u`, userinfo or token query, `-d @file`, `-F file=@`, `scp`/`rsync` to hosts); destructive git

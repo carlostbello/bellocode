@@ -70,6 +70,8 @@ public final class ExtrasHub {
     @ObservationIgnored var pendingGitPushes: [String: PendingGitPush] = [:]
     /// Projects where agents may babysit merge requests without asking (`app_grant` kind gitlabBabysit).
     @ObservationIgnored var babysitGrants: Set<String> = []
+    /// Agents' `run_scheduled_task_now` calls per calling thread (F09).
+    @ObservationIgnored var runNowLimiter = RunNowLimiter()
 
     init(core: EngineCore, store: ProjectionStore, engine: Engine, configuration: EngineConfiguration) {
         self.core = core
@@ -175,6 +177,7 @@ public final class ExtrasHub {
                 return ClientMCPResult(text: "Deleted scheduled task “\(task.name)”.")
             case ExtrasTools.runScheduledTaskNow:
                 let task = try projectTask(arguments, caller)
+                try await admitRunNow(task, caller)
                 try await schedules.runNow(task.id)
                 let last = schedules.task(task.id)?.lastRun
                 return ClientMCPResult(text: "Ran “\(task.name)”: \(last?.label ?? "started")\(last?.sessionID.map { " in thread \($0.rawValue)" } ?? "").")
@@ -364,12 +367,29 @@ public final class ExtrasHub {
     private func mode(_ raw: String?, _ caller: ExtrasCaller) throws -> PermissionMode? {
         guard let raw, !raw.isEmpty else { return nil }
         guard let mode = PermissionMode(rawValue: raw) else { throw ExtrasError("permissionMode is ask, autoEdit, auto or fullAccess.") }
-        let order: [PermissionMode] = [.ask, .autoEdit, .auto, .fullAccess]
         let own = caller.permissionMode ?? .ask
-        guard order.firstIndex(of: mode)! <= order.firstIndex(of: own)! else {
+        guard !PermissionCeiling.isBroader(mode, than: own) else {
             throw ExtrasError("A scheduled task cannot get a broader permission mode (\(mode.rawValue)) than this thread's (\(own.rawValue)).")
         }
         return mode
+    }
+
+    /// An agent may run a task now only when that run is no broader than its own mode (F09, T3 Code's rule): a new
+    /// thread runs in the task's approved mode, a message into a thread under that thread's. Rate-limited per calling
+    /// thread, since each run starts work. The person runs any task from Settings ▸ Scheduled Tasks.
+    private func admitRunNow(_ task: ScheduledTask, _ caller: ExtrasCaller) async throws {
+        let runMode: PermissionMode? = switch task.destination {
+        case .newThread: task.permissionMode
+        case .thread(let thread): await core.knownSession(thread)?.permissionMode
+        }
+        let own = caller.permissionMode ?? .ask
+        if PermissionCeiling.isBroader(runMode, than: own) {
+            throw ExtrasError(
+                "“\(task.name)” runs in \((runMode ?? .ask).rawValue), broader than this thread's \(own.rawValue), so an agent here cannot run it now. Ask the user to run it from Settings ▸ Scheduled Tasks.")
+        }
+        if let refusal = runNowLimiter.admit(caller.sessionID, now: ContinuousClock.now) {
+            throw ExtrasError("Not run: \(refusal).")
+        }
     }
 
     static func rule(_ arguments: JSONValue, timeZone: TimeZone) throws -> ScheduleRule? {
@@ -859,6 +879,10 @@ extension ExtrasHub: ScheduleRunner {
 
     public func send(_ prompt: String, to thread: SessionID) async throws {
         guard let engine else { throw ExtrasError("BelloCode is shutting down.") }
+        // A stopped or interrupt-held thread stays stopped (F04): the message is not sent, and the run says why.
+        if let hold = await core.wakeHold(thread) {
+            throw ExtrasError("the thread is stopped (\(hold.reason)), so the message was not sent; resume the thread or send to it yourself")
+        }
         let running = engine.orchestration?.status(of: thread)?.isActive == true
         _ = try await engine.send(prompt, to: thread, delivery: running ? .queue : nil)
     }
