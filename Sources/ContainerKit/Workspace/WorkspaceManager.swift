@@ -436,13 +436,28 @@ public struct WorkspaceManager: Sendable {
         return workspaces + (services + agent).filter { seen.insert($0.id).inserted }
     }
 
+    /// The most exec records inspected per check (rule 5).
+    public static let maxInspectedExecs = 256
+
     /// Commands of the container that are still running (relayed programs such as local MCP servers are not counted:
     /// they run as long as opencode keeps them connected and must not keep the container from idling).
-    public func runningExecs(_ status: WorkspaceStatus) async -> Int {
+    ///
+    /// nil when that is not known (A12): an exec that could not be inspected (other than one that is gone), or more exec
+    /// records than are inspected with none of those running. Callers must not treat nil as idle.
+    public func runningExecs(_ status: WorkspaceStatus) async -> Int? {
         var running = 0
-        for id in status.execIDs.prefix(256) {
-            if let inspect = try? await client.inspectExec(id), inspect.running, !inspect.isRelayedProgram { running += 1 }
+        for id in status.execIDs.prefix(Self.maxInspectedExecs) {
+            let inspect: ExecInspect
+            do {
+                inspect = try await client.inspectExec(id)
+            } catch ContainerError.notFound {
+                continue  // finished and cleaned up
+            } catch {
+                return running > 0 ? running : nil
+            }
+            if inspect.running, !inspect.isRelayedProgram { running += 1 }
         }
+        if running == 0, status.execIDs.count > Self.maxInspectedExecs { return nil }
         return running
     }
 

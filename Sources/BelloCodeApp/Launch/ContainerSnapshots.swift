@@ -210,7 +210,7 @@ final class SnapshotWorkspaceRuntime: WorkspaceRuntime {
             CacheVolume(name: "bellocode-\(key)-cache-pip", cache: .pip, shared: false, projectDirectory: project, size: 88_400_000, users: 0),
         ]
     }
-    func runningExecs(container: String) async -> Int { 1 }
+    func runningExecs(container: String) async -> Int? { 1 }
     func listeningPorts(container: String) async throws -> [ListeningPort] {
         [ListeningPort(port: 5173, address: "127.0.0.1", pid: 412, process: "node (vite)"),
          ListeningPort(port: 5432, address: "0.0.0.0", pid: 77, process: "postgres")]

@@ -245,13 +245,10 @@ extension EnvironmentService {
         guard minutes > 0, let id = shared.compactMap(\.record.containerID).first else { return }
         let last = shared.map { $0.lastActivity ?? $0.record.lastUsed ?? .distantPast }.max() ?? .distantPast
         guard Date().timeIntervalSince(last) > TimeInterval(minutes * 60) else { return }
-        let runtimeRef = activeRuntime
-        guard await runtimeRef.runningExecs(container: id) == 0 else {
+        guard await stopForIdle(container: id) else {
             for model in shared { model.lastActivity = Date() }
             return
         }
-        _ = try? await runtimeRef.reap(container: id)
-        try? await runtimeRef.stop(container: id)
         for model in shared {
             stopBridge(model)
             model.phase = .idle
