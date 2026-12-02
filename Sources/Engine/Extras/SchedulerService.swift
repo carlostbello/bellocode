@@ -424,7 +424,8 @@ public final class SchedulerService {
     /// Runs a task now ("Run Now"); its schedule is unchanged. Like a timed run it is marked pending (with its ID)
     /// before anything is sent and settled by that ID, so every delivery gets exactly one history entry (W16): an
     /// earlier run whose record is not saved yet is recorded first, and while it cannot be, or the marker cannot be
-    /// saved, nothing is sent and this throws.
+    /// saved, nothing is sent and this throws. It sends only the definition approved when it was pressed: an edit saved
+    /// before its marker (an agent's, pending approval) is refused, not sent (W17).
     public func runNow(_ id: String) async throws {
         guard let task = task(id) else { throw ExtrasError("No scheduled task \(id).") }
         guard task.isApprovedAsDefined else { throw ExtrasError("This task waits for your approval.") }
@@ -493,7 +494,8 @@ public final class SchedulerService {
 
     // MARK: Running
 
-    /// Returns why a manual run sent nothing because it could not be recorded (W16); nil otherwise.
+    /// Returns why a manual run sent nothing because it could not be recorded (W16), or because its definition or
+    /// approval changed after it was admitted (W17); nil otherwise.
     @discardableResult
     private func execute(_ id: String, trigger: ScheduleRun.Trigger, due: Date, missed: Int) async -> String? {
         guard var task = task(id), !running.contains(id) else { return nil }
@@ -541,8 +543,11 @@ public final class SchedulerService {
                 guard await settleClaim(id, reason: "its outcome could not be recorded; it was not run again, so it cannot run twice") else { return unsaved }
             }
             let pending = PendingDispatch(runID: runID, due: due, started: started, trigger: trigger, missed: missed)
-            guard let marked = await mark(id, pending: pending) else { return unsaved }
-            task = marked
+            switch await mark(id, pending: pending, admitted: task.definition) {
+            case .marked(let marked): task = marked
+            case .unsaved: return unsaved
+            case .changed(let reason): return reason
+            }
         }
         // The ceiling is checked again at each timed run (V08), after the claim and immediately before anything is
         // sent: a destination thread widened since the approval (or a task approved before the check existed) gets
@@ -782,18 +787,33 @@ public final class SchedulerService {
         }
     }
 
+    private enum ManualMark {
+        case marked(ScheduledTask)
+        /// Another run's marker is outstanding, or the save failed.
+        case unsaved
+        /// The definition or its approval changed after this run was admitted: nothing is sent (W17).
+        case changed(String)
+    }
+
     /// Marks a manual run pending (its ID saved on the task) before anything is sent, the schedule unchanged (W16).
-    /// Returns the saved task, or nil: another run's marker is outstanding, or the save failed.
-    private func mark(_ id: String, pending: PendingDispatch) async -> ScheduledTask? {
+    /// The run sends only the definition admitted for it (`admitted`, approved when Run Now was pressed): read again
+    /// inside the serialised mutation, the task must still be approved as defined and define exactly that, or nothing is
+    /// marked or sent (W17). An agent's edit saved in between (its approval pending) is never dispatched.
+    private func mark(_ id: String, pending: PendingDispatch, admitted: ScheduleDefinition) async -> ManualMark {
         await mutating {
-            guard var task = self.task(id), task.pendingDispatch == nil else { return nil }
+            guard var task = self.task(id) else { return .changed("That scheduled task no longer exists.") }
+            guard task.isApprovedAsDefined else { return .changed("This task changed and waits for your approval; nothing was sent.") }
+            guard task.definition == admitted else {
+                return .changed("This task changed as it was starting; nothing was sent. Run it again to send the current version.")
+            }
+            guard task.pendingDispatch == nil else { return .unsaved }
             task.pendingDispatch = pending
             do {
                 try await persist(task)
-                return task
+                return .marked(task)
             } catch {
                 log.error("manual run \(id, privacy: .public) not started: its marker could not be saved")
-                return nil
+                return .unsaved
             }
         }
     }

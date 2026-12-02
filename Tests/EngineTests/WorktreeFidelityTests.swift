@@ -263,6 +263,62 @@ struct WorktreeFidelityTests {
         }
     }
 
+    /// W17 (Astra's final re-check): an old-form submodule whose `.git` is a folder inside the checkout has a local-only
+    /// branch, and its checked-out commit matches the superproject's gitlink, so the checkout is clean apart from one
+    /// untracked file. Remove (confirmed, `force`) holds everything, submodule included, and Undo restores it. With the
+    /// untracked file deleted, Redo (the same `force`) finds nothing to hold: it must not let `git worktree remove
+    /// --force` delete the submodule's repository, so it is refused as an unforced Remove is. A second Undo then finds
+    /// the worktree still there, and the submodule's local-only commit is intact throughout.
+    @Test func redoOfAConfirmedRemovalKeepsAnEmbeddedSubmoduleRepositoryOnceTheCheckoutIsClean() async throws {
+        let library = try await TempRepo.make("lib", files: ["lib.txt": "v0\n"])
+        defer { library.remove() }
+        let repo = try await TempRepo.make(files: ["a.txt": "base\n"])
+        defer { repo.remove() }
+        try Self.submodule(["add", "-q", library.path, "sub"], in: repo.path)
+        try await repo.git("commit", "-q", "-m", "add submodule")
+        let service = WorktreeService.holding(in: repo)
+        let created = try await service.create(
+            WorktreeCreation(projectDirectory: repo.path, branch: "embedded", base: "main", parentDirectory: repo.base.appending(path: "wt").path, copyOnWrite: false))
+        let directory = created.directory
+        let submodule = directory + "/sub"
+        // The old form: a clone in place, its repository a `.git` folder in the checkout, not in an admin folder.
+        try await repo.git("clone", "-q", library.path, submodule)
+        var isDirectory: ObjCBool = false
+        #expect(FileManager.default.fileExists(atPath: submodule + "/.git", isDirectory: &isDirectory) && isDirectory.boolValue)
+        let gitlink = try await repo.git("rev-parse", "HEAD:sub", in: directory).trimmingCharacters(in: .whitespacesAndNewlines)
+        try await repo.git("checkout", "-q", "-b", "local", in: submodule)
+        try Data("local\n".utf8).write(to: URL(filePath: submodule + "/lib.txt"))
+        try await repo.git("commit", "-q", "-am", "local only", in: submodule)
+        let commit = try await repo.git("rev-parse", "HEAD", in: submodule).trimmingCharacters(in: .whitespacesAndNewlines)
+        try await repo.git("checkout", "-q", "--detach", gitlink, in: submodule)
+        #expect(try await library.runner.run(["cat-file", "-e", commit], in: library.path, allowFailure: true).status != 0, "the commit is absent upstream")
+        try Data("scratch\n".utf8).write(to: URL(filePath: directory + "/notes.txt"))
+        func localCommitSurvives() async throws -> Bool {
+            try await repo.runner.run(["cat-file", "-e", commit], in: submodule, allowFailure: true).status == 0
+        }
+
+        await #expect(throws: WorktreeError.self) {
+            _ = try await service.remove(directory: directory, projectDirectory: repo.path, deleteBranch: false, force: false)
+        }
+        let removed = try await service.remove(directory: directory, projectDirectory: repo.path, deleteBranch: false, force: true)
+        #expect(removed.heldContents != nil, "the confirmed removal held the files")
+        try await service.restore(removed)  // Undo
+        #expect(try await localCommitSurvives())
+        #expect(try await repo.git("rev-parse", "local", in: submodule).trimmingCharacters(in: .whitespacesAndNewlines) == commit)
+
+        try FileManager.default.removeItem(atPath: directory + "/notes.txt")  // clean
+        #expect(try await repo.git("status", "--porcelain", "--ignored", in: directory).isEmpty, "the checkout is clean")
+        await #expect(throws: (any Error).self, "Redo is refused as an unforced Remove of the clean checkout is") {
+            _ = try await service.remove(directory: directory, projectDirectory: repo.path, deleteBranch: false, force: true)  // Redo
+        }
+        #expect(FileManager.default.fileExists(atPath: submodule + "/.git"), "the submodule's repository was not deleted")
+        #expect(try await localCommitSurvives())
+        _ = try? await service.restore(removed)  // the second Undo: the worktree is still there
+        #expect(try await localCommitSurvives(), "the local-only commit survives Undo, clean, Redo and Undo")
+        #expect(try await repo.git("rev-parse", "local", in: submodule).trimmingCharacters(in: .whitespacesAndNewlines) == commit)
+        #expect(try await repo.git("worktree", "list", "--porcelain").contains(WorktreeService.canonical(directory)))
+    }
+
     /// B1: a worktree whose submodule was never initialized there has no submodule repository to lose; it is removed.
     @Test func removeAllowsAWorktreeWithAnUninitializedSubmodule() async throws {
         let library = try await TempRepo.make("lib", files: ["lib.txt": "v0\n"])

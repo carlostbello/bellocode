@@ -92,18 +92,29 @@ public struct WorkspacePreferences: Codable, Sendable, Hashable {
 
     /// Whether `candidate` is a worktree of `projectDirectory`'s repository: its `.git` file points into the
     /// `worktrees/<id>` of the project's repository (its common git directory, which may be above the project folder:
-    /// a project opened at `repo/sample`, R4), and that record points back at it (a forged link does not). Reads files:
-    /// off the main actor.
+    /// a project opened at `repo/sample`, R4), and that record points back at it (a forged link does not). Either link
+    /// may be relative (`git worktree repair --relative-paths`, `worktree.useRelativePaths`); each is resolved as Git
+    /// resolves it, against the folder holding it: the checkout for its `.git` file, the admin folder for its `gitdir`
+    /// (1.0.3 W17). Reads files: off the main actor.
     public static func isOwnWorktree(_ candidate: String, projectDirectory: String) -> Bool {
         guard let common = LocationOwnership.projectRepository(projectDirectory),
               let link = try? String(contentsOfFile: candidate + "/.git", encoding: .utf8), link.hasPrefix("gitdir:") else { return false }
-        let gitdir = URL(filePath: link.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath().standardizedFileURL.path
+        let gitdir = resolvedLink(String(link.dropFirst(7)), in: candidate)
         guard gitdir.hasPrefix(common + "/worktrees/"),
               let back = try? String(contentsOfFile: gitdir + "/gitdir", encoding: .utf8)
         else { return false }
-        let backPath = URL(filePath: back.trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath().standardizedFileURL.path
+        let backPath = resolvedLink(back, in: gitdir)
         let candidateGit = URL(filePath: candidate + "/.git").resolvingSymlinksInPath().standardizedFileURL.path
         return backPath == candidateGit
+    }
+
+    /// A path read from a git link file, absolute or relative to `folder` (the folder holding the file), with symbolic
+    /// links resolved; empty when the file names nothing (so it matches no folder).
+    private static func resolvedLink(_ text: String, in folder: String) -> String {
+        let named = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !named.isEmpty else { return "" }
+        let path = named.hasPrefix("/") ? named : (folder as NSString).appendingPathComponent(named)
+        return URL(filePath: path).resolvingSymlinksInPath().standardizedFileURL.path
     }
 }
 
