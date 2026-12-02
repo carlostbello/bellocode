@@ -224,6 +224,36 @@ struct TerminalServiceTests {
         await fixture.stop()
     }
 
+    /// V14: creating and closing terminals with no list in flight keeps no stamps; a change made while a list is in
+    /// flight is stamped until that list resolves.
+    @Test func localChangeStampsAreKeptOnlyWhileAnOlderListIsInFlight() async throws {
+        let fixture = try await Fixture.start()
+        let server = fixture.harness.server
+        let terminals = fixture.service.terminals(for: fixture.sessionID)
+        await terminals.waitUntilLoaded()
+        await terminals.refresh()
+        for _ in 0..<5 {
+            let record = try #require(await terminals.create(directory: "/tmp/mock-project"))
+            await terminals.close(record.id)
+        }
+        #expect(terminals.localChangeStamps == 0, "no list was in flight: nothing to protect")
+
+        let list = "/api/experimental/session/\(fixture.sessionID.rawValue)/terminal"
+        await server.injectHTTPFault(HTTPFault(method: "GET", pathPrefix: list, action: .holdResponse(gate: "list"), count: 1))
+        let refreshing = Task { await terminals.refresh() }
+        let held = await waitUntilAsync(timeout: .seconds(20)) { await server.heldResponseCount(gate: "list") == 1 }
+        try #require(held)
+        let record = try #require(await terminals.create(directory: "/tmp/mock-project"))
+        #expect(terminals.localChangeStamps == 1, "the list in flight is older than this create")
+        await server.releaseResponses(gate: "list")
+        await refreshing.value
+        #expect(terminals.record(record.id)?.state == .running, "the older list does not end it")
+        #expect(terminals.localChangeStamps == 0, "dropped once that list resolved")
+        await terminals.close(record.id)
+        #expect(terminals.localChangeStamps == 0)
+        await fixture.stop()
+    }
+
     /// A10: a terminal being closed is not adopted again from a list that still has it.
     @Test func aTerminalBeingClosedIsNotAdoptedAgain() async throws {
         let fixture = try await Fixture.start()

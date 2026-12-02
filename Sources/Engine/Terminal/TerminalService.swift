@@ -117,8 +117,9 @@ public final class ThreadTerminals {
     @ObservationIgnored private var lastSave: Task<Void, Never>?
     @ObservationIgnored private var loadWaiters: [CheckedContinuation<Void, Never>] = []
     /// Counts changes to a PTY's existence or run state known here first: created, restarted, closed, exited or
-    /// ended. `changedLocally[id]` is the count at that ID's latest one, closed IDs included (tombstones). A server list
-    /// requested before it is older than our knowledge of that ID and is ignored for it (see `refresh()`, A10).
+    /// ended. `changedLocally[id]` is the count at that ID's latest one, closed IDs included (tombstones), kept only while
+    /// a list requested before it is in flight. Such a list is older than our knowledge of that ID and is ignored for it
+    /// (see `refresh()`, A10).
     @ObservationIgnored private var localClock: UInt64 = 0
     @ObservationIgnored private var changedLocally: [String: UInt64] = [:]
     /// IDs whose server DELETE is in flight: a list may still have them, and must not adopt or revive them.
@@ -463,10 +464,16 @@ public final class ThreadTerminals {
         markDirty()
     }
 
+    /// Only a list already requested can be older than this change, so the stamp is kept only while one is in flight;
+    /// a list requested later sees the change anyway (V14: no stamps pile up between refreshes).
     private func noteLocalChange(_ id: String) {
         localClock += 1
+        guard !refreshesInFlight.isEmpty else { return }
         changedLocally[id] = localClock
     }
+
+    /// Stamps held for lists in flight, for tests.
+    var localChangeStamps: Int { changedLocally.count }
 
     func streamTitleChanged(_ id: String, title: String) {
         guard let index = set.records.firstIndex(where: { $0.id == id }), set.records[index].title != title else { return }
