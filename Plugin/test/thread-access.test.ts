@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, setSystemTime, test } from "bun:test"
 import * as A from "../src/auto.ts"
 import * as L from "../src/logic.ts"
 import { makePlugin, running } from "./fake-context.ts"
@@ -292,7 +292,7 @@ describe("concurrent delegation (A17)", () => {
     await plugin.dispose()
   })
 
-  test("a reservation ends once the listing shows its child started, or after its time", () => {
+  test("a reservation ends once the listing shows its child started, or some time after its launch settled", () => {
     let now = 0
     const slots = new L.ChildReservations(1_000, () => now)
     const first = slots.reserve("p")
@@ -303,9 +303,62 @@ describe("concurrent delegation (A17)", () => {
     expect(slots.pending("p", [{ id: "c1", time: { created: 1 } }], second)).toBe(1)
     expect(slots.pending("p", [{ id: "c1", time: { created: 1, busy: 5 } }], second)).toBe(0)
     expect(slots.size).toBe(1)
+    slots.settle("p", second)
     now = 2_000
     expect(slots.pending("p", [])).toBe(0)
     expect(slots.size).toBe(0)
+  })
+
+  test("V10: a reservation still launching never expires; a settled one is pruned even if its parent goes quiet", () => {
+    let now = 0
+    const slots = new L.ChildReservations(60_000, () => now)
+    const launching = slots.reserve("p")
+    now = 60_001
+    expect(slots.pending("p", [])).toBe(1)
+    now = 10 * 60_000
+    expect(slots.pending("p", [])).toBe(1)
+    slots.settle("p", launching)
+    now += 60_001
+    // Another parent's call prunes it: nothing stays allocated for the quiet parent.
+    slots.reserve("q")
+    expect(slots.size).toBe(1)
+    expect(slots.pending("p", [])).toBe(0)
+  })
+
+  test("V10: a slow launch keeps its slot past the reservation time, and gives it back when it fails", async () => {
+    let releaseApproval = (_allowed: boolean) => {}
+    const approval = new Promise<boolean>((resolve) => (releaseApproval = resolve))
+    let asked = () => {}
+    const waiting = new Promise<void>((resolve) => (asked = resolve))
+    let first = true
+    const plugin = await makePlugin(
+      {
+        permissionAssert: async (input) => {
+          if (input.action !== "subagent" || !first) return
+          first = false
+          asked()
+          if (!(await approval)) throw new Error("The person declined.")
+        },
+      },
+      { limits: { maxActiveChildren: 1 } },
+    )
+    plugin.add({ id: "ses_caller" })
+    try {
+      const slow = rejects(plugin.run("delegate_task", { task: "a", description: "slow" }))
+      // The first call is waiting for the person; much later than the old reservation time, a second call comes.
+      await waiting
+      setSystemTime(new Date(Date.now() + 10 * 60_000))
+      const refused = await rejects(plugin.run("delegate_task", { task: "b", description: "second" }))
+      expect(refused?.message).toContain("Too many running child tasks (1 of 1)")
+      // The person declines the first: its slot comes back, and the next call starts a child.
+      releaseApproval(false)
+      expect((await slow)?.message).toContain("declined")
+      await plugin.run("delegate_task", { task: "c", description: "third" })
+      expect(plugin.calls.prompts.length).toBe(1)
+    } finally {
+      setSystemTime()
+      await plugin.dispose()
+    }
   })
 })
 

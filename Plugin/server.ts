@@ -760,15 +760,21 @@ export default {
           ["task", "description"],
         ),
         execute: async (input: any, tool: ToolContext) => {
-          // Reserved before the first await, so calls running at the same time count each other's children (A17).
+          // Reserved before the first await, so calls running at the same time count each other's children (A17). The
+          // slot is held for as long as the launch takes (approval, worktree), and given back on every failure (V10).
           const parentID = tool.sessionID
           const token = reservations.reserve(parentID)
+          let result: Awaited<ReturnType<typeof delegate>>
           try {
-            return await delegate(input, tool, token)
+            result = await delegate(input, tool, token)
           } catch (error) {
             reservations.release(parentID, token)
             throw error
           }
+          // Launched: a child still running is counted until the listing shows it; one that already finished is not.
+          if (result.metadata.status === "running") reservations.settle(parentID, token)
+          else reservations.release(parentID, token)
+          return result
         },
       },
       {
