@@ -95,6 +95,94 @@ struct FetchScriptCacheTests {
         #expect(try await Self.sha256(cache.appending(path: "opencode-9.9.9-\(Self.platform).zip").path) == zipSHA)
     }
 
+    /// W6: a run killed midway leaves its download file, its work folder and its install partial behind. The next run
+    /// removes exactly those (names this script makes, carrying a process ID that no longer runs), and nothing else: not
+    /// a running fetch's files, not names it does not make, not a folder where it makes files, not a symbolic link.
+    @Test func leftoversOfKilledRunsAreRemovedAndNothingElse() async throws {
+        let manager = FileManager.default
+        let base = manager.temporaryDirectory.appending(path: "bellocode-fetch-stale-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? manager.removeItem(at: base) }
+        // A verified archive already in the cache: no download is needed.
+        let stage = base.appending(path: "stage", directoryHint: .isDirectory)
+        try manager.createDirectory(at: stage, withIntermediateDirectories: true)
+        let binary = stage.appending(path: "opencode")
+        try Data("#!/bin/sh\necho opencode 9.9.9\n".utf8).write(to: binary)
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+        let cache = base.appending(path: "cache", directoryHint: .isDirectory)
+        try manager.createDirectory(at: cache, withIntermediateDirectories: true)
+        let zip = cache.appending(path: "opencode-9.9.9-\(Self.platform).zip")
+        try await Self.run("/usr/bin/ditto", ["-c", "-k", stage.path, zip.path])
+        let zipSHA = try await Self.sha256(zip.path)
+        let binarySHA = try await Self.sha256(binary.path)
+        let root = base.appending(path: "checkout", directoryHint: .isDirectory)
+        let scripts = root.appending(path: "Scripts", directoryHint: .isDirectory)
+        try manager.createDirectory(at: scripts, withIntermediateDirectories: true)
+        try manager.copyItem(at: Self.repositoryRoot.appending(path: "Scripts/fetch-opencode.sh"), to: scripts.appending(path: "fetch-opencode.sh"))
+        try Data("9.9.9\n".utf8).write(to: scripts.appending(path: "opencode-version"))
+        let checksums = ["darwin-arm64", "darwin-x64-baseline"].map { "9.9.9 \($0) \(zipSHA) \(binarySHA)" }.joined(separator: "\n") + "\n"
+        try Data(checksums.utf8).write(to: scripts.appending(path: "opencode-checksums"))
+        let ripgrep = ["aarch64-apple-darwin", "x86_64-apple-darwin"].map { "15.1.0 \($0) 0 0" }.joined(separator: "\n") + "\n"
+        try Data(ripgrep.utf8).write(to: scripts.appending(path: "ripgrep-checksums"))
+        let bin = base.appending(path: "bin", directoryHint: .isDirectory)
+        try manager.createDirectory(at: bin, withIntermediateDirectories: true)
+        try Data("#!/bin/bash\nexit 22\n".utf8).write(to: bin.appending(path: "curl"))
+        try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.appending(path: "curl").path)
+
+        // A process that has exited (its ID no longer runs) and one that runs (this test).
+        let ended = Process()
+        ended.executableURL = URL(filePath: "/usr/bin/true")
+        try ended.run()
+        ended.waitUntilExit()
+        let dead = ended.processIdentifier
+        let live = ProcessInfo.processInfo.processIdentifier
+        let tmp = base.appending(path: "tmp", directoryHint: .isDirectory)
+        let dest = root.appending(path: "Vendor/opencode/9.9.9", directoryHint: .isDirectory)
+        for directory in [tmp, dest] { try manager.createDirectory(at: directory, withIntermediateDirectories: true) }
+        func file(_ folder: URL, _ name: String) throws -> String {
+            let url = folder.appending(path: name)
+            try Data("x".utf8).write(to: url)
+            return url.path
+        }
+        func folder(_ parent: URL, _ name: String) throws -> String {
+            let url = parent.appending(path: name, directoryHint: .isDirectory)
+            try manager.createDirectory(at: url.appending(path: "extract", directoryHint: .isDirectory), withIntermediateDirectories: true)
+            return url.path
+        }
+        let removed = [
+            try file(cache, ".opencode-9.9.9-\(Self.platform).\(dead).Ab12Cd"),
+            try file(cache, ".ripgrep-15.1.0-aarch64-apple-darwin.\(dead).Zz9Yy8"),
+            try folder(tmp, "bellocode-fetch.\(dead).Ab12Cd"),
+            try file(dest, "opencode.partial.\(dead)"),
+        ]
+        let target = try folder(base, "target")
+        try manager.createSymbolicLink(atPath: tmp.appending(path: "bellocode-fetch.\(dead).Sy1Mln").path, withDestinationPath: target)
+        let kept = [
+            try file(cache, ".opencode-9.9.9-\(Self.platform).\(live).Ab12Cd"),
+            try file(cache, ".opencode-9.9.9-\(Self.platform).Ab12Cd"),
+            try file(cache, ".opencode-notes"),
+            try file(cache, ".opencode-9.9.9-\(Self.platform).\(dead).Ab12Cd.keep"),
+            try folder(cache, ".opencode-9.9.9-folder.\(dead).Qq1Ww2"),
+            try folder(tmp, "bellocode-fetch.\(live).Ab12Cd"),
+            try folder(tmp, "bellocode-fetch-other"),
+            try file(tmp, "bellocode-fetch.\(dead).Ab12Cd.txt"),
+            try file(dest, "opencode.partial"),
+            tmp.appending(path: "bellocode-fetch.\(dead).Sy1Mln").path, target,
+        ]
+
+        let environment = ["PATH": "\(bin.path):/usr/bin:/bin", "HOME": base.path, "BELLOCODE_DOWNLOAD_CACHE": cache.path, "TMPDIR": tmp.path + "/"]
+        let result = try await Self.run("/bin/bash", [scripts.path + "/fetch-opencode.sh"], environment: environment, allowFailure: true)
+        #expect(result.status == 0, "\(result.output)")
+        #expect(try await Self.sha256(dest.appending(path: "opencode").path) == binarySHA)
+        for path in removed { #expect(!manager.fileExists(atPath: path), "left behind: \(path)") }
+        for path in kept {
+            let exists = (try? manager.attributesOfItem(atPath: path)) != nil
+            #expect(exists, "removed: \(path)")
+        }
+        let work = try manager.contentsOfDirectory(atPath: tmp.path).filter { $0.hasPrefix("bellocode-fetch.") }.sorted()
+        #expect(work == ["bellocode-fetch.\(dead).Ab12Cd.txt", "bellocode-fetch.\(dead).Sy1Mln", "bellocode-fetch.\(live).Ab12Cd"].sorted(),
+                "this run's own work folder is gone too")
+    }
+
     static var platform: String {
         var info = utsname()
         uname(&info)
