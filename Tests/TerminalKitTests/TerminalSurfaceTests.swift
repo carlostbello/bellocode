@@ -278,6 +278,40 @@ struct TerminalSurfaceTests {
         await fixture.stop()
     }
 
+    /// NEON-02: Edit ▸ Find (⌘F, ⌘G, ⇧⌘G, ⌘E) travels the responder chain; a focused terminal and its find bar answer
+    /// it, so it never falls through to the window's transcript find.
+    @Test func findMenuSelectorsReachTheFocusedTerminal() async throws {
+        let fixture = try await Fixture.start()
+        let terminals = try await fixture.thread()
+        fixture.drawer.display(terminals, directory: "/tmp/mock-project")
+        let record = try #require(await terminals.create(directory: "/tmp/mock-project"))
+        try await waitFor("live") { fixture.workspace.existingPane(record.id)?.status == .live }
+        let pane = try fixture.pane(record.id)
+        pane.stream.send(Array("echo needle one\r".utf8))
+        try await waitFor("output") { fixture.screen(record.id).components(separatedBy: "needle").count >= 3 }
+        let find = Selector(("findInTranscript:")), next = Selector(("findNextInTranscript:"))
+        let previous = Selector(("findPreviousInTranscript:")), useSelection = Selector(("useSelectionForTranscriptFind:"))
+        #expect(fixture.window.makeFirstResponder(pane.terminalView))
+        let item = NSMenuItem(title: "Find", action: find, keyEquivalent: "f")
+        #expect(pane.terminalView.validateUserInterfaceItem(item), "⌘F is enabled for a focused terminal")
+        item.action = useSelection
+        #expect(!pane.terminalView.validateUserInterfaceItem(item), "⌘E needs a selection")
+        #expect(fixture.window.firstResponder?.tryToPerform(find, with: nil) == true)
+        #expect(pane.isFindVisible, "⌘F opens the terminal's find bar")
+        // The bar's field has focus now: ⌘G and ⇧⌘G stop at the bar and step through the terminal's matches.
+        pane.findBarSet("needle")
+        #expect(fixture.window.firstResponder?.tryToPerform(next, with: nil) == true)
+        #expect(fixture.window.firstResponder?.tryToPerform(previous, with: nil) == true)
+        #expect(fixture.window.firstResponder?.tryToPerform(useSelection, with: nil) == true, "handled (disabled) by the bar")
+        pane.hideFind()
+        // ⌘E with a selection fills the bar from it.
+        pane.terminalView.selectAll(nil)
+        #expect(fixture.window.makeFirstResponder(pane.terminalView))
+        #expect(fixture.window.firstResponder?.tryToPerform(useSelection, with: nil) == true)
+        #expect(pane.isFindVisible && pane.findBar.searchText.contains("needle"))
+        await fixture.stop()
+    }
+
     @Test func paneCacheIsBoundedAndSparesShownPanes() async throws {
         let fixture = try await Fixture.start()
         let terminals = try await fixture.thread()

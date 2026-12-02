@@ -1,3 +1,4 @@
+import AppKit
 import BelloCore
 import DiffKit
 import Foundation
@@ -67,5 +68,47 @@ struct GitShellFinalCheckTests {
         model.commit = GitCommitModel(repository: repository, generate: nil)
         try await Task.sleep(for: .milliseconds(50))
         #expect(shown == 1)
+    }
+}
+
+/// NEON-15: New Project opens a non-modal panel (it never blocks the app) whose folder defaults to the first configured
+/// code root; a failure shows in the panel and keeps what was typed.
+@Suite("New Project", .serialized, .timeLimit(.minutes(3)))
+@MainActor
+struct NewProjectPanelTests {
+    @Test func theDefaultFolderIsTheFirstCodeRoot() {
+        #expect(NewProjectModel.defaultParent(codeRoots: [], home: "/Users/a") == "/Users/a/BelloCode/Projects")
+        #expect(NewProjectModel.defaultParent(codeRoots: ["~/Code", "/srv"], home: "/Users/a") == "/Users/a/Code")
+        #expect(NewProjectModel.defaultParent(codeRoots: ["/srv/repos"], home: "/Users/a") == "/srv/repos")
+    }
+
+    @Test func aFailureStaysInThePanel() async {
+        var calls: [(String, String)] = []
+        let model = NewProjectModel(parent: "/tmp/roots") { name, parent in
+            calls.append((name, parent))
+            if calls.count == 1 { throw NewProjectError(message: "A folder named demo already exists there.") }
+            return parent + "/demo"
+        }
+        #expect(!model.canCreate, "a name is needed")
+        model.name = "  demo "
+        #expect(await model.submit() == nil)
+        #expect(model.error == "A folder named demo already exists there.")
+        #expect(model.name == "  demo ", "what was typed stays")
+        #expect(await model.submit() == "/tmp/roots/demo")
+        #expect(model.error == nil)
+        #expect(calls.map(\.0) == ["demo", "demo"])
+    }
+
+    @Test func newProjectIsANonModalPanelInTheCodeRoot() async throws {
+        let shell = try await IntegratedShellTests.Shell.start()
+        defer { Task { await shell.stop() } }
+        let controller = shell.controller
+        shell.engine.codeRoots = CodeRoots(["/tmp/bellocode-roots-test"])
+        controller.presentNewProject()
+        // runModal would not return here until the alert closed.
+        #expect(NSApp.modalWindow == nil)
+        #expect(controller.gitUI.panel?.title == "New Project")
+        #expect(controller.gitUI.newProject?.parent == "/tmp/bellocode-roots-test")
+        controller.closeGitPanel()
     }
 }

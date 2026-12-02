@@ -51,6 +51,9 @@ public final class PendingRequestStackModel {
     /// Requests whose "Deny with note" field is open, and the notes typed.
     public var noteOpen: Set<String> = []
     public var notes: [String: String] = [:]
+    /// The failure of the last reply to each request, kept while it is pending. Never the thread's other errors (an
+    /// earlier failed send is not this card's failure, NEON-16).
+    public private(set) var replyErrors: [String: String] = [:]
     @ObservationIgnored private var forms: [String: QuestionFormModel] = [:]
     /// Typed secret values not yet saved, per request (memory only; cleared on save, decline and resolution).
     @ObservationIgnored private var secretDrafts: [String: SecretDraft] = [:]
@@ -128,6 +131,7 @@ public final class PendingRequestStackModel {
         guard !source.submittingRequestIDs.contains(request.id.rawValue) else { return }
         let note = reply == .reject ? notes[request.id.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         await source.reply(to: request.id, reply, message: note?.isEmpty == false ? note : nil)
+        noteReplyOutcome(request.id.rawValue)
         cleanUp()
     }
 
@@ -137,6 +141,7 @@ public final class PendingRequestStackModel {
         let form = form(for: question)
         guard form.validateForSubmit(), !source.submittingRequestIDs.contains(question.id.rawValue) else { return false }
         await source.answer(question.id, form.answers())
+        noteReplyOutcome(question.id.rawValue)
         cleanUp()
         return true
     }
@@ -144,6 +149,7 @@ public final class PendingRequestStackModel {
     public func dismiss(_ question: QuestionRequest) async {
         guard !source.submittingRequestIDs.contains(question.id.rawValue) else { return }
         await source.dismiss(question.id)
+        noteReplyOutcome(question.id.rawValue)
         cleanUp()
     }
 
@@ -179,13 +185,20 @@ public final class PendingRequestStackModel {
         for (id, draft) in secretDrafts where !ids.contains(id) { draft.text = "" }
         secretDrafts = secretDrafts.filter { ids.contains($0.key) }
         notes = notes.filter { ids.contains($0.key) }
+        replyErrors = replyErrors.filter { ids.contains($0.key) }
         noteOpen.formIntersection(ids)
         expandedDetails.formIntersection(ids)
         if let currentID, !ids.contains(currentID) { self.currentID = nil }
     }
 
-    /// The error of the last failed reply, shown on the card while the request is still pending.
-    public var replyError: String? { source.lastError?.userMessage }
+    /// The error of the last failed reply to `id`, shown on its card while the request is still pending.
+    public func replyError(for id: String) -> String? { replyErrors[id] }
+
+    /// Records how the reply just made to `id` ended: the source reports each call's outcome in `lastError` (nil after
+    /// a success).
+    func noteReplyOutcome(_ id: String) {
+        replyErrors[id] = source.lastError?.userMessage
+    }
 }
 
 /// The secure field's text for one secret card. Lives only in memory and is cleared as soon as it is used.

@@ -376,6 +376,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             composerRunning: container.composerController.map { $0.runState != .idle } ?? false,
             isTerminalVisible: !split.contentSplit.drawerItem.isCollapsed,
             hasUnconfirmedSend: container.context?.thread?.unconfirmedSends.contains { $0.state == .unknown } ?? false,
+            queuedSteerable: container.queuedPrompts?.steerableID != nil,
+            queuedRemovable: container.queuedPrompts?.removableID != nil,
             availableRequestCommands: Set(RequestCommand.allCases.filter { container.requestStackController?.model?.canPerform($0) ?? false }),
             terminalAvailable: terminals?.hasContext ?? false, terminalSelected: terminals?.activeHasTerminal ?? false,
             terminalHasSelectedText: terminals?.activeHasSelection ?? false,
@@ -387,7 +389,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
                   terminalFocused: terminals?.focusIsInTerminal ?? false)
     }
 
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { validate(menuItem, event: NSApp.currentEvent) }
+
+    /// `event`: what is being handled now; a key-down for the item's key means it is matched as a typed shortcut.
+    func validate(_ menuItem: NSMenuItem, event: NSEvent?) -> Bool {
         if menuItem.action == #selector(toggleSidebar(_:)) || menuItem.action == #selector(toggleInspector(_:)) {
             return split.validateUserInterfaceItem(menuItem)
         }
@@ -401,6 +406,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             menuItem.title = context.title(for: command)
         }
         if let checked = command.isChecked(in: context) { menuItem.state = checked ? .on : .off }
+        // A typed key equivalent whose item validates disabled is not consumed: the focused view keeps the key.
+        if let event, event.type == .keyDown, !menuItem.keyEquivalent.isEmpty,
+            event.charactersIgnoringModifiers?.lowercased() == menuItem.keyEquivalent.lowercased(),
+            !context.allowsTypedShortcut(command)
+        {
+            return false
+        }
         return context.isEnabled(command)
     }
 
@@ -552,6 +564,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             } else {
                 Task { await workspace.threadModel(id).stop() }
             }
+        case .attachFiles:
+            container.composerController?.composer.attachFiles(nil)
+        case .steerQueuedPrompt:
+            container.queuedPrompts?.steerOldest()
+        case .removeQueuedPrompt:
+            container.queuedPrompts?.removeLatest()
         case .retryUnconfirmed:
             guard let thread = container.context?.thread,
                   let send = thread.unconfirmedSends.first(where: { $0.state == .unknown }) else { return }
@@ -622,6 +640,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     @objc func steerPrompt(_ sender: Any?) { perform(.steerFollowUp) }
     @objc func stopAgent(_ sender: Any?) { perform(.stopRun) }
     @objc func retryUnconfirmedSend(_ sender: Any?) { perform(.retryUnconfirmed) }
+    @objc func attachFiles(_ sender: Any?) { perform(.attachFiles) }
+    @objc func steerOldestQueuedPrompt(_ sender: Any?) { perform(.steerQueuedPrompt) }
+    @objc func removeLatestQueuedPrompt(_ sender: Any?) { perform(.removeQueuedPrompt) }
     @objc func chooseModel(_ sender: Any?) { perform(.chooseModel) }
     @objc func choosePermissionMode(_ sender: Any?) { perform(.permissionMode) }
     @objc func togglePlanMode(_ sender: Any?) { perform(.togglePlan) }
@@ -751,21 +772,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
     }
 
-    /// F6 / ⇧F6: sidebar → transcript → requests (when any are pending) → composer (regions that exist and are
-    /// visible).
+    /// F6 / ⇧F6: sidebar → transcript → requests (when any are pending) → composer → terminal drawer → right panel
+    /// (regions that exist and are visible). A region that refuses focus is skipped.
     func cycleFocus(forward: Bool) {
         guard let window else { return }
-        var regions: [NSView] = []
-        if !split.sidebarItem.isCollapsed { regions.append(sidebar.outlineView) }
-        if let transcript = container.transcriptFocusView { regions.append(transcript) }
-        if let requests = container.requestFocusView { regions.append(requests) }
-        if let composer = container.composerFocusView { regions.append(composer) }
-        if !split.contentSplit.drawerItem.isCollapsed, let terminal = terminals?.drawerFocusView { regions.append(terminal) }
+        // Each region: the view that holds it (to find where focus is) and the view that takes focus.
+        var regions: [(area: NSView, focus: NSView)] = []
+        func add(_ view: NSView?, in area: NSView? = nil) { if let view { regions.append((area ?? view, view)) } }
+        if !split.sidebarItem.isCollapsed { add(sidebar.outlineView) }
+        add(container.transcriptFocusView)
+        add(container.requestFocusView)
+        add(container.composerFocusView)
+        if !split.contentSplit.drawerItem.isCollapsed { add(terminals?.drawerFocusView) }
+        if !split.panelItem.isCollapsed, rightPanel.isViewLoaded { add(rightPanel.focusView, in: rightPanel.view) }
         guard !regions.isEmpty else { return }
         let responder = window.firstResponder as? NSView
-        let current = regions.firstIndex { region in responder.map { $0 === region || $0.isDescendant(of: region) } ?? false }
-        let next = current.map { (forward ? $0 + 1 : $0 - 1 + regions.count) % regions.count } ?? 0
-        window.makeFirstResponder(regions[next])
+        let current = regions.firstIndex { region in responder.map { $0 === region.area || $0.isDescendant(of: region.area) } ?? false }
+        let count = regions.count
+        let start = current.map { forward ? $0 + 1 : $0 - 1 + count } ?? 0
+        for step in 0..<count {
+            let next = (start + (forward ? step : count - step)) % count
+            if next != current, window.makeFirstResponder(regions[next].focus) { return }
+        }
     }
 
     private func presentAddProjectPanel() {

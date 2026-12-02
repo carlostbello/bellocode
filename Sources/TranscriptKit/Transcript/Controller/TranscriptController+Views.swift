@@ -69,33 +69,34 @@ extension TranscriptController {
         container.onAppearanceChange = { [weak self] in self?.appearanceChanged() }
 
         let center = NotificationCenter.default
-        observers.append(
+        observe(center,
             center.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated { self?.boundsChanged() }
             })
-        observers.append(
+        observe(center,
             center.addObserver(forName: NSView.frameDidChangeNotification, object: scrollView.contentView, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated { self?.clipFrameChanged() }
             })
-        observers.append(
+        observe(center,
             center.addObserver(forName: NSScrollView.willStartLiveScrollNotification, object: scrollView, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated { self?.liveScrolling = true }
             })
-        observers.append(
+        observe(center,
             center.addObserver(forName: NSScrollView.didEndLiveScrollNotification, object: scrollView, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.liveScrolling = false
                     self?.evaluateFollow()
                 }
             })
-        observers.append(
-            NSWorkspace.shared.notificationCenter.addObserver(
-                forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: nil
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        observe(workspaceCenter,
+            workspaceCenter.addObserver(
+                forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated { self?.appearanceChanged() }
             })
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
-            observers.append(
+            observe(center,
                 center.addObserver(forName: name, object: nil, queue: nil) { [weak self] notification in
                     let window = notification.object as? NSWindow
                     let identifier = window.map(ObjectIdentifier.init)

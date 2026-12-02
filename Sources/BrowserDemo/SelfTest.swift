@@ -585,7 +585,7 @@ extension SelfTest {
         let result = (await eval("result.textContent")).stringValue ?? ""
         check("inspect mode swallows the click (form not submitted)", !result.contains("Confirmation"), result)
         var committed: BrowserPick?
-        harness.workspace.onPick = { pick, _ in committed = pick }
+        harness.workspace.onPick = { pick, _ in committed = pick; return true }
         harness.workspace.commitPick(note: "Make this button larger")
         check("note travels with the pick to the composer", committed?.note == "Make this button larger" && committed?.contextText.contains("Selector: #submit") == true)
     }

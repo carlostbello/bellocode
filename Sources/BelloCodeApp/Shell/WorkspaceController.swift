@@ -203,8 +203,18 @@ final class WorkspaceController {
     func projectItem(directory: String) -> ProjectItem? { engine.root.projects.first { $0.directory == directory } }
 
     func projectItem(for session: Session) -> ProjectItem? {
-        engine.root.projects.first { $0.projectID == session.projectID }
-            ?? engine.root.projects.first { session.directory.hasPrefix($0.directory) }
+        if let item = engine.root.projects.first(where: { $0.projectID == session.projectID }) { return item }
+        let root = Self.enclosingRoot(of: session.directory, in: engine.root.projects.map(\.directory))
+        return root.flatMap(projectItem(directory:))
+    }
+
+    /// The folder among `roots` that holds `directory`, on a path boundary (`/src/app` does not hold `/src/app-v2`);
+    /// the deepest one when they nest (NEON-05).
+    nonisolated static func enclosingRoot(of directory: String, in roots: [String]) -> String? {
+        roots.filter { root in
+            let trimmed = root.count > 1 && root.hasSuffix("/") ? String(root.dropLast()) : root
+            return directory == trimmed || directory.hasPrefix(trimmed == "/" ? "/" : trimmed + "/")
+        }.max { $0.count < $1.count }
     }
 
     func projectModel(_ item: ProjectItem) -> ProjectModel? { item.projectID.flatMap { engine.root.project($0) } }

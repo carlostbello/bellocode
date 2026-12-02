@@ -62,8 +62,9 @@ extension ThreadModel: AgentModeSource {}
 public struct PermissionModePicker: View {
     @Environment(\.agentUIStyle) private var style
     let source: any AgentModeSource
-    /// Primary agents to offer (from the catalog); `build` and `plan` when empty.
-    let agents: [AgentEntry]
+    /// Primary agents to offer (from the catalog); `build` and `plan` when empty. Read on each render, so a catalog
+    /// that arrives or changes later (an observable read) shows without remounting the control (NEON-08).
+    let agents: @MainActor () -> [AgentEntry]
     @StateObject private var isOpen = ViewState(false)
     @StateObject private var pending = ViewState<PermissionMode?>(nil)
     @StateObject private var highlighted = ViewState(PermissionMode.ask)
@@ -72,14 +73,20 @@ public struct PermissionModePicker: View {
 
     /// - Parameter trigger: lets the host open the popover from a menu item.
     public init(source: any AgentModeSource, agents: [AgentEntry] = [], trigger: PopoverTrigger = PopoverTrigger()) {
+        self.init(source: source, liveAgents: { agents }, trigger: trigger)
+    }
+
+    /// - Parameter liveAgents: the current primary agents, read on every render (pass a catalog lookup).
+    public init(source: any AgentModeSource, liveAgents: @escaping @MainActor () -> [AgentEntry], trigger: PopoverTrigger = PopoverTrigger()) {
         self.source = source
-        self.agents = agents
+        self.agents = liveAgents
         self.trigger = trigger
     }
 
     private var current: PermissionMode? { pending.value ?? source.session?.permissionMode }
 
     public var body: some View {
+        let agents = self.agents()
         Button {
             highlighted.value = current ?? .ask
             isOpen.value.toggle()
@@ -177,25 +184,8 @@ public struct PermissionModePopover: View {
             }
             SwiftUI.Color.ds.border.frame(height: 1).padding(.horizontal, DS.Space.s4)
             sectionHeader("Agent")
-            HStack(spacing: DS.Space.s12) {
-                ForEach(agentChoices, id: \.id) { choice in
-                    let isOn = (agent ?? "build") == choice.id
-                    Button {
-                        chooseAgent(choice.id)
-                    } label: {
-                        HStack(spacing: DS.Space.s8) {
-                            DSToggleMark(kind: .radio, isOn: isOn)
-                            Text(choice.name).font(.ds(.body)).foregroundStyle(SwiftUI.Color.ds.text)
-                        }
-                        .frame(minHeight: DS.Size.menuRow)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(choice.detail)
-                    .accessibilityAddTraits(isOn ? .isSelected : [])
-                }
-            }
-            .padding(.horizontal, DS.Space.s8)
+            AgentChoicesView(choices: agentChoices, agent: agent, chooseAgent: chooseAgent)
+                .padding(.horizontal, DS.Space.s8)
             HStack(spacing: DS.Space.s4) {
                 DSKbdView(AgentShortcut.togglePlan.display)
                 Text("toggles plan and build")
@@ -301,5 +291,39 @@ public struct PlanModeToggle: View {
               : "Build agent: can change files. Switch to plan (\(AgentShortcut.togglePlan.display))")
         .accessibilityLabel("Agent")
         .accessibilityValue(isPlan ? "Plan, read-only" : "Build")
+    }
+}
+
+/// The agent radio choices: one row when they fit the popover, otherwise one per line (custom agents can make 4 or
+/// more, or long names; NEON-08).
+struct AgentChoicesView: View {
+    let choices: [(id: String, name: String, detail: String)]
+    let agent: String?
+    let chooseAgent: (String) -> Void
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: DS.Space.s12) { buttons }
+            VStack(alignment: .leading, spacing: 0) { buttons }
+        }
+    }
+
+    private var buttons: some View {
+        ForEach(choices, id: \.id) { choice in
+            let isOn = (agent ?? "build") == choice.id
+            Button {
+                chooseAgent(choice.id)
+            } label: {
+                HStack(spacing: DS.Space.s8) {
+                    DSToggleMark(kind: .radio, isOn: isOn)
+                    Text(choice.name).font(.ds(.body)).foregroundStyle(SwiftUI.Color.ds.text).lineLimit(1)
+                }
+                .frame(minHeight: DS.Size.menuRow)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(choice.detail)
+            .accessibilityAddTraits(isOn ? .isSelected : [])
+        }
     }
 }

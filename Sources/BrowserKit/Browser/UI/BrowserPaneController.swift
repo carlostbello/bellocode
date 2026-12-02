@@ -132,8 +132,9 @@ public final class BrowserPaneController: NSViewController {
         if observedSet !== set {
             if let observerID { observedSet?.removeObserver(observerID) }
             observerID = set?.observe { [weak self] tab, change in self?.setChanged(tab, change) }
+            // The thread being left stops picking (a picking tab is exempt from the live budget, NEON-04).
+            observedSet?.stopPicking()
             observedSet = set
-            set?.stopPicking()
             hideFind()
         }
         self.set = set
@@ -298,7 +299,7 @@ public final class BrowserPaneController: NSViewController {
             let element = "<\(pending.pick.tag)>\(pending.pick.name.isEmpty ? "" : " “\(pending.pick.name.prefix(40))”")"
             bar.configure(
                 id: "pick-\(pending.pick.selector)", symbol: "text.bubble", tone: .accent, message: "Picked \(element). Add a note for the agent:",
-                fields: [(placeholder: "What should change?", secure: false, value: "")],
+                fields: [(placeholder: "What should change?", secure: false, value: pending.pick.note)],
                 actions: [
                     .init(title: "Discard") { [weak self] in self?.workspace.discardPick() },
                     .init(title: "Add to Composer", isDefault: true) { [weak self, weak bar] in self?.workspace.commitPick(note: bar?.textFields.first?.stringValue ?? "") },

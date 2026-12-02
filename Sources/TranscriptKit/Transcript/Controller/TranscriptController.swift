@@ -63,6 +63,8 @@ public final class TranscriptController: NSObject, NSTableViewDataSource, NSTabl
     var segmentCache: [MessageID: (revision: Int, turn: MessageID?, segments: [RowBuilder.Segment])] = [:]
     var reasoningStarts: [PartID: CFTimeInterval] = [:]
     var reasoningDurations: [PartID: TimeInterval] = [:]
+    /// Insertion order of `reasoningDurations` (oldest first), for eviction.
+    var reasoningDurationOrder: [PartID] = []
     var lastRunning = false
     var isReady = false
 
@@ -207,7 +209,11 @@ public final class TranscriptController: NSObject, NSTableViewDataSource, NSTabl
     /// Cached `NSWorkspace.isVoiceOverEnabled` (asking costs up to milliseconds; configure needs it per row).
     var isVoiceOverRunning = NSWorkspace.shared.isVoiceOverEnabled
     var voiceOverObservation: NSKeyValueObservation?
-    var observers: [any NSObjectProtocol] = []
+    /// Each token with the centre it was added to: a token is removed from its own centre (NEON-03; NSWorkspace's
+    /// centre is not `NotificationCenter.default`).
+    var observers: [(center: NotificationCenter, token: any NSObjectProtocol)] = []
+
+    func observe(_ center: NotificationCenter, _ token: any NSObjectProtocol) { observers.append((center, token)) }
     public var onMeasureAllFinished: (() -> Void)?
     var lastHeaderHeight: CGFloat = TranscriptMetrics.topPadding
 
@@ -303,7 +309,7 @@ public final class TranscriptController: NSObject, NSTableViewDataSource, NSTabl
         voiceOverObservation = nil
         if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
         eventMonitor = nil
-        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        for observer in observers { observer.center.removeObserver(observer.token) }
         observers.removeAll()
         tableView.dataSource = nil
         tableView.delegate = nil
@@ -524,6 +530,17 @@ public final class TranscriptController: NSObject, NSTableViewDataSource, NSTabl
         return false
     }
 
+    static let reasoningDurationLimit = 1_024
+
+    /// Keeps a reasoning part's duration, evicting the oldest beyond the limit (F13: emptying the whole table at the
+    /// limit erased every earlier "Thought for N s" at once).
+    func recordReasoningDuration(_ duration: TimeInterval, for id: PartID) {
+        if reasoningDurations.updateValue(duration, forKey: id) == nil { reasoningDurationOrder.append(id) }
+        while reasoningDurationOrder.count > Self.reasoningDurationLimit {
+            reasoningDurations[reasoningDurationOrder.removeFirst()] = nil
+        }
+    }
+
     /// Times reasoning the transcript sees streaming (BelloCore parts carry no timestamps).
     func noteReasoning(_ message: Message) {
         for part in message.parts {
@@ -531,8 +548,7 @@ public final class TranscriptController: NSObject, NSTableViewDataSource, NSTabl
             if part.isStreaming {
                 if reasoningStarts[part.id] == nil { reasoningStarts[part.id] = CACurrentMediaTime() }
             } else if let start = reasoningStarts.removeValue(forKey: part.id) {
-                reasoningDurations[part.id] = CACurrentMediaTime() - start
-                if reasoningDurations.count > 1_024 { reasoningDurations.removeAll() }
+                recordReasoningDuration(CACurrentMediaTime() - start, for: part.id)
             }
         }
     }

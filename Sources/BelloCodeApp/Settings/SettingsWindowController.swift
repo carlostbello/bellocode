@@ -33,6 +33,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     let root: SettingsRootViewController
     private(set) var panes: [SettingsPane]
+    static let frameName = "BelloCodeSettings2"
+    /// No saved frame was found: centre on the first showing only.
+    private var needsCentering: Bool
 
     init(
         settings: AppSettings, auth: AuthService?, importSource: CredentialImportSource?, engine: Engine? = nil,
@@ -214,7 +217,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.setContentSize(NSSize(width: 860, height: 620))
         window.title = "Settings"
         window.isReleasedWhenClosed = false
-        window.setFrameAutosaveName("BelloCodeSettings2")
+        // A saved frame is restored here; without one the window is centred once, on its first showing (NEON-14).
+        needsCentering = !window.setFrameUsingName(Self.frameName)
+        window.setFrameAutosaveName(Self.frameName)
         super.init(window: window)
         window.delegate = self
         root.onSelect = { [weak window] pane in window?.title = pane.title }
@@ -228,7 +233,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         if let pane { root.select(pane) } else { root.selectIfNeeded() }
         window?.title = root.selectedPane?.title ?? "Settings"
         showWindow(nil)
-        window?.center()
+        // Only the first time without a saved frame: reopening keeps where the person put it (UX rule 9).
+        if needsCentering {
+            window?.center()
+            needsCentering = false
+        }
     }
 
     var selectedPaneID: String? { root.selectedPane?.id }

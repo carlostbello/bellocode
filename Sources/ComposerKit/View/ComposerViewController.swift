@@ -54,6 +54,9 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
     private let rootStack = NSStackView()
     private let strip = AttachmentStripView()
     private var errorView: ComposerErrorView!
+    /// An error the composer found itself (a refused attachment, a prompt over the length limit). Kept until the
+    /// person edits, attaches or dismisses, so a refresh does not erase it before it is read (NEON-11).
+    private var localError: String?
     private let controlsBar = NSStackView()
     private let sendButton = ComposerSendButton()
     private let stopButton = ComposerSendButton()
@@ -76,7 +79,8 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
     private var dismissedQueryLocation: Int?
     private var lastLayoutWidth: CGFloat = 0
     private var lastWindowHeight: CGFloat = 0
-    private var observers: [any NSObjectProtocol] = []
+    /// Each token with the centre it was added to, so it is removed from that centre (NEON-03).
+    private(set) var observers: [(center: NotificationCenter, token: any NSObjectProtocol)] = []
     private var lastAnnouncedCompletion: String?
 
     public init(style: ComposerStyle = ComposerStyle(), configuration: ComposerConfiguration = ComposerConfiguration()) {
@@ -94,7 +98,7 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
     isolated deinit {
         heightTask?.cancel()
         spellTask?.cancel()
-        observers.forEach(NotificationCenter.default.removeObserver)
+        for observer in observers { observer.center.removeObserver(observer.token) }
         completionPanel?.orderOut(nil)
     }
 
@@ -120,7 +124,10 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         strip.onRemove = { [weak self] id in self?.removeAttachment(id: id) }
         strip.isHidden = true
         errorView.isHidden = true
-        errorView.onDismiss = { [weak self] in self?.controller.dismissError() }
+        errorView.onDismiss = { [weak self] in
+            self?.localError = nil
+            self?.controller.dismissError()
+        }
         errorView.onRetry = { [weak self] in self?.controller.retryDraftLoad() }
 
         buildControlsBar()
@@ -158,6 +165,7 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         installContextLine()
 
         controller.sendKey = configuration.sendKey
+        textView.setAccessibilityHelp(Self.accessibilityHelp(sendKey: configuration.sendKey))
         controller.draftSaveDelay = configuration.draftSaveDelay
         controller.currentDraft = { [weak self] in self?.currentDraft() ?? .empty }
         controller.applyDraft = { [weak self] draft in self?.apply(draft) }
@@ -207,7 +215,6 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         textView.smartInsertDeleteEnabled = false
         textView.isContinuousSpellCheckingEnabled = configuration.spellChecking != .off
         textView.setAccessibilityLabel("Message")
-        textView.setAccessibilityHelp("Return sends. Shift-Return adds a line. Type @ to mention a file or / for a command.")
         applyTextStyle(to: textView)
         return textView
     }
@@ -296,14 +303,15 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         let refreshFocus: @Sendable (Notification) -> Void = { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshFocus() }
         }
-        observers.append(center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main, using: refreshFocus))
-        observers.append(center.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main, using: refreshFocus))
-        observers.append(
-            NSWorkspace.shared.notificationCenter.addObserver(
+        observers.append((center, center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main, using: refreshFocus)))
+        observers.append((center, center.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main, using: refreshFocus)))
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        observers.append((workspaceCenter,
+            workspaceCenter.addObserver(
                 forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated { self?.applyStyle() }
-            })
+            }))
     }
 
     public override func viewDidLayout() {
@@ -353,7 +361,17 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         strip.chipViews.forEach { $0.needsDisplay = true }
     }
 
+    /// VoiceOver help for the message field, from the send-key setting (NEON-16).
+    static func accessibilityHelp(sendKey: SendKey) -> String {
+        let keys = switch sendKey {
+        case .returnKey: "Return sends. Shift-Return adds a line."
+        case .commandReturn: "Command-Return sends. Return adds a line."
+        }
+        return keys + " Type @ to mention a file or / for a command."
+    }
+
     private func applyConfiguration() {
+        textView?.setAccessibilityHelp(Self.accessibilityHelp(sendKey: configuration.sendKey))
         controller.sendKey = configuration.sendKey
         controller.draftSaveDelay = configuration.draftSaveDelay
         completion.providers = configuration.completionProviders
@@ -497,6 +515,7 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         }
         undo.setActionName(actionName)
         attachments = list
+        localError = nil
         showAttachments()
         let added = list.items.filter { item in !old.items.contains { $0.id == item.id } }
         if !added.isEmpty { announce(added.map(\.accessibilityDescription).joined(separator: ". ") + " added") }
@@ -510,6 +529,7 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
     }
 
     private func showLocalError(_ message: String) {
+        localError = message
         errorView.show(message)
         errorView.isHidden = false
         announce(message)
@@ -684,10 +704,12 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         let status = controller.pendingSends > 0 ? "Sending…" : loading && !controller.draftLoadFailed ? "Loading draft…" : ""
         statusLabel.stringValue = status
         statusLabel.isHidden = status.isEmpty
+        // A refusal because the draft was loading ends with that state: superseded by a load failure, or gone once loaded.
+        if controller.draftLoadError != nil || !loading, localError == AttachmentList.Rejection.draftLoading.message { localError = nil }
         if let failure = controller.draftLoadError {
             errorView.show(failure, retryable: true)
             errorView.isHidden = false
-        } else if let message = controller.errorMessage {
+        } else if let message = controller.errorMessage ?? localError {
             errorView.show(message)
             errorView.isHidden = false
         } else if !errorView.isHidden, errorView.label.stringValue != "" {
@@ -976,6 +998,7 @@ extension ComposerViewController: NSTextViewDelegate, ComposerTextViewOwner, NST
                 storage.addAttributes(baseAttributes, range: range)
             }
         }
+        localError = nil
         if !errorView.isHidden, controller.errorMessage == nil { errorView.isHidden = true }
         controller.draftDidChange()
         scheduleHeightUpdate()

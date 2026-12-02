@@ -31,8 +31,10 @@ public enum AgentUIFactories {
 
     /// The permission-mode control for the composer's controls bar (⇧⌘A opens it).
     public static func permissionModeControl(thread: ThreadModel, engine: Engine, style: AgentUIStyle = .standard) -> NSView {
-        let agents = engine.root.catalog.catalog(for: thread.session?.directory ?? "")?.primaryAgents ?? []
-        return host(PermissionModePicker(source: thread, agents: agents), style: style)
+        host(PermissionModePicker(
+            source: thread,
+            liveAgents: { [weak engine, weak thread] in engine?.root.catalog.catalog(for: thread?.session?.directory ?? "")?.primaryAgents ?? [] }),
+            style: style)
     }
 
     /// The Plan/Build switch for the controls bar (⌥⌘P).

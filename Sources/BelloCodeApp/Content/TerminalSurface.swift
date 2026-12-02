@@ -167,7 +167,9 @@ final class TerminalSurfaces: TerminalWorkspaceDelegate {
     func moveToOtherPlace() { activeSurface?.moveSelectedToOtherPlace() }
     func sendSelectionToComposer() { activeSurface?.sendSelectionToComposer() }
 
+    /// Splits the drawer (split is the drawer's; a focused right-panel terminal is not split behind its back, NEON-10).
     func toggleSplit() {
+        guard panel?.containsFocus != true else { return NSSound.beep() }
         if shell?.isTerminalDrawerVisible == false { shell?.setTerminalDrawer(visible: true, height: terminals?.set.drawerHeight) }
         drawer?.toggleSplit()
     }

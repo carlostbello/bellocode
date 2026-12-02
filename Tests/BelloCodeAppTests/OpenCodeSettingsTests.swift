@@ -136,3 +136,20 @@ struct OpenCodeSettingsTests {
         }
     }
 }
+
+/// NEON-14: reopening Settings keeps the window where the person moved it (the frame is autosaved; it is centred only
+/// on a first showing without a saved frame).
+@MainActor @Suite(.serialized) struct SettingsWindowPlacementTests {
+    @Test func reopeningKeepsTheMovedFrame() throws {
+        _ = NSApplication.shared
+        let controller = SettingsWindowController(settings: AppSettings(defaults: nil), auth: nil, importSource: nil)
+        controller.show(pane: "general")
+        let window = try #require(controller.window)
+        let moved = NSPoint(x: window.frame.minX + 37, y: window.frame.minY - 23)
+        window.setFrameOrigin(moved)
+        controller.close()
+        controller.show(pane: "general")
+        #expect(window.frame.origin == moved, "not re-centred")
+        controller.close()
+    }
+}

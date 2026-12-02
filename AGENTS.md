@@ -44,8 +44,10 @@ Read [docs/PLAN.md](docs/PLAN.md) first, then the research file for the area you
 7. AppKit and presentation state are `@MainActor`. Parsing, decoding, highlighting, diffing and I/O run off it and
    hand back immutable `Sendable` values.
 8. Check cancellation and a session/generation ID before applying an async result.
-9. Tasks are owned by a session or window and cancelled with it. No `Task.detached` or `@unchecked Sendable` as a
-   shortcut.
+9. Tasks are owned by a session or window and cancelled with it. No `Task.detached`, `@unchecked Sendable` or
+   `nonisolated(unsafe)` as a shortcut. The recorded exceptions, which `UnsafeIsolationGuardTests` enforces, are
+   `nonisolated(unsafe)` locals that carry a non-Sendable AppKit value out of `MainActor.assumeIsolated`, inside an
+   override that AppKit declares nonisolated and calls on the main thread (DiffKit accessibility).
 10. `AsyncStream` buffering is storage policy, not backpressure.
 11. Parse SSE to the WHATWG specification, including arbitrary byte boundaries and multi-line data.
 12. A reconnect is not a replay. After any gap, rebuild from the list endpoints.

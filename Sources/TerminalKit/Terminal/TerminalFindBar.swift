@@ -13,7 +13,7 @@ protocol TerminalFindBarDelegate: AnyObject {
 /// "3 of 12" (`meta text3`, tabular), previous / next icon buttons, a "Match case" toggle (Aa, on = `fillHover`) and a
 /// ghost Done. Return finds the next match, ⇧Return the previous, Escape closes and returns focus to the terminal.
 @MainActor
-final class TerminalFindBar: NSView, NSTextFieldDelegate {
+final class TerminalFindBar: NSView, NSTextFieldDelegate, NSUserInterfaceValidations {
     weak var delegate: (any TerminalFindBarDelegate)?
     private let input = DSTextField(style: .search, placeholder: "Find in terminal")
     private var field: NSTextField { input.field }
@@ -106,6 +106,22 @@ final class TerminalFindBar: NSView, NSTextFieldDelegate {
     @objc private func fieldChanged() { delegate?.findBarDidChange(self) }
     @objc private func previousMatch() { delegate?.findBar(self, next: false) }
     @objc private func nextMatch() { delegate?.findBar(self, next: true) }
+
+    // ⌘G / ⇧⌘G / ⌘F while the field has focus: the Edit ▸ Find items travel the responder chain and stop here, so they
+    // act on this terminal and not on the transcript (rule 14).
+    @objc func findInTranscript(_ sender: Any?) { focus() }
+    @objc func findNextInTranscript(_ sender: Any?) { nextMatch() }
+    @objc func findPreviousInTranscript(_ sender: Any?) { previousMatch() }
+    @objc func useSelectionForTranscriptFind(_ sender: Any?) {}
+
+    func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        switch item.action {
+        case #selector(findInTranscript(_:)), #selector(findNextInTranscript(_:)), #selector(findPreviousInTranscript(_:)): true
+        // The terminal's selection is not reachable from the bar; never fall through to the transcript's.
+        case #selector(useSelectionForTranscriptFind(_:)): false
+        default: true
+        }
+    }
 
     func controlTextDidChange(_ notification: Notification) { fieldChanged() }
     @objc private func close() { delegate?.findBarDidClose(self) }

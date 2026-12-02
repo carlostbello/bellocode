@@ -394,3 +394,20 @@ import Testing
         #expect(coordinator.toasts.current?.message == "Copied")
     }
 }
+
+/// NEON-05: a session found by folder belongs to the project whose folder holds it on a path boundary, the deepest one.
+@Suite struct ProjectByDirectoryTests {
+    @Test func aSiblingWithTheSamePrefixIsNotTheProject() {
+        let roots = ["/Users/dev/src/app", "/Users/dev/src/app-v2"]
+        #expect(WorkspaceController.enclosingRoot(of: "/Users/dev/src/app-v2", in: roots) == "/Users/dev/src/app-v2")
+        #expect(WorkspaceController.enclosingRoot(of: "/Users/dev/src/app-v2/sub", in: ["/Users/dev/src/app"]) == nil)
+        #expect(WorkspaceController.enclosingRoot(of: "/Users/dev/src/app/Sources", in: roots) == "/Users/dev/src/app")
+    }
+
+    @Test func nestedProjectsResolveToTheDeepest() {
+        let roots = ["/w", "/w/repo", "/w/repo/pkg/"]
+        #expect(WorkspaceController.enclosingRoot(of: "/w/repo/pkg/x", in: roots) == "/w/repo/pkg/")
+        #expect(WorkspaceController.enclosingRoot(of: "/w/repo/other", in: roots) == "/w/repo")
+        #expect(WorkspaceController.enclosingRoot(of: "/elsewhere", in: roots) == nil)
+    }
+}

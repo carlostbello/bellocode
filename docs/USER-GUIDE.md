@@ -86,8 +86,10 @@ The header of every thread shows its project, folder, branch and worktree, so yo
   becomes an attachment; Edit ▸ Paste Inline (⌥⌘V) keeps it as text.
 - **While the agent works**, a new message is either **queued** (delivered after the current turn, the default for
   Return) or used to **steer** (delivered at the agent's next step, ⌘Return). The hint under the composer says which
-  key does what, and queued messages show above the composer with Steer Now and Remove. Thread ▸ Queue After This Turn
-  and Steer at Next Step do the same from the menu.
+  key does what, and queued messages show above the composer with Steer Now and Remove (Thread ▸ Steer Oldest Queued
+  Message Now, ⇧⌘↩, and Thread ▸ Remove Latest Queued Message). A steered message says "Requesting steer…" until the
+  server accepts the change. Thread ▸ Queue After This Turn and Steer at Next Step do the same from the menu, and
+  Thread ▸ Attach Files… opens the paperclip's file chooser.
 - **Stop** (⌘.) interrupts the run. A message is shown as sent only after the server accepts it; if that is not
   confirmed, Thread ▸ Retry Unconfirmed Message sends it again.
 - **Drafts** are saved as you type, per thread and per project, and restored after a relaunch. If a draft (for example
@@ -316,15 +318,16 @@ text field, the terminal and the browser keep their own keys while focused.
 | File | Reopen Closed Thread | ⇧⌘T |
 | File | Reveal in Finder / Copy Path | ⌥⌘R / ⌃⇧⌘C |
 | Edit | Copy as Markdown / Paste Inline | ⌥⇧⌘C / ⌥⌘V |
-| Edit | Find in Thread… / Find Next / Find Previous / Use Selection for Find | ⌘F / ⌘G / ⇧⌘G / ⌘E |
+| Edit | Find in Thread… / Find Next / Find Previous / Use Selection for Find (in a focused terminal: its find bar) | ⌘F / ⌘G / ⇧⌘G / ⌘E |
 | Edit | Search Messages… / Filter Threads… | ⇧⌘F / ⌥⌘F |
 | View | Show Sidebar / Show Right Panel / Show Terminal | ⌃⌘S / ⌥⌘I / ⌃\` |
 | View | Jump to Latest / Previous Prompt / Next Prompt / Go to Last Failure | ⇧⌘J / ⌥⌘↑ / ⌥⌘↓ / ⌥⌘L |
-| View | Focus Composer / Next Region / Previous Region | ⌥⌘M / F6 / ⇧F6 |
+| View | Focus Composer / Next Region / Previous Region (the right panel included when open) | ⌥⌘M / F6 / ⇧F6 |
 | View | Enter Full Screen | ⌃⌘F |
 | Go | Command Palette / Quick Open | ⌘K / ⌘P |
 | Go | Back / Forward / Next Needs Attention | ⌘[ / ⌘] / ⌥⌘A |
 | Thread | Send (outside the composer) / Stop Agent | ⌘↩ / ⌘. |
+| Thread | Steer Oldest Queued Message Now / Remove Latest Queued Message / Attach Files… | ⇧⌘↩ / — / — |
 | Thread | Choose Model… / Permission Mode… / Plan Mode | ⇧⌘M / ⇧⌘A / ⌥⌘P |
 | Thread | Ask Every Time / Auto-Accept Edits / Auto / Full Access | ⌃⌥⌘1 / ⌃⌥⌘2 / ⌃⌥⌘3 / ⌃⌥⌘4 |
 | Thread | Show Auto Audit Log / Resume Interrupted Thread | ⌃⌘J / ⌃⌥⌘P |

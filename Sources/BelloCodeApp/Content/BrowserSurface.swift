@@ -49,7 +49,7 @@ final class BrowserSurfaces {
             guard let self, set.sessionID == self.context?.thread?.sessionID else { return }
             self.shell?.showBrowserPanel()
         }
-        workspace.onPick = { [weak self] pick, _ in self?.insert(pick) }
+        workspace.onPick = { [weak self] pick, set in self?.insert(pick, from: set) ?? false }
         self.workspace = workspace
         let pane = BrowserPaneController(workspace: workspace)
         self.pane = pane
@@ -165,13 +165,23 @@ final class BrowserSurfaces {
 
     // MARK: Picked elements
 
-    private func insert(_ pick: BrowserPick) {
-        guard let composer = shell?.browserComposer else { return NSSound.beep() }
+    /// Adds a picked element to the composer of the thread it was picked in. Returns false (the browser keeps the pick
+    /// and its note) when that thread's composer is not shown or refuses the note's attachment; the composer says why.
+    func insert(_ pick: BrowserPick, from set: BrowserTabSet) -> Bool {
+        guard let composer = shell?.browserComposer, let thread = context?.thread?.sessionID, set.sessionID == thread else {
+            NSSound.beep()
+            return false
+        }
         let host = URL(string: pick.url)?.host() ?? "page"
-        var attachments: [ComposerAttachment] = [.text(pick.contextText, name: "Element <\(pick.tag)> on \(host).txt")]
-        if let image = pick.image { attachments.append(.image(image, type: .png, name: "Element <\(pick.tag)> on \(host).png")) }
-        let rejected = composer.add(attachments: attachments, actionName: "Add Picked Element")
-        if rejected.isEmpty { composer.focus() }
+        // The text carries the note: it must land (or already be there). The image is extra; the composer reports a
+        // refusal (too large, limit) itself.
+        let text = composer.add(attachments: [.text(pick.contextText, name: "Element <\(pick.tag)> on \(host).txt")], actionName: "Add Picked Element")
+        guard text.allSatisfy({ if case .duplicate = $0 { true } else { false } }) else { return false }
+        if let image = pick.image {
+            _ = composer.add(attachments: [.image(image, type: .png, name: "Element <\(pick.tag)> on \(host).png")], actionName: "Add Picked Element")
+        }
+        composer.focus()
+        return true
     }
 
     // MARK: Commands (the Browser menu)

@@ -188,6 +188,55 @@ import Testing
         #expect(restored.tokens.map(\.token.text) == ["@README.md"])
     }
 
+    /// NEON-12 and A18: the queued follow-ups' Steer Now and Remove are Thread menu commands, Attach Files is one too,
+    /// and Steer Now says "Requesting steer…" until the server acknowledges; only then "Steering" (UX rule 5).
+    @Test func queuedFollowUpsHaveMenuCommandsAndSteerWaitsForTheServer() async throws {
+        let shell = try await Shell.start()
+        defer { Task { await shell.stop() } }
+        let driver = shell.driver
+        let first = shell.threads[0]
+        #expect(await driver.select(.thread(first)))
+        let thread = shell.controller.workspace.threadModel(first)
+        #expect(await waitUntil(timeout: .seconds(5)) { thread.phase == .ready })
+        await thread.setPermissionMode(.ask)
+        await shell.server.enqueueScript(Self.approvalTurn, for: first.rawValue)
+        driver.type("Please greet the world in the README.")
+        driver.send()
+        // The turn waits on its approval, so it keeps running while the follow-up is queued.
+        #expect(await waitUntil(timeout: .seconds(10)) { thread.pendingRequests.contains { $0.isPermission } })
+        #expect(shell.controller.commandContext().isEnabled(.attachFiles))
+        #expect(!shell.controller.commandContext().isEnabled(.steerQueuedPrompt), "nothing queued yet")
+        driver.type("Then add a changelog entry.")
+        driver.send()
+        #expect(await waitUntil(timeout: .seconds(5)) { thread.queue.contains { $0.state == .queued } })
+        let queued = try #require(shell.controller.container.queuedPrompts)
+        #expect(await waitUntil(timeout: .seconds(2)) { queued.rowStates == ["Queued"] })
+        #expect(shell.controller.commandContext().isEnabled(.steerQueuedPrompt))
+        #expect(shell.controller.commandContext().isEnabled(.removeQueuedPrompt))
+
+        // Steer from the menu while the server holds the request: never "Steering" before its answer.
+        await shell.server.injectHTTPFault(
+            HTTPFault(method: "PATCH", pathPrefix: "/api/session/\(first.rawValue)/inbox", action: .holdRequest(gate: "steer")))
+        driver.perform(.steerQueuedPrompt)
+        #expect(queued.rowStates == ["Requesting steer…"])
+        #expect(await waitUntilAsync { await shell.server.heldResponseCount(gate: "steer") == 1 })
+        driver.settle(2)
+        #expect(queued.rowStates == ["Requesting steer…"], "the optimistic delivery is not shown as Steering")
+        #expect(!shell.controller.commandContext().isEnabled(.steerQueuedPrompt), "already requested")
+        await shell.server.releaseResponses(gate: "steer")
+        #expect(await waitUntil(timeout: .seconds(5)) { queued.rowStates == ["Steering"] })
+
+        // Remove from the menu.
+        driver.perform(.removeQueuedPrompt)
+        #expect(await waitUntil(timeout: .seconds(5)) { thread.queue.isEmpty })
+        let titles = MainMenu.make().items.compactMap(\.submenu).first { $0.title == "Thread" }?.items.map(\.title) ?? []
+        for title in ["Attach Files…", "Steer Oldest Queued Message Now", "Remove Latest Queued Message"] {
+            #expect(titles.contains(title), "\(title) is in the Thread menu")
+        }
+        driver.perform(.stopRun)
+        #expect(await waitUntil(timeout: .seconds(10)) { !thread.isRunning && !thread.isStopping })
+    }
+
     /// NF04: the first send from a new-thread draft creates the thread (the shell switches to it) and then fails: the
     /// thread's composer shows the prompt again, so the next keystroke cannot overwrite it.
     @Test func aFailedFirstSendFromADraftComesBackInTheThreadsComposer() async throws {

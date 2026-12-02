@@ -245,7 +245,7 @@ struct PermissionCard: View {
                         .onExitCommand { model.noteOpen.remove(id) }
                 }
                 buttons(presentation, submitting: submitting)
-                if let error = model.replyError, !submitting { ReplyErrorLabel(text: error) }
+                if let error = model.replyError(for: request.id.rawValue), !submitting { ReplyErrorLabel(text: error) }
             }
             .padding(.leading, DS.Size.iconBox + DS.Space.s8)
         }
@@ -423,7 +423,7 @@ struct QuestionCard: View {
                 request: .question(request), count: count)
             VStack(alignment: .leading, spacing: DS.Space.s10) {
                 FormFieldsView(model: form, disabled: submitting)
-                if let error = model.replyError, !submitting { ReplyErrorLabel(text: error) }
+                if let error = model.replyError(for: request.id.rawValue), !submitting { ReplyErrorLabel(text: error) }
                 HStack(spacing: DS.Space.s8) {
                     Spacer(minLength: DS.Space.s8)
                     if submitting { SubmittingIndicator() }
