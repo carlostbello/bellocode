@@ -155,6 +155,11 @@ public final class OpenCodeConfigService {
     /// serialised in order.
     @discardableResult
     public func setTrusted(_ directory: String, _ value: Bool) async -> String? {
+        await enqueueTrust(directory, value).value
+    }
+
+    /// Queues a trust change behind the earlier ones, synchronously: changes apply in the order of these calls.
+    func enqueueTrust(_ directory: String, _ value: Bool) -> Task<String?, Never> {
         let previous = trustTail
         let task = Task { @MainActor [weak self] () -> String? in
             await previous?.value
@@ -162,7 +167,7 @@ public final class OpenCodeConfigService {
             return await self.performSetTrusted(directory, value)
         }
         trustTail = Task { _ = await task.value }
-        return await task.value
+        return task
     }
 
     private func performSetTrusted(_ directory: String, _ value: Bool) async -> String? {

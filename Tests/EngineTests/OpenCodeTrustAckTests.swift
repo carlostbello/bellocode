@@ -198,10 +198,9 @@ struct OpenCodeTrustAckTests {
         let root = Fixtures.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let (service, _, directories) = try await make(root)
-        async let first = service.setTrusted("/r/b", true)
-        async let second = service.setTrusted("/r/a", false)
-        async let third = service.setTrusted("/r/b", false)
-        _ = await (first, second, third)
+        // Queued in this order before any runs (`async let` children start in no defined order, the flake under load).
+        let changes = [service.enqueueTrust("/r/b", true), service.enqueueTrust("/r/a", false), service.enqueueTrust("/r/b", false)]
+        for change in changes { _ = await change.value }
         #expect(service.trusted.isEmpty)
         #expect(ProjectTrustFile.read(from: directories.trustFile).trusted.isEmpty)
     }

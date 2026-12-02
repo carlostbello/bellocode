@@ -84,6 +84,9 @@ struct PortForwarderTests {
             #expect(Self.connectAndReadToEnd(forwarder.hostPort))
         }
         #expect(await relayed.value == 40, "every connection was admitted and relayed, far past the limit of 4")
+        // The peer sees end of stream when the relay closes it, a moment before the connection unregisters itself: wait
+        // for the last unregistration (`onEnded`), not for the client's EOF (the flake under load).
+        await ended.wait(for: 40)
         #expect(forwarder.activeConnections == 0)
     }
 
