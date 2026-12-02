@@ -117,8 +117,9 @@ public final class ThreadModel: Identifiable {
     /// Follow-ups admitted (or being admitted) but not yet delivered, oldest first.
     public private(set) var queue: [QueuedPrompt] = []
     /// Queued follow-ups whose Steer Now the server has not answered yet: shown "Requesting steer…" in every window,
-    /// across thread switches (NV4-04; UX rule 5).
-    public private(set) var steerRequestIDs: Set<MessageID> = []
+    /// across thread switches and in a model reopened after the last one closed (NV4-04, V12; UX rule 5). Held by the
+    /// engine (`SteerRequests`), not by this model.
+    public var steerRequestIDs: Set<MessageID> { steerRequests.ids(sessionID) }
     /// Sends whose delivery is unknown (every answer was lost), or that a retry found were not sent, oldest first. Pin
     /// them above the composer with `retryUnconfirmed(_:)` (same prompt ID, so at most once on the server) and, for a
     /// not-sent entry, `takeUnconfirmed(_:)` to edit it again. Never offer to send their text as a new prompt.
@@ -159,6 +160,7 @@ public final class ThreadModel: Identifiable {
     @ObservationIgnored private var didPage = false
     @ObservationIgnored private var subscription: ChangeSubscription?
     @ObservationIgnored weak var engine: Engine?
+    @ObservationIgnored private let steerRequests: SteerRequests
     /// Outstanding `Engine.openThread` leases (one per holder, typically one per window).
     @ObservationIgnored private(set) var leaseCount = 0
     /// Torn down: the subscription is cancelled and the engine no longer returns this instance.
@@ -168,6 +170,7 @@ public final class ThreadModel: Identifiable {
         self.sessionID = sessionID
         self.core = core
         self.engine = engine
+        steerRequests = engine.steerRequests
         uiState = ThreadUIState(sessionID: sessionID)
         draft = ""
         let subscription = store.observe(.thread(sessionID))
@@ -307,20 +310,24 @@ public final class ThreadModel: Identifiable {
     public func stop() async { await run { try await $0.interrupt(self.sessionID) } }
 
     public func steer(_ id: MessageID) async {
-        steerRequestIDs.insert(id)
-        defer { steerRequestIDs.remove(id) }
+        let added = steerRequests.insert(id, in: sessionID)
+        defer { if added { steerRequests.remove(id, in: sessionID) } }
         await run { try await $0.steerQueued(id) }
     }
 
-    /// Steer Now from the UI: the request belongs to the engine, not to the view that asked, so leaving the thread or
-    /// closing the window neither cancels it nor loses its "Requesting steer…" state. A second request for the same
-    /// prompt while one is in flight does nothing.
+    /// Steer Now from the UI: the request belongs to the engine, not to the view or model that asked, so leaving the
+    /// thread, closing the window or releasing the model neither cancels it nor loses its "Requesting steer…" state
+    /// (V12). A second request for the same prompt while one is in flight does nothing.
     public func requestSteer(_ id: MessageID) {
-        guard !steerRequestIDs.contains(id) else { return }
-        steerRequestIDs.insert(id)
-        let task = Task { [weak self] in
-            guard let self else { return }
-            await self.steer(id)
+        guard steerRequests.insert(id, in: sessionID) else { return }
+        let task = Task { [weak self, core, steerRequests, sessionID] in
+            defer { steerRequests.remove(id, in: sessionID) }
+            do {
+                try await core.steerQueued(id)
+                self?.lastError = nil
+            } catch {
+                self?.lastError = EngineError.from(error)
+            }
         }
         if let engine { engine.track(task) }
     }

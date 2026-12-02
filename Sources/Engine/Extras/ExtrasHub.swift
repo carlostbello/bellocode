@@ -677,6 +677,8 @@ public final class ExtrasHub {
                         metadata: .object(["bellocode": .object(["wake": .string("chrome"), "outcome": .string("unavailable")])]))
                 }
                 await core.resolveAppRequest(id)
+                // Only now is the answer final: until the card is gone a later answer to it can still reverse it (V06).
+                await engine?.sharedBrowser?.cardResolved(approval.subjectID)
                 return
             case (.secretCommand, _):
                 await core.resolveAppRequest(id)

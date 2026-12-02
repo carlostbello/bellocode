@@ -125,7 +125,9 @@ shows other rules (the write was not applied) makes the thread refuse to send un
 later rebuild upgrades it. When no read succeeds (the connection dropped after the write), the thread is not blocked,
 since its rules are its mode's, old or new, and the next rebuild settles it (1.0.3 W7, FV06) (1.0.3 W6, `PermissionRulesUpgradeRealBinaryTests`: a thread created with the 1.0.2 Ask rules asks
 for `bellocode_other_project` after a relaunch, and a saved "always" for another project still applies). `delegate_task` asserts the native `subagent` permission, and reserves its
-child slot before its first await so concurrent calls never exceed the running-children limit (A17). App tools: same
+child slot before its first await so concurrent calls never exceed the running-children limit (A17). The slot is held
+for the whole launch, however long the approval or worktree takes, and given back when the call fails or is cancelled;
+once the child is prompted it counts until the listing shows it running, or for at most a minute (V10). App tools: same
 project only.
 
 ## Guidance

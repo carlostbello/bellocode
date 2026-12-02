@@ -37,15 +37,29 @@ extension EnvironmentService {
 
     /// The thread locations the app serves changed (the engine's hosting pass: the same ranking and limit as the app
     /// tools, `OrchestrationService.toolLocations`, folders that exist). Projects whose locations changed sync again.
-    public func setThreadLocations(_ locations: [String]) {
+    /// A location under a worktree folder is given to the project whose repository the checkout there belongs to, never
+    /// by path alone: projects can share a custom worktree parent (`LocationOwnership`, V09).
+    public func setThreadLocations(_ locations: [String]) async {
         guard isEnabled, locations != threadLocations else { return }
+        threadLocationsRequest &+= 1
+        let request = threadLocationsRequest
+        let claims = locations.compactMap { location -> LocationOwnership.Claim? in
+            let standardized = (location as NSString).standardizingPath
+            guard models[standardized] == nil else { return nil }  // a project folder serves its own project
+            let candidates = models.values.compactMap { model -> LocationOwnership.Claim.Candidate? in
+                let root = workspaceRoots(model, create: false)
+                    .filter { standardized == $0 || standardized.hasPrefix($0 + "/") }
+                    .max { $0.count < $1.count }
+                return root.map { LocationOwnership.Claim.Candidate(project: model.directory, root: $0) }
+            }
+            return candidates.isEmpty ? nil : LocationOwnership.Claim(location: location, candidates: candidates)
+        }
+        let owners = await LocationOwnership.owners(claims)
+        // A later call (newer locations) owns the result.
+        guard request == threadLocationsRequest, isEnabled else { return }
         let before = Dictionary(models.values.map { ($0.directory, mcpLocations($0)) }, uniquingKeysWith: { first, _ in first })
         threadLocations = locations
-        var owners: [String: String] = [:]
-        for location in locations {
-            if let model = project(containing: location), model.directory != location { owners[location] = model.directory }
-        }
-        threadLocationOwners = owners
+        threadLocationOwners = owners.filter { models[$0.value] != nil }
         for model in models.values where mcpLocations(model) != before[model.directory] { syncMCPServers(model) }
     }
 

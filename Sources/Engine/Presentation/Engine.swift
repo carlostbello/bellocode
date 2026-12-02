@@ -188,6 +188,8 @@ public final class Engine {
     private var clientToolsQueued = false
     private var clientToolsCheckPlugin = false
     private var openThreads: [SessionID: ThreadModel] = [:]
+    /// Steer Now requests in flight, per thread: outlive the thread models that show them (V12).
+    let steerRequests = SteerRequests()
     private var trackedTasks: [Int: Task<Void, Never>] = [:]
     private var nextTrackedID = 0
     private var defaultDirectory: String?
@@ -587,7 +589,7 @@ public final class Engine {
             let present = Set(await Self.existingDirectories(wanted.filter { !projects.contains($0) }))
             let directories = wanted.filter { projects.contains($0) || present.contains($0) }
             // Project MCP servers follow the same locations (worktrees included).
-            self.environments.setThreadLocations(directories)
+            await self.environments.setThreadLocations(directories)
             // Checked on connect, and again once a location exists if no check could run before.
             if checkPlugin || orchestration.pluginStatus == .unknown, let first = projects.first ?? self.configuration.defaultDirectory {
                 await orchestration.checkPlugin(directory: first)

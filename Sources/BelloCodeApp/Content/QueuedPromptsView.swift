@@ -15,8 +15,8 @@ final class QueuedPromptsView: NSView {
     private var loop: ObservationLoop?
     private var shown: [QueuedPrompt] = []
     private var shownRunning = false
-    /// Steer requests sent and not yet answered by the server, held by the thread (the engine shows the new delivery
-    /// optimistically).
+    /// Steer requests sent and not yet answered by the server, held by the engine for the thread (the engine shows the
+    /// new delivery optimistically).
     var requestingSteer: Set<MessageID> { thread.steerRequestIDs }
     private var shownRequesting: Set<MessageID> = []
 

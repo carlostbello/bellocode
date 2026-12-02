@@ -11,7 +11,8 @@ SwiftTerm 1.99.3 renders it, so terminals survive app restarts and the agent can
   exit codes, tab order, selection, split, drawer open/height; saved in `app_terminal`, migration `v3-app-terminals`,
   kept by `rebuild()`), reconciles with the server list (vanished → `ended`, the agent's PTYs adopted, offline →
   `isStale`; a list older than a local create, close, exit or end of that PTY, or one whose DELETE is in flight, is
-  ignored for it, and create upserts by server ID: 1.0.3 A10), and makes `TerminalStream`s: connect, replay, live feed off the main actor, keystrokes, 40 ms debounced
+  ignored for it, and create upserts by server ID: 1.0.3 A10; the change stamps exist only while such an older list is
+  in flight, V14), and makes `TerminalStream`s: connect, replay, live feed off the main actor, keystrokes, 40 ms debounced
   resizes, observer mode on 4404 with Take Control, backoff reconnect from the cursor. Input while not attached is held
   (≤ 64 KiB) and sent on attach; `send` returns sent/held/refused/ignored. An input that does not fit is refused whole
   and every later one too, and nothing held is replayed, until the person picks Send Held Input or Discard in the pane's

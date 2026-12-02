@@ -71,8 +71,11 @@ opencode spawns a local server's `command` on the Mac, so BelloCode never gives 
 servers** (Project Settings ▸ Environment ▸ MCP servers: a command run *in the container*, non-secret variables) are
 registered per location (`PUT /api/experimental/mcp/{name}?location[directory]=…`; 2.3.0: that location only, connects
 at once): the project folder and the project's thread locations (worktrees and subfolders) that the app tools are hosted
-for, with the same ranking and limit (orchestration.md; 1.0.3 W6). A location no longer served has BelloCode's servers
-removed (confirmed as below). Each is `bellocode-exec --stdio --project <dir> -- <command>` with the location as
+for, with the same ranking and limit (orchestration.md; 1.0.3 W6). A location inside a project folder belongs to that
+project; one under a worktree folder belongs to the project whose repository it is a checkout of (its `.git` file and
+`commondir`, read without git), so projects sharing a custom worktree parent never get each other's servers. A location
+that is not a checkout yet goes to its only possible project, or to none when several could own it (V09). A location
+no longer served has BelloCode's servers removed (confirmed as below). Each is `bellocode-exec --stdio --project <dir> -- <command>` with the location as
 working directory (the helper runs it there when the project's container mounts that folder, as it does worktrees): a non-TTY exec whose wrapper gives it the real stdin,
 records its process group, passes TERM/INT/HUP on; bytes unchanged, one 64 KiB chunk in flight, EOF and exit code kept.
 One sync per project at a time, location by location (requests coalesce; each registration is recorded as made, so removals are never

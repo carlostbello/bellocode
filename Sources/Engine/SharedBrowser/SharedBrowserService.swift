@@ -40,6 +40,37 @@ public struct SharedBrowserConfiguration: Sendable {
     }
 }
 
+/// What one answer to a browser approval card applied: Allow Once (this thread in this directory) or Always (the
+/// project).
+struct CardGrant: Codable, Equatable, Sendable {
+    enum Kind: String, Codable, Sendable { case session, project }
+    var session: String
+    var directory: String
+    var kind: Kind
+
+    /// The grant itself, shared by every card that applied the same one.
+    var key: String { kind == .project ? "project\n\(directory)" : "session\n\(session)\n\(directory)" }
+}
+
+/// The applied answer of each still-pinned browser card (card subject → grant), and which grants are in force only
+/// because of those cards (`held`). A held grant is reversed when no pinned card's answer holds it any more; a grant
+/// that was already in force when a card applied it (or whose card was resolved) is not held, so no Deny on another
+/// card removes it (A05, V06). Saved as one value, so the records and holds always change together.
+struct CardGrantLedger: Codable, Equatable, Sendable {
+    var cards: [String: CardGrant] = [:]
+    var held: Set<String> = []
+
+    static func load(_ defaults: UserDefaults) -> CardGrantLedger {
+        guard let data = defaults.data(forKey: SharedBrowserService.cardLedgerKey),
+              let ledger = try? JSONDecoder().decode(CardGrantLedger.self, from: data) else { return CardGrantLedger() }
+        return ledger
+    }
+
+    func save(_ defaults: UserDefaults) {
+        defaults.set(try? JSONEncoder().encode(self), forKey: SharedBrowserService.cardLedgerKey)
+    }
+}
+
 /// A notice shown in the Chrome panel and told to threads (restarts, cleared data).
 public struct BrowserNotice: Sendable, Equatable, Identifiable {
     public var id: Int
@@ -73,10 +104,10 @@ public final class SharedBrowserService {
     public private(set) var bindings: [String: BrowserBinding] = [:]
     public private(set) var shares: [BrowserShare] = []
     public private(set) var labels: [String: String] = [:]
-    /// Projects whose agents may use the shared Chrome ("Always"), and threads allowed once (session → the directory it
-    /// was allowed in; a call must match both).
+    /// Projects whose agents may use the shared Chrome ("Always"), and threads allowed once (session → the directories
+    /// it was allowed in; a call must match both).
     public private(set) var approvedProjects: Set<String> = []
-    public private(set) var approvedSessions: [String: String] = [:]
+    public private(set) var approvedSessions: [String: Set<String>] = [:]
     /// Revocations whose stored grant could not be deleted yet: the tools stay hidden (admission is closed), the
     /// pending removal is kept outside SQLite and retried, and Settings shows it until the delete succeeds (R21).
     public private(set) var pendingRevocations: Set<String> = []
@@ -123,12 +154,16 @@ public final class SharedBrowserService {
     nonisolated static let maxForwards = 32
     nonisolated static let toolsCacheKey = "browser.shared.tools"
     nonisolated static let pendingRevocationsKey = "browser.shared.pendingRevocations"
-    /// What the latest answer to each still-pinned card applied (card subject → `session` or `project`), kept outside
-    /// SQLite so a different answer to the same card can reverse it, even after a relaunch (A05).
-    nonisolated static let cardGrantsKey = "browser.shared.cardGrants"
+    /// What the latest answer to each still-pinned card applied, kept outside SQLite so a different answer to the same
+    /// card can reverse it, even after a relaunch (A05, V06). See `CardGrantLedger`.
+    nonisolated static let cardLedgerKey = "browser.shared.cardLedger"
     /// Approval cards for the browser that may wait at once; beyond that the agent is told to wait (R20).
     nonisolated static let maxPendingApprovals = 16
     @ObservationIgnored let defaults: UserDefaults
+    @ObservationIgnored private(set) var cardLedger = CardGrantLedger()
+    /// Grant changes from card answers and revocations run one at a time (each waits for the one before), so two
+    /// answers never interleave their store writes and in-memory grants (V06).
+    @ObservationIgnored private var grantTurn: Task<Void, Never>?
     /// `settings.screen` for the supervisor's container spec (read off the main actor when a container is made).
     @ObservationIgnored private let screenBox: LockedBox<(width: Int, height: Int)>
 
@@ -287,6 +322,11 @@ public final class SharedBrowserService {
         // A revocation that never reached SQLite still applies: never reload a grant the person revoked (R21).
         pendingRevocations = Set(defaults.stringArray(forKey: Self.pendingRevocationsKey) ?? [])
         approvedProjects = ((try? await store.grants(.browserMCP)) ?? []).subtracting(pendingRevocations)
+        // Allow Once answers to cards still pinned stay in force across a relaunch, like their "Always" (V06).
+        cardLedger = CardGrantLedger.load(defaults)
+        for grant in cardLedger.cards.values where grant.kind == .session && cardLedger.held.contains(grant.key) {
+            approvedSessions[grant.session, default: []].insert(grant.directory)
+        }
         for directory in pendingRevocations { _ = await finishRevocation(directory) }
     }
 
@@ -362,14 +402,45 @@ public final class SharedBrowserService {
     /// (and Settings shows it, with Retry) when the delete failed (R21).
     @discardableResult
     public func revokeProject(_ directory: String) async -> Bool {
-        approvedProjects.remove(directory)
-        approvedSessions = approvedSessions.filter { $0.value != directory }
-        pendingRevocations.insert(directory)
-        defaults.set(pendingRevocations.sorted(), forKey: Self.pendingRevocationsKey)
-        // Calls already admitted for the project are cancelled; none reaches the browser or returns a result (AV05).
-        await broker.revoke(directory: directory)
-        await hosts[directory]?.toolsChanged()
-        return await finishRevocation(directory)
+        await serializedGrants {
+            self.approvedProjects.remove(directory)
+            self.approvedSessions = self.approvedSessions.compactMapValues { directories in
+                let left = directories.subtracting([directory])
+                return left.isEmpty ? nil : left
+            }
+            self.pendingRevocations.insert(directory)
+            self.defaults.set(self.pendingRevocations.sorted(), forKey: Self.pendingRevocationsKey)
+            // Nothing in the project is held for a pending card any more: a later Deny has nothing left to reverse.
+            self.cardLedger.held = self.cardLedger.held.filter { key in
+                !self.cardLedger.cards.values.contains { $0.key == key && $0.directory == directory }
+            }
+            self.cardLedger.save(self.defaults)
+            // Calls already admitted for the project are cancelled; none reaches the browser or returns a result (AV05).
+            await self.broker.revoke(directory: directory)
+            await self.hosts[directory]?.toolsChanged()
+            return await self.finishRevocation(directory)
+        }
+    }
+
+    /// Runs `body` after every grant change queued before it has finished, and before any queued after it starts.
+    private func serializedGrants<T: Sendable>(_ body: @escaping @MainActor () async throws -> T) async throws -> T {
+        let previous = grantTurn
+        let turn = Task { @MainActor in
+            await previous?.value
+            return try await body()
+        }
+        grantTurn = Task { _ = await turn.result }
+        return try await turn.value
+    }
+
+    private func serializedGrants<T: Sendable>(_ body: @escaping @MainActor () async -> T) async -> T {
+        let previous = grantTurn
+        let turn = Task { @MainActor in
+            await previous?.value
+            return await body()
+        }
+        grantTurn = Task { _ = await turn.value }
+        return await turn.value
     }
 
     /// Deletes the stored grant of a pending revocation; on success the pending record goes too.
@@ -448,7 +519,7 @@ public final class SharedBrowserService {
         guard settings.enabled else { return .unavailable("The shared Chrome is turned off in Settings ▸ Browser.") }
         if case .sandboxUnavailable = phase { return .unavailable(BrowserStartError.sandboxUnavailable.description) }
         if pendingRevocations.contains(directory) { return .needsApproval }
-        if approvedProjects.contains(directory) || approvedSessions[session] == directory { return .allowed }
+        if approvedProjects.contains(directory) || approvedSessions[session]?.contains(directory) == true { return .allowed }
         return .needsApproval
     }
 
@@ -459,7 +530,7 @@ public final class SharedBrowserService {
         case .unavailable(let reason): return .unavailable(reason)
         case .allowed: return .allowed
         case .needsApproval:
-            if !pendingRevocations.contains(directory), approvedSessions.values.contains(directory) { return .someSessions }
+            if !pendingRevocations.contains(directory), approvedSessions.values.contains(where: { $0.contains(directory) }) { return .someSessions }
             return .needsApproval
         }
     }
@@ -508,51 +579,16 @@ public final class SharedBrowserService {
             throw BrowserStartError.unavailable("This browser approval card is not valid any more.")
         }
         let pending = (session: sessionID.rawValue, directory: approval.scope)
-        // One effective decision per card (A05): when the wake below fails the card stays pinned and can be answered
-        // again, possibly differently. Whatever an earlier answer to this card applied is reversed before this one
-        // applies, so a Deny always leaves no grant from this card, whatever happened to the notification.
-        let decision: String? = approved ? (always ? "project" : "session") : nil
-        var cardGrants = defaults.dictionary(forKey: Self.cardGrantsKey) as? [String: String] ?? [:]
-        let previous = cardGrants[approval.subjectID]
-        if decision == "project" {
-            // Recorded first: a crash after the store write still lets a later Deny reverse it.
-            cardGrants[approval.subjectID] = "project"
-            defaults.set(cardGrants, forKey: Self.cardGrantsKey)
-            do {
-                try await store.setGrant(.browserMCP, scope: pending.directory, granted: true)
-            } catch {
-                cardGrants[approval.subjectID] = previous
-                defaults.set(cardGrants, forKey: Self.cardGrantsKey)
-                throw error
-            }
-        }
-        if previous != decision {
-            switch previous {
-            case "project":
-                approvedProjects.remove(pending.directory)
-                pendingRevocations.insert(pending.directory)
-                defaults.set(pendingRevocations.sorted(), forKey: Self.pendingRevocationsKey)
-                await broker.revoke(directory: pending.directory)
-                _ = await finishRevocation(pending.directory)
-            case "session":
-                if approvedSessions[pending.session] == pending.directory { approvedSessions[pending.session] = nil }
-            default: break
-            }
-        }
-        cardGrants[approval.subjectID] = decision
-        defaults.set(cardGrants, forKey: Self.cardGrantsKey)
-        if approved {
-            if always {
-                approvedProjects.insert(pending.directory)
-                if pendingRevocations.remove(pending.directory) != nil {
-                    defaults.set(pendingRevocations.sorted(), forKey: Self.pendingRevocationsKey)
-                }
-            } else {
-                approvedSessions[pending.session] = pending.directory
-            }
-            await writeGuidance(session: pending.session, directory: pending.directory)
-        }
+        // One effective decision per card (A05, V06): when the wake below fails the card stays pinned and can be
+        // answered again, possibly differently. Each card's applied decision is recorded under its own subject, and a
+        // grant is reversed only when no other pinned card's decision still holds it, so a Deny on any card removes
+        // exactly what that card granted, whatever happened to the notification or to another card's answer.
+        let decision = approved
+            ? CardGrant(session: pending.session, directory: pending.directory, kind: always ? .project : .session) : nil
+        let previous = try await serializedGrants { try await self.applyCardDecision(approval.subjectID, decision) }
+        if approved { await writeGuidance(session: pending.session, directory: pending.directory) }
         if approved || previous != nil { await hosts[pending.directory]?.toolsChanged() }
+        if let previous, previous.directory != pending.directory { await hosts[previous.directory]?.toolsChanged() }
         let text = approved
             ? "[BelloCode Chrome] The person allowed the shared Chrome\(always ? " for this project" : " for this thread"). Its tools are available now as chrome_* (your own tab group; see the bellocode.chrome instructions)."
             : "[BelloCode Chrome] The person did not allow the shared Chrome. Do not ask again in this turn; use the built-in browser preview (browser.*) or explain what you need."
@@ -566,11 +602,91 @@ public final class SharedBrowserService {
         } else if let engine {
             try await engine.core.postSynthetic(SessionID(pending.session), text: text, metadata: metadata)
         }
-        // Told: the card is resolved and its decision final. Records of cards no longer pinned go too (bounded).
-        let live = Set(await pendingBrowserApprovals().map(\.approval.subjectID))
-        cardGrants = (defaults.dictionary(forKey: Self.cardGrantsKey) as? [String: String] ?? [:])
-            .filter { $0.key != approval.subjectID && (engine == nil || live.contains($0.key)) }
-        defaults.set(cardGrants, forKey: Self.cardGrantsKey)
+        // The card's record stays until the caller has removed the card (`cardResolved`): a crash in between leaves a
+        // pinned card whose later Deny can still reverse this answer.
+    }
+
+    /// Records `decision` (nil: Deny) as this card's applied answer and makes the grants follow: the new grant is
+    /// installed first (recorded before the store write, so a crash after it can still be reversed), then what the
+    /// card's previous answer held is released if no other pinned card holds it. Returns the previous answer.
+    /// Only inside `serializedGrants`.
+    private func applyCardDecision(_ subject: String, _ decision: CardGrant?) async throws -> CardGrant? {
+        let previous = cardLedger.cards[subject]
+        if let decision {
+            let key = decision.key
+            let effective = switch decision.kind {
+            case .project: approvedProjects.contains(decision.directory)
+            case .session: approvedSessions[decision.session]?.contains(decision.directory) == true
+            }
+            // Held: granted only because of pinned cards (Deny on the last of them reverses it). Already in force for
+            // another reason (an earlier, resolved answer or Settings): this card adds nothing to reverse.
+            let wasHeld = cardLedger.held.contains(key)
+            cardLedger.cards[subject] = decision
+            if !effective { cardLedger.held.insert(key) }
+            cardLedger.save(defaults)
+            if !effective {
+                switch decision.kind {
+                case .project:
+                    do {
+                        try await store.setGrant(.browserMCP, scope: decision.directory, granted: true)
+                    } catch {
+                        cardLedger.cards[subject] = previous
+                        if !wasHeld { cardLedger.held.remove(key) }
+                        cardLedger.save(defaults)
+                        throw error
+                    }
+                    approvedProjects.insert(decision.directory)
+                    if pendingRevocations.remove(decision.directory) != nil {
+                        defaults.set(pendingRevocations.sorted(), forKey: Self.pendingRevocationsKey)
+                    }
+                case .session:
+                    approvedSessions[decision.session, default: []].insert(decision.directory)
+                }
+            }
+        } else if previous != nil {
+            cardLedger.cards[subject] = nil
+            cardLedger.save(defaults)
+        }
+        if let previous, previous.key != decision?.key { await releaseIfUnheld(previous) }
+        return previous
+    }
+
+    /// Reverses `grant` when it was installed for pinned cards and none of them holds it any more.
+    private func releaseIfUnheld(_ grant: CardGrant) async {
+        let key = grant.key
+        guard cardLedger.held.contains(key), !cardLedger.cards.values.contains(where: { $0.key == key }) else { return }
+        switch grant.kind {
+        case .project:
+            // The pending revocation is saved before the ledger forgets the hold: a crash in between still revokes.
+            approvedProjects.remove(grant.directory)
+            pendingRevocations.insert(grant.directory)
+            defaults.set(pendingRevocations.sorted(), forKey: Self.pendingRevocationsKey)
+            cardLedger.held.remove(key)
+            cardLedger.save(defaults)
+            await broker.revoke(directory: grant.directory)
+            _ = await finishRevocation(grant.directory)
+        case .session:
+            cardLedger.held.remove(key)
+            cardLedger.save(defaults)
+            approvedSessions[grant.session]?.remove(grant.directory)
+            if approvedSessions[grant.session]?.isEmpty == true { approvedSessions[grant.session] = nil }
+        }
+    }
+
+    /// The card was removed after its answer was applied and the thread told: that answer is final, so what it granted
+    /// is an ordinary grant from now on (a Deny on another card no longer reverses it). Records of cards no longer
+    /// pinned are settled the same way (bounded by the pinned cards).
+    func cardResolved(_ subject: String) async {
+        let live: Set<String>? = engine == nil ? nil : Set(await pendingBrowserApprovals().map(\.approval.subjectID))
+        await serializedGrants {
+            var changed = false
+            for (id, grant) in self.cardLedger.cards where id == subject || live.map({ !$0.contains(id) }) == true {
+                self.cardLedger.cards[id] = nil
+                self.cardLedger.held.remove(grant.key)
+                changed = true
+            }
+            if changed { self.cardLedger.save(self.defaults) }
+        }
     }
 
     /// Test seam: how a thread is woken after an approval (nil: the engine's synthetic message).

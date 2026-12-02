@@ -486,13 +486,15 @@ export class KeyedLock {
   }
 }
 
-// MARK: - Child reservations (A17)
+// MARK: - Child reservations (A17, V10)
 
 /** Child slots taken by `delegate_task` calls whose child is not yet visible as started. A call reserves before its
- *  first await, so a later concurrent call for the same parent counts it; a reservation ends when the call fails, when the
- *  listing shows its child started (it is counted from the listing from then on), or after `ttlMs`. */
+ *  first await, so a later concurrent call for the same parent counts it. While the call is still launching (asking the
+ *  person, making a worktree, creating and prompting the child) its reservation never expires: it ends only when the
+ *  call fails or is cancelled (`release`) or finishes launching (`settle`). A settled reservation ends when the listing
+ *  shows its child started (it is counted from the listing from then on), or `ttlMs` after it settled. */
 export class ChildReservations {
-  private byParent = new Map<string, Map<number, { child?: string; at: number }>>()
+  private byParent = new Map<string, Map<number, { child?: string; settledAt?: number }>>()
   private next = 0
 
   constructor(
@@ -501,9 +503,10 @@ export class ChildReservations {
   ) {}
 
   reserve(parent: string): number {
+    this.pruneSettled()
     this.next += 1
     const entries = this.byParent.get(parent) ?? new Map()
-    entries.set(this.next, { at: this.now() })
+    entries.set(this.next, {})
     this.byParent.set(parent, entries)
     return this.next
   }
@@ -511,6 +514,12 @@ export class ChildReservations {
   attach(parent: string, token: number, child: string): void {
     const entry = this.byParent.get(parent)?.get(token)
     if (entry) entry.child = child
+  }
+
+  /** The call finished launching its child: from now the reservation can expire. */
+  settle(parent: string, token: number): void {
+    const entry = this.byParent.get(parent)?.get(token)
+    if (entry) entry.settledAt = this.now()
   }
 
   release(parent: string, token: number): void {
@@ -528,7 +537,7 @@ export class ChildReservations {
     let count = 0
     for (const [token, entry] of [...entries]) {
       const listed = entry.child ? children.find((child) => child.id === entry.child) : undefined
-      if (this.now() - entry.at > this.ttlMs || (listed && listed.time?.busy != null)) {
+      if (this.expired(entry) || (listed && listed.time?.busy != null)) {
         entries.delete(token)
         continue
       }
@@ -536,6 +545,18 @@ export class ChildReservations {
     }
     if (entries.size === 0) this.byParent.delete(parent)
     return count
+  }
+
+  private expired(entry: { settledAt?: number }): boolean {
+    return entry.settledAt !== undefined && this.now() - entry.settledAt > this.ttlMs
+  }
+
+  /** Expired settled reservations of every parent go (a parent that stays quiet keeps nothing allocated). */
+  private pruneSettled(): void {
+    for (const [parent, entries] of [...this.byParent]) {
+      for (const [token, entry] of [...entries]) if (this.expired(entry)) entries.delete(token)
+      if (entries.size === 0) this.byParent.delete(parent)
+    }
   }
 
   /** Reservations held, for tests. */
