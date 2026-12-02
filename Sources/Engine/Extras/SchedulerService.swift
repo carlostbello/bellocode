@@ -6,11 +6,11 @@ import os
 /// What a scheduled run does, injected so the scheduler is tested without a server.
 @MainActor
 public protocol ScheduleRunner: AnyObject {
-    /// Creates a thread in `directory` and sends `prompt`; returns once the server accepted the prompt.
-    func startThread(
-        directory: String, title: String, prompt: String, agent: String?, model: ModelSelection?, permissionMode: PermissionMode?
+    /// Creates a thread in `directory` (nothing is sent yet); returns once the server created it with the given mode.
+    func createThread(
+        directory: String, title: String, agent: String?, model: ModelSelection?, permissionMode: PermissionMode?
     ) async throws -> SessionID
-    /// Sends `prompt` into an existing thread (queued while it runs).
+    /// Sends `prompt` into a thread (queued while it runs); returns once the server accepted it.
     func send(_ prompt: String, to thread: SessionID) async throws
     /// The thread exists (not deleted).
     func threadExists(_ id: SessionID) -> Bool
@@ -25,6 +25,17 @@ public protocol ScheduleRunner: AnyObject {
 ///
 /// Threading: `@MainActor` (presentation state); store I/O is awaited on the store actor. The timer loop sleeps on the
 /// injected `WallClock` until the earliest due time and is owned (and cancelled) by this service.
+///
+/// Dispatch (1.0.3, A02/A06/A09/F02/F03/F07/F12 in docs/reviews/v1.0.2-*):
+/// - Ticks are single-flight: the timer, a wake from sleep, arming and launch all call `tick()`, which joins the pass
+///   in flight and asks it for one more pass instead of running beside it. A pass runs in its own task, so nothing that
+///   reschedules the timer can cancel a run half way.
+/// - Each task is read again and decided again (enabled, approved as defined, still due) immediately before it runs.
+/// - A timed occurrence is claimed durably before anything is sent: the advanced schedule (a one-off disabled) is saved
+///   first, and a failed save sends nothing. A failed save afterwards cannot replay it. A run that did not reach
+///   opencode gives the occurrence back (and reuses the thread it already created when it is retried).
+/// - The timer only wakes for work a pass can do: it parks while dispatch is disarmed and skips running, deferred
+///   and backed-off tasks until their time.
 @MainActor
 @Observable
 public final class SchedulerService {
@@ -42,7 +53,11 @@ public final class SchedulerService {
     public private(set) var deferred: Set<String> = []
     /// How long a deferred task waits before it is tried again while still armed.
     @ObservationIgnored public var deferralRetry: TimeInterval = 30
+    /// When a task may be tried again: a deferred run, or a claim that could not be saved. One entry per task at most.
     @ObservationIgnored private var deferredUntil: [String: Date] = [:]
+    /// The thread a deferred new-thread run already created, by task and the occurrence it belongs to (F12): its retry
+    /// sends there instead of creating another. One entry per task at most.
+    @ObservationIgnored private var deferredThreads: [String: (due: Date, thread: SessionID)] = [:]
 
     @ObservationIgnored public let clock: any WallClock
     @ObservationIgnored private let store: ProjectionStore
@@ -53,6 +68,15 @@ public final class SchedulerService {
     /// nil: opencode's default, or the agent's own model).
     @ObservationIgnored public var defaultModel: (@MainActor (ScheduledTask) async -> ModelSelection?)?
     @ObservationIgnored private var loop: Task<Void, Never>?
+    /// The loop's current sleep; `reschedule()` cancels it so the loop recomputes its deadline. Never the loop itself.
+    @ObservationIgnored private var sleeper: Task<Bool, Never>?
+    /// The pass in flight (single-flight tick) and whether another pass was asked for while it ran.
+    @ObservationIgnored private var pass: (id: Int, task: Task<Void, Never>)?
+    @ObservationIgnored private var passRequested = false
+    @ObservationIgnored private var passCounter = 0
+    /// `mutating`: a read-modify-write of a task is in progress, and the ones waiting their turn (FIFO).
+    @ObservationIgnored private var isMutating = false
+    @ObservationIgnored private var mutationWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var started = false
     @ObservationIgnored private let log = Logger(subsystem: "app.bellocode", category: "scheduler")
 
@@ -82,57 +106,118 @@ public final class SchedulerService {
             lastError = "Scheduled tasks could not be read: \(error.localizedDescription)"
         }
         await tick()
-        restartLoop()
+        startLoop()
     }
 
-    /// Arms or disarms dispatch. Arming retries deferred runs at once (their original occurrence) and applies catch-up.
+    /// Arms or disarms dispatch. Arming retries deferred runs at once (their original occurrence) and applies catch-up;
+    /// disarming parks the timer until dispatch is armed again (A09).
     public func setDispatchArmed(_ armed: Bool) async {
         guard armed != isDispatchArmed else { return }
         isDispatchArmed = armed
-        guard armed, started else { return }
-        deferredUntil.removeAll()
-        await tick()
-        restartLoop()
+        guard started else { return }
+        if armed {
+            deferredUntil.removeAll()
+            await tick()
+        }
+        reschedule()
     }
 
     public func shutdown() {
         loop?.cancel()
         loop = nil
+        sleeper?.cancel()
+        sleeper = nil
+        pass?.task.cancel()
+        pass = nil
+        passRequested = false
         started = false
     }
 
-    private func restartLoop() {
-        loop?.cancel()
-        guard started else { return }
+    /// The one timer loop: sleeps until the next deadline (or until `reschedule()` interrupts the sleep), then ticks.
+    private func startLoop() {
+        guard started, loop == nil else { return }
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                let due = self.tasks.filter(\.isActive).compactMap { task in
-                    task.nextRun.map { max($0, self.deferredUntil[task.id] ?? .distantPast) }
-                }.min()
-                let wake = min(due ?? .distantFuture, self.clock.now().addingTimeInterval(3_600))
-                do { try await self.clock.sleep(until: wake) } catch { return }
-                await self.tick()
+                let wake = self.nextWake()
+                let clock = self.clock
+                let sleeper = Task<Bool, Never> {
+                    do {
+                        try await clock.sleep(until: wake)
+                        return true
+                    } catch {
+                        return false
+                    }
+                }
+                self.sleeper = sleeper
+                let reachedDeadline = await sleeper.value
+                if self.sleeper == sleeper { self.sleeper = nil }
+                if reachedDeadline && !Task.isCancelled { await self.tick() }
             }
         }
     }
 
-    /// Runs whatever is due now (the timer, a wake from sleep, launch). Each task runs at most once per tick.
+    /// A task or the dispatch state changed: the loop recomputes its deadline. It never cancels a pass in flight (F02).
+    private func reschedule() {
+        sleeper?.cancel()
+    }
+
+    /// When the loop next has work: the earliest due time of a task a pass could run now (not running, not waiting out a
+    /// deferral or a failed save), capped at an hour; parked while dispatch is disarmed (A09).
+    private func nextWake() -> Date {
+        guard isDispatchArmed else { return .distantFuture }
+        let due = tasks.filter { $0.isActive && !running.contains($0.id) }.compactMap { task in
+            task.nextRun.map { max($0, deferredUntil[task.id] ?? .distantPast) }
+        }.min()
+        return min(due ?? .distantFuture, clock.now().addingTimeInterval(3_600))
+    }
+
+    /// Runs whatever is due now (the timer, a wake from sleep, arming, launch). Single-flight: a call while a pass is in
+    /// flight asks it for one more pass and returns when that is done, so two passes never run side by side (A06, F03).
     public func tick() async {
+        passRequested = true
+        if let pass {
+            await pass.task.value
+            return
+        }
+        passCounter += 1
+        let id = passCounter
+        let task = Task { [weak self] in
+            guard let self else { return }
+            while self.passRequested && !Task.isCancelled {
+                self.passRequested = false
+                await self.runPass()
+            }
+            if self.pass?.id == id { self.pass = nil }
+        }
+        pass = (id, task)
+        await task.value
+    }
+
+    /// A tick arrived while a pass was in flight and its extra pass has not started yet (tests).
+    var hasPendingPass: Bool { pass != nil && passRequested }
+
+    /// One pass. Each task is read again and decided again immediately before it runs (F07): a task disabled, edited,
+    /// deleted or already run while an earlier task of this pass was starting is left alone. Due-ness is judged at the
+    /// pass's start, so tasks due at the same minute all count as on time however long the earlier ones take (F02).
+    private func runPass() async {
         guard isDispatchArmed else { return }
         let now = clock.now()
-        for task in tasks where !running.contains(task.id) {
-            if let until = deferredUntil[task.id], until > now { continue }
+        for id in tasks.map(\.id) {
+            guard isDispatchArmed, !Task.isCancelled else { return }
+            guard let task = task(id), !running.contains(id) else { continue }
+            if let until = deferredUntil[id], until > now { continue }
             guard let decision = ScheduleCalendar.decide(task, now: now), let due = task.nextRun else { continue }
             switch decision {
             case .run(let trigger, let missed):
-                await execute(task.id, trigger: trigger, due: due, missed: missed)
+                await execute(id, trigger: trigger, due: due, missed: missed)
             case .skip(let missed):
                 let run = ScheduleRun(
-                    scheduleID: task.id, started: now, due: due, trigger: .catchUp,
+                    scheduleID: id, started: now, due: due, trigger: .catchUp,
                     outcome: .skipped(missed == 1 ? "missed while BelloCode was not running" : "\(missed) runs missed while BelloCode was not running"),
                     missed: missed)
-                await finish(task.id, run: run, advanceFrom: now)
+                guard await claim(id, due: due, from: now) != nil else { continue }
+                await finish(id, run: run)
             }
         }
     }
@@ -167,8 +252,8 @@ public final class SchedulerService {
         task.anchor = now
         task.nextRun = ScheduleCalendar.next(after: now, rule: task.rule, timeZone: task.timeZone, anchor: now)
         if case .once = task.rule, task.nextRun == nil { throw ExtrasError("That time has already passed.") }
-        try await persist(task)
-        restartLoop()
+        try await mutatingThrowing { try await persist(task) }
+        reschedule()
         return task
     }
 
@@ -179,9 +264,21 @@ public final class SchedulerService {
     /// pending: it does not run until the user approves the new definition. Returns true when it now waits.
     @discardableResult
     public func update(_ edited: ScheduledTask, consent: Bool = true) async throws -> Bool {
-        guard let old = task(edited.id) else { throw ExtrasError("No scheduled task \(edited.id).") }
         if let problem = edited.rule.problem { throw ExtrasError(problem) }
+        let waits = try await mutatingThrowing { try await apply(edited, consent: consent) }
+        reschedule()
+        return waits
+    }
+
+    private func apply(_ edited: ScheduledTask, consent: Bool) async throws -> Bool {
+        guard let old = task(edited.id) else { throw ExtrasError("No scheduled task \(edited.id).") }
         var task = edited
+        // The schedule's own bookkeeping is the scheduler's, never an editor's copy of it: an edit based on a copy taken
+        // before a run cannot bring back the occurrence that run claimed.
+        task.nextRun = old.nextRun
+        task.lastRun = old.lastRun
+        task.anchor = old.anchor
+        task.created = old.created
         task.approved = old.approved
         task.approval = old.approval
         if consent {
@@ -196,7 +293,6 @@ public final class SchedulerService {
             task.nextRun = ScheduleCalendar.next(after: now, rule: task.rule, timeZone: task.timeZone, anchor: now)
         }
         try await persist(task)
-        restartLoop()
         return task.approval == .pending
     }
 
@@ -209,10 +305,16 @@ public final class SchedulerService {
     /// Deletes a task (its run history too). Returns it so the caller can offer Undo (`restore`).
     @discardableResult
     public func delete(_ id: String) async throws -> ScheduledTask? {
-        guard let task = task(id) else { return nil }
-        try await store.deleteSchedule(id)
-        tasks.removeAll { $0.id == id }
-        restartLoop()
+        let task = try await mutatingThrowing { () async throws -> ScheduledTask? in
+            guard let task = self.task(id) else { return nil }
+            try await store.deleteSchedule(id)
+            tasks.removeAll { $0.id == id }
+            deferred.remove(id)
+            deferredUntil[id] = nil
+            deferredThreads[id] = nil
+            return task
+        }
+        reschedule()
         return task
     }
 
@@ -223,8 +325,8 @@ public final class SchedulerService {
         if let next = restored.nextRun, next <= now {
             restored.nextRun = ScheduleCalendar.next(after: now, rule: restored.rule, timeZone: restored.timeZone, anchor: restored.anchor)
         }
-        try await persist(restored)
-        restartLoop()
+        try await mutatingThrowing { try await persist(restored) }
+        reschedule()
     }
 
     /// Runs a task now ("Run Now"); its schedule is unchanged.
@@ -240,33 +342,38 @@ public final class SchedulerService {
     /// project without asking; edits still ask). `digest` is the definition the card showed: if the task changed since,
     /// nothing is approved.
     public func approve(_ id: String, digest: String?, always: Bool) async throws {
-        guard var task = task(id) else { throw ExtrasError("That scheduled task no longer exists.") }
-        guard let digest, digest == task.definition.digest else {
-            throw ExtrasError("“\(task.name)” changed after this card was shown; nothing was approved. The current version has its own card.")
+        try await mutatingThrowing {
+            guard var task = task(id) else { throw ExtrasError("That scheduled task no longer exists.") }
+            guard let digest, digest == task.definition.digest else {
+                throw ExtrasError("“\(task.name)” changed after this card was shown; nothing was approved. The current version has its own card.")
+            }
+            task.approval = .approved
+            task.approved = task.definition
+            if always { try await setProjectGrant(task.directory, true) }
+            try await persist(task)
         }
-        task.approval = .approved
-        task.approved = task.definition
-        if always { try await setProjectGrant(task.directory, true) }
-        try await persist(task)
-        restartLoop()
+        reschedule()
     }
 
     /// Declining an agent's change: back to the definition the user approved (approved again), or nil when there was
     /// never one (the caller deletes the task).
     @discardableResult
     public func revertToApproved(_ id: String) async throws -> ScheduledTask? {
-        guard var task = task(id), let approved = task.approved else { return nil }
-        let ruleChanged = approved.rule != task.rule || approved.timeZoneID != task.timeZoneID
-        task.definition = approved
-        task.approval = .approved
-        if ruleChanged {
-            let now = clock.now()
-            task.anchor = now
-            task.nextRun = ScheduleCalendar.next(after: now, rule: task.rule, timeZone: task.timeZone, anchor: now)
+        let reverted = try await mutatingThrowing { () async throws -> ScheduledTask? in
+            guard var task = task(id), let approved = task.approved else { return nil }
+            let ruleChanged = approved.rule != task.rule || approved.timeZoneID != task.timeZoneID
+            task.definition = approved
+            task.approval = .approved
+            if ruleChanged {
+                let now = clock.now()
+                task.anchor = now
+                task.nextRun = ScheduleCalendar.next(after: now, rule: task.rule, timeZone: task.timeZone, anchor: now)
+            }
+            try await persist(task)
+            return task
         }
-        try await persist(task)
-        restartLoop()
-        return task
+        reschedule()
+        return reverted
     }
 
     public func setProjectGrant(_ directory: String, _ granted: Bool) async throws {
@@ -277,36 +384,59 @@ public final class SchedulerService {
     // MARK: Running
 
     private func execute(_ id: String, trigger: ScheduleRun.Trigger, due: Date, missed: Int) async {
-        guard var task = task(id) else { return }
+        guard var task = task(id), !running.contains(id) else { return }
         // The definition must be exactly the approved one (whatever path changed it).
         guard task.isApprovedAsDefined else {
-            task.approval = .pending
-            try? await persist(task)
+            await mutating {
+                guard var current = self.task(id), !current.isApprovedAsDefined else { return }
+                current.approval = .pending
+                try? await persist(current)
+                task = current
+            }
             let run = ScheduleRun(
                 scheduleID: id, started: clock.now(), due: due, trigger: trigger,
                 outcome: .failed("it changed after it was approved; it waits for approval"), missed: missed)
             try? await store.recordScheduleRun(run)
-            restartLoop()
+            reschedule()
             await needsApproval?(task)
             return
         }
         running.insert(id)
-        defer { running.remove(id) }
+        defer {
+            running.remove(id)
+            reschedule()
+        }
         let started = clock.now()
+        // A timed run claims its occurrence durably before anything is sent (A02): if that cannot be saved nothing is
+        // sent, and once it is saved no later failure can make the same occurrence due again.
+        var claimed: ScheduledTask?
+        if trigger != .manual {
+            guard let advanced = await claim(id, due: due, from: started) else { return }
+            claimed = advanced
+            task = advanced
+        }
         let outcome: ScheduleRun.Outcome
         var unreachable = runner == nil
+        var createdThread: SessionID?
         if let runner {
             let prompt = "[Scheduled task “\(task.name)”]\n" + task.prompt
             do {
                 switch task.destination {
                 case .newThread:
-                    let title = "\(task.name) · \(Self.runTitle(started, timeZone: task.timeZone))"
-                    var model = task.model
-                    if model == nil, let defaultModel { model = await defaultModel(task) }
-                    let id = try await runner.startThread(
-                        directory: task.directory, title: title, prompt: prompt, agent: task.agent, model: model,
-                        permissionMode: task.permissionMode)
-                    outcome = .started(id)
+                    // A retry of an occurrence whose thread was created before opencode became unreachable sends there (F12).
+                    let thread: SessionID
+                    if trigger != .manual, let reuse = deferredThreads[id], reuse.due == due {
+                        thread = reuse.thread
+                    } else {
+                        let title = "\(task.name) · \(Self.runTitle(started, timeZone: task.timeZone))"
+                        var model = task.model
+                        if model == nil, let defaultModel { model = await defaultModel(task) }
+                        thread = try await runner.createThread(
+                            directory: task.directory, title: title, agent: task.agent, model: model, permissionMode: task.permissionMode)
+                    }
+                    createdThread = thread
+                    try await runner.send(prompt, to: thread)
+                    outcome = .started(thread)
                 case .thread(let thread):
                     if runner.threadExists(thread) {
                         try await runner.send(prompt, to: thread)
@@ -322,35 +452,102 @@ public final class SchedulerService {
         } else {
             outcome = .failed("BelloCode is not connected")
         }
-        // Nothing reached opencode: keep this occurrence (nextRun, enabled one-off) and try again later instead of
+        // Nothing reached opencode: give this occurrence back (nextRun, enabled one-off) and try again later instead of
         // recording a failure that advances or disables the task. A manual run reports the failure as before.
-        if unreachable, trigger != .manual {
+        if unreachable, let claimed {
             log.info("scheduled run \(task.id, privacy: .public) deferred: opencode unreachable")
-            deferred.insert(id)
             deferredUntil[id] = clock.now().addingTimeInterval(deferralRetry)
-            restartLoop()
+            if let createdThread { deferredThreads[id] = (due, createdThread) }
+            if await giveBack(id, due: due, claimed: claimed) {
+                deferred.insert(id)
+                return
+            }
+            // The occurrence could not be given back (storage): it is spent; record why rather than keep it pending.
+            deferredUntil[id] = nil
+            deferredThreads[id] = nil
+            let run = ScheduleRun(
+                scheduleID: id, started: started, due: due, trigger: trigger,
+                outcome: .failed("opencode was unreachable and the retry could not be saved"), missed: missed)
+            await finish(id, run: run)
             return
         }
-        deferred.remove(id)
-        deferredUntil[id] = nil
+        if trigger != .manual {
+            deferred.remove(id)
+            deferredUntil[id] = nil
+            deferredThreads[id] = nil
+        }
         log.info("scheduled run \(task.id, privacy: .public): \(trigger.rawValue, privacy: .public)")
         let run = ScheduleRun(scheduleID: task.id, started: started, due: due, trigger: trigger, outcome: outcome, missed: missed)
-        await finish(task.id, run: run, advanceFrom: trigger == .manual ? nil : clock.now())
+        await finish(task.id, run: run)
     }
 
-    /// Records a run and moves the task to its next time (a past one-off is disabled; a thread that no longer exists
-    /// disables the task, so it does not fail forever).
-    private func finish(_ id: String, run: ScheduleRun, advanceFrom now: Date?) async {
-        try? await store.recordScheduleRun(run)
-        guard var task = task(id) else { return }
-        task.lastRun = run
-        if let now {
+    /// Moves the task past `due` (a past one-off is disabled) and saves it, provided `due` is still its active
+    /// occurrence. Returns the saved task, or nil: no longer due, or the save failed, in which case the task backs off
+    /// for `deferralRetry` instead of being retried at once (A09) and `lastError` says why.
+    private func claim(_ id: String, due: Date, from now: Date) async -> ScheduledTask? {
+        await mutating {
+            guard var task = self.task(id), task.isActive, task.nextRun == due else { return nil }
             task.nextRun = ScheduleCalendar.next(after: now, rule: task.rule, timeZone: task.timeZone, anchor: task.anchor)
             if task.nextRun == nil { task.enabled = false }
+            do {
+                try await persist(task)
+                return task
+            } catch {
+                log.error("scheduled run \(id, privacy: .public) not started: its occurrence could not be saved")
+                deferredUntil[id] = clock.now().addingTimeInterval(deferralRetry)
+                return nil
+            }
         }
-        if case .failed(let reason) = run.outcome, reason == "its thread no longer exists" { task.enabled = false }
-        try? await persist(task)
-        restartLoop()
+    }
+
+    /// Undoes `claim` after a run that did not reach opencode, unless the task was changed in between (then the change
+    /// wins). Returns false when the occurrence could not be given back.
+    private func giveBack(_ id: String, due: Date, claimed: ScheduledTask) async -> Bool {
+        await mutating {
+            guard var task = self.task(id), task.nextRun == claimed.nextRun, task.enabled == claimed.enabled else { return false }
+            task.nextRun = due
+            task.enabled = true
+            do {
+                try await persist(task)
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+
+    /// Records a run on the task (a thread that no longer exists disables the task, so it does not fail forever). The
+    /// schedule itself was already moved on by `claim`.
+    private func finish(_ id: String, run: ScheduleRun) async {
+        await mutating {
+            try? await store.recordScheduleRun(run)
+            guard var task = self.task(id) else { return }
+            task.lastRun = run
+            if case .failed(let reason) = run.outcome, reason == "its thread no longer exists" { task.enabled = false }
+            try? await persist(task)
+        }
+        reschedule()
+    }
+
+    /// Serialises read-modify-write of the task list: each mutation reads the current task after the one before it
+    /// was saved, so a claim, a give-back, a recorded run and the person's edit never overwrite each other.
+    private func mutating<T>(_ body: () async -> T) async -> T {
+        if isMutating {
+            await withCheckedContinuation { mutationWaiters.append($0) }
+        } else {
+            isMutating = true
+        }
+        defer {
+            if mutationWaiters.isEmpty { isMutating = false } else { mutationWaiters.removeFirst().resume() }
+        }
+        return await body()
+    }
+
+    private func mutatingThrowing<T>(_ body: () async throws -> T) async throws -> T {
+        let result: Result<T, any Error> = await mutating {
+            do { return .success(try await body()) } catch { return .failure(error) }
+        }
+        return try result.get()
     }
 
     /// opencode was not reached (no endpoint, connection refused, 503): retrying cannot run the prompt twice. A timeout or

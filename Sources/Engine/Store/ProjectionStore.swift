@@ -18,6 +18,9 @@ public struct StoreBatch: Sendable {
     public var resolvedRequests: [String] = []
     /// Pending requests not in `pending` are deleted (a complete list from the server).
     public var replaceAllPending = false
+    /// BelloCode's own requests not in `pending` are deleted: `pending`'s app requests are every open one (a snapshot
+    /// that replaces the deletions of resolved ones, so a retry batch stays bounded while writes fail: A16).
+    public var replaceAllAppRequests = false
     public var queue: [QueuedPrompt] = []
     public var removedQueue: [MessageID] = []
     /// For these sessions, queue items not in `queue` are deleted.
@@ -49,7 +52,7 @@ public struct StoreBatch: Sendable {
     public var isEmpty: Bool {
         projects.isEmpty && !replaceAllProjects && sessions.isEmpty && removedSessions.isEmpty && messages.isEmpty
             && removedMessages.isEmpty && truncatedHistory.isEmpty && pending.isEmpty && resolvedRequests.isEmpty
-            && !replaceAllPending && queue.isEmpty && removedQueue.isEmpty && replaceQueue.isEmpty
+            && !replaceAllPending && !replaceAllAppRequests && queue.isEmpty && removedQueue.isEmpty && replaceQueue.isEmpty
             && catalogs.isEmpty && registry.isEmpty && removedRegistry.isEmpty && threadUI.isEmpty
             && syncStates.isEmpty && reconciledHistory.isEmpty
     }
@@ -94,6 +97,12 @@ public struct StoreBatch: Sendable {
         removedMessages = Self.unique(removedMessages + other.removedMessages)
         messages = Self.upserting(messages, other.messages, by: \.id)
 
+        if other.replaceAllAppRequests {
+            // A snapshot of every open app request supersedes earlier app request writes and deletions.
+            pending.removeAll(where: \.isAppOwned)
+            resolvedRequests.removeAll(where: Self.isAppRequestID)
+            replaceAllAppRequests = true
+        }
         if other.replaceAllPending {
             // A complete server list replaces the server's requests only; BelloCode's own stay.
             pending = Self.upserting(pending.filter(\.isAppOwned), other.pending, by: \.id)
@@ -131,7 +140,23 @@ public struct StoreBatch: Sendable {
         batch.threadUI = threadUI
         batch.pending = pending.filter(\.isAppOwned)
         batch.resolvedRequests = resolvedRequests.filter(Self.isAppRequestID)
+        batch.replaceAllAppRequests = replaceAllAppRequests
         return batch
+    }
+
+    /// App request rows in the batch (writes and deletions).
+    var appRequestRowCount: Int {
+        pending.reduce(0) { $0 + ($1.isAppOwned ? 1 : 0) } + resolvedRequests.reduce(0) { $0 + (Self.isAppRequestID($1) ? 1 : 0) }
+    }
+
+    /// Replaces every app request write and deletion in the batch with one snapshot of the open app requests (`open`,
+    /// the engine's complete set): the batch then holds as many app request rows as are open, however many were
+    /// answered while writes failed (A16, rule 5). Applying it leaves the table as applying the replaced rows would.
+    mutating func compactAppRequests(open: [PendingRequest]) {
+        var snapshot = StoreBatch()
+        snapshot.pending = open.filter(\.isAppOwned)
+        snapshot.replaceAllAppRequests = true
+        merge(snapshot)
     }
 
     /// Everything else: a cache of opencode state that a resync can rebuild.
@@ -142,6 +167,7 @@ public struct StoreBatch: Sendable {
         batch.threadUI = []
         batch.pending = pending.filter { !$0.isAppOwned }
         batch.resolvedRequests = resolvedRequests.filter { !Self.isAppRequestID($0) }
+        batch.replaceAllAppRequests = false
         return batch
     }
 
@@ -492,6 +518,12 @@ public actor ProjectionStore {
             let keep = Set(batch.pending.map(\.id))
             for id in try String.fetchAll(db, sql: "SELECT id FROM pending_request") where !keep.contains(id) {
                 try db.execute(sql: "DELETE FROM pending_request WHERE id = ?", arguments: [id])
+            }
+        }
+        if batch.replaceAllAppRequests {
+            let keep = Set(batch.pending.filter(\.isAppOwned).map(\.id))
+            for id in try String.fetchAll(db, sql: "SELECT id FROM app_request") where !keep.contains(id) {
+                try db.execute(sql: "DELETE FROM app_request WHERE id = ?", arguments: [id])
             }
         }
         for id in batch.resolvedRequests {

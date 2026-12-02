@@ -14,8 +14,8 @@ struct ScheduleLaunchTests {
     final class ScriptedRunner: ScheduleRunner {
         var failure: (any Error)?
         var started = 0
-        func startThread(
-            directory: String, title: String, prompt: String, agent: String?, model: ModelSelection?, permissionMode: PermissionMode?
+        func createThread(
+            directory: String, title: String, agent: String?, model: ModelSelection?, permissionMode: PermissionMode?
         ) async throws -> SessionID {
             if let failure { throw failure }
             started += 1

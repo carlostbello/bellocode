@@ -200,6 +200,35 @@ public struct LinkedMergeRequest: Hashable, Sendable, Codable, Identifiable {
     }
 }
 
+/// MRs the person (or an agent) unlinked from a thread, kept in its metadata (`metadata.bellocode_mrs_unlinked`: URLs,
+/// newest last, at most `limit`) so they travel with it and survive a relaunch: push-output and branch auto-linking
+/// never bring one back; linking it explicitly takes it off the list (F10).
+public enum UnlinkedMergeRequests {
+    public static let metadataKey = "bellocode_mrs_unlinked"
+    public static let limit = 64
+
+    public static func decode(fromMetadata raw: RawJSON?) -> [String] {
+        guard let raw, let data = raw.text.data(using: .utf8),
+            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let list = object[metadataKey] as? [String]
+        else { return [] }
+        return list
+    }
+
+    /// Sets (or, when empty, removes) the list in a metadata object.
+    public static func encode(_ urls: [String], into object: inout [String: Any]) {
+        object[metadataKey] = urls.isEmpty ? nil : urls
+    }
+
+    /// `list` with `urls` moved to its end, the oldest dropped beyond `limit`.
+    public static func adding(_ urls: [String], to list: [String]) -> [String] {
+        let added = Set(urls)
+        var result = list.filter { !added.contains($0) }
+        for url in urls where !result.contains(url) { result.append(url) }
+        return Array(result.suffix(limit))
+    }
+}
+
 public enum MergeRequestState: String, Hashable, Sendable, Codable {
     case opened, merged, closed, locked
 

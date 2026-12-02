@@ -148,6 +148,8 @@ actor EngineCore {
         var writeBatches = 0
         var writeFailures = 0
         var cacheWritesDropped = 0
+        /// Times the app request rows waiting to be written were compacted into a snapshot (A16).
+        var appRequestWritesCompacted = 0
         var duplicatesDropped = 0
         /// Events fully reduced and committed (after `events`, which counts receipt).
         var eventsApplied = 0
@@ -563,6 +565,7 @@ actor EngineCore {
         }
         if !reduction.writes.isEmpty {
             pendingWrites.merge(reduction.writes)
+            boundAppRequestWrites()
             scheduleWrite()
         }
         if statusDirty { organise() }
@@ -662,8 +665,23 @@ actor EngineCore {
         }
         retained.merge(pendingWrites)
         pendingWrites = retained
+        boundAppRequestWrites()
         setStorage(.writeFailing)
         scheduleWrite(after: writeRetryDelay())
+    }
+
+    /// App request rows the write batch may hold before they are compacted (A16, rule 5).
+    static let appRequestWriteLimit = 256
+
+    /// App-owned rows are never dropped while writes fail, and most are bounded by what they describe (one row per
+    /// thread or project). App requests are not: each one answered leaves a deletion. Past the limit, those writes and
+    /// deletions become one snapshot of the open app requests (the engine holds every one: loaded at launch, kept in
+    /// memory), so the retry batch stays bounded and the next successful write leaves the table exactly as it should be.
+    private func boundAppRequestWrites() {
+        guard pendingWrites.appRequestRowCount > Self.appRequestWriteLimit else { return }
+        pendingWrites.compactAppRequests(open: pipeline.state.pending.values.filter(\.isAppOwned))
+        statistics.appRequestWritesCompacted += 1
+        EngineSignposts.log.notice("app request writes compacted into a snapshot of the open requests")
     }
 
     private func setStorage(_ status: StorageStatus) {
@@ -2318,6 +2336,11 @@ actor EngineCore {
     /// A thread's queued prompts (any thread, open or not), oldest first.
     func queuedPrompts(_ sessionID: SessionID) -> [QueuedPrompt] {
         pipeline.state.queue.values.filter { $0.sessionID == sessionID }.sorted { $0.id < $1.id }
+    }
+
+    /// Messages in the in-memory cache that pass `predicate` (a consumer's rescan after its change batch overflowed).
+    func cachedMessages(where predicate: @Sendable (Message) -> Bool) -> [Message] {
+        pipeline.state.messages.messages(where: predicate)
     }
 
     /// Every session and status (the orchestration graph's seed and its reload after an overflow).

@@ -32,7 +32,16 @@ burst. Ticks on launch, timer (injected `WallClock`), and `NSWorkspace.didWake`.
 first successful reconcile** (deep review 1, C7): definitions show at once, but nothing runs while the connection is not
 live (launch before the server is ready, a reconnect). A run that cannot reach opencode (no endpoint, connection
 refused, 503) keeps its due occurrence (no record, a one-off stays enabled; `SchedulerService.deferred`) and is retried
-30 s later or on the next arm; a rejection, timeout or unknown delivery is recorded as before. Destination: a new thread per run in
+30 s later or on the next arm, sending into the thread it already created if it got that far (F12); a rejection, timeout
+or unknown delivery is recorded as before. **Dispatch (1.0.3: A02, A06, A09, F02, F03, F07):** ticks are single-flight
+(a wake, arm or launch tick during a pass joins it and asks for one more pass); each pass runs in its own task, so a
+reschedule never cancels a run, and tasks due at the same minute all run in that pass as on time. Each task is re-read
+and re-decided (enabled, approved as defined, still due) just before it runs, so one disabled, edited or deleted during
+the pass is left alone. A timed run first saves its task moved past the occurrence (a one-off disabled), then sends:
+if that save fails nothing is sent, the task backs off 30 s and Settings shows the save error; a failed save after the
+send cannot make the occurrence due again (at most once). Task edits, claims and run records are serialised, and an edit
+never carries back the scheduler's own next run, last run or anchor. The timer parks while dispatch is disarmed and only
+wakes for a task a pass can run (not running, not backing off). Destination: a new thread per run in
 the project, or a message into a thread (queued if running; a deleted thread disables the task). Prompts are prefixed
 `[Scheduled task “name”]`. **Permission mode first (S2):** a new-thread run creates the thread with the approved mode's
 rules in the create request, confirmed by the server; if creation or confirmation fails the run fails and nothing is
@@ -67,7 +76,12 @@ an SSH remote resolves only when one configured instance has its host. Instances
 (`https://host/gitlab`); remotes (`git@`, `ssh://…:port`, `https://host/prefix/…`) match configured hosts. Refs: MR URL
 or `!iid` in the thread's project. Reads per MR: the MR (`head_pipeline`, `user_notes_count`, draft), `/approvals`,
 pipeline `/jobs`, `/discussions` (unresolved count). Auto-link: the branch's open MR (≤ every 10 min while shown) and MR
-URLs printed by `git push`. Watch: every 2 min, doubling to 30 min after failures, stops after 8 failures or when
+URLs printed by `git push`. **Unlinking is remembered (F10):** Unlink (by the person or an agent) records the MR in the
+thread's metadata (`bellocode_mrs_unlinked`, ≤ 64 URLs, written together with `bellocode_mrs`), so neither auto-link
+brings it back, after a relaunch either; linking it on purpose takes it off that list. **Dropped batches (A14):** when
+the hub's thread-list or command-output change batch overflows (or the store asks every subscriber to reload), it
+rebuilds archive state, MR links, watches and issue links from the engine's complete session index (a thread missing
+there is treated as removed) and rescans the engine's cached messages for push output. Watch: every 2 min, doubling to 30 min after failures, stops after 8 failures or when
 merged/closed; wakes once per event (pipeline finished, approval given or revoked, new comments, merged/closed) with a
 synthetic `[BelloCode MR watch] …` whose first line (the transcript note) says why. Each watch has a generation
 (deep review 1, C8): a poll whose watch was unwatched, unlinked or removed and re-added while its GitLab read was out

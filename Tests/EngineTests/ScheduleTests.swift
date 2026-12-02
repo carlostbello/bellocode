@@ -118,27 +118,36 @@ struct ScheduleCalendarTests {
 
 @MainActor
 final class FakeScheduleRunner: ScheduleRunner {
+    /// New-thread runs whose prompt was delivered.
     var started: [(directory: String, title: String, prompt: String)] = []
+    /// Prompts sent into existing threads.
     var sent: [(String, SessionID)] = []
     var existing: Set<SessionID> = []
     var failNext: String?
     var counter = 0
+    private var created: [SessionID: (directory: String, title: String)] = [:]
 
-    func startThread(
-        directory: String, title: String, prompt: String, agent: String?, model: ModelSelection?, permissionMode: PermissionMode?
+    func createThread(
+        directory: String, title: String, agent: String?, model: ModelSelection?, permissionMode: PermissionMode?
     ) async throws -> SessionID {
         if let failNext {
             self.failNext = nil
             throw ExtrasError(failNext)
         }
         counter += 1
-        started.append((directory, title, prompt))
         let id = SessionID("ses_run\(counter)")
+        created[id] = (directory, title)
         existing.insert(id)
         return id
     }
 
-    func send(_ prompt: String, to thread: SessionID) async throws { sent.append((prompt, thread)) }
+    func send(_ prompt: String, to thread: SessionID) async throws {
+        if let new = created.removeValue(forKey: thread) {
+            started.append((new.directory, new.title, prompt))
+        } else {
+            sent.append((prompt, thread))
+        }
+    }
     func threadExists(_ id: SessionID) -> Bool { existing.contains(id) }
 }
 

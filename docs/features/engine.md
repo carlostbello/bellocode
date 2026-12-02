@@ -64,7 +64,9 @@ open: a verifiably corrupt (`SQLITE_CORRUPT`/`NOTADB`) or newer-schema file is m
 migrates off the main actor. Writes are batched transactions; the engine writes behind (100 ms) with one writer: while
 a write is slow, newer writes coalesce into one pending batch (one entry per row). A failed write keeps app-owned rows
 (retried with `writeRetryBackoff` until they succeed; `storage == .writeFailing`, "Not saving" in the toolbar) and
-retries opencode cache rows three times before dropping them for a resync. Streamed text is persisted when a block
+retries opencode cache rows three times before dropping them for a resync. App-owned rows stay bounded while writes
+fail (A16): thread state and projects are one row each, and once more than 256 app request writes and deletions are
+waiting they become one snapshot of the open app requests (`replaceAllAppRequests`), so answered requests do not pile up. Streamed text is persisted when a block
 ends, on eviction from the 2,048-message memory cache, and at `stop()` (which retries a failing write three times).
 
 ## Sync and coalescing rules
