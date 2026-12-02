@@ -114,6 +114,12 @@ actor EngineCore {
     private var policyChains: [SessionID: Task<Void, Never>] = [:]
     /// Sessions whose effective rules the server did not confirm: nothing is sent until a mode change succeeds.
     private var policyUncertain: Set<SessionID> = []
+    /// Threads whose rules upgrade was written but could not be read back (FV06): not blocked (their rules are their
+    /// mode's, old or new), checked again at the next rebuild. Bounded by the sessions the engine knows.
+    private(set) var rulesUpgradeUnconfirmed: Set<SessionID> = []
+    /// Reads of an upgraded thread's rules before the result counts as unconfirmed, and the pause before each retry.
+    var rulesConfirmAttempts = 3
+    var rulesConfirmPause: Duration = .milliseconds(300)
     /// Prompts the server admitted (HTTP answer) while a resync was reading the inbox: its snapshot may predate them,
     /// so its reconcile must not remove them. Cleared when a snapshot fetch starts; bounded by the sends made during one.
     private var admittedDuringSync: Set<MessageID> = []
@@ -2109,6 +2115,10 @@ actor EngineCore {
     /// its place in the policy chain before this returns, so a send waits for its upgrade; one the server does not
     /// confirm blocks sending (S2) until a later rebuild upgrades it or the person chooses the mode again.
     private func upgradeOutdatedRules(_ sessions: [SessionInfo]) {
+        // A thread whose earlier upgrade could not be confirmed is settled by what the server now shows (FV06).
+        for session in sessions where rulesUpgradeUnconfirmed.contains(SessionID(session.id)) {
+            if session.permissions.map({ PermissionModeRules.upgraded($0) == nil }) ?? true { rulesUpgradeUnconfirmed.remove(SessionID(session.id)) }
+        }
         let outdated = sessions.filter { $0.permissions.map { PermissionModeRules.upgraded($0) != nil } ?? false }
         guard !outdated.isEmpty else { return }
         let gates = outdated.map { enterPolicyTransition(SessionID($0.id)) }
@@ -2118,26 +2128,57 @@ actor EngineCore {
     }
 
     /// Rewrites one thread's rules to its mode's current ones, reading them back first (the person may have changed the
-    /// mode meanwhile) and confirming the result.
+    /// mode meanwhile) and confirming the result. The confirmation read is retried (bounded); only a read that shows
+    /// other rules blocks sending (FV06). A write whose answer was lost is confirmed the same way. When no read succeeds
+    /// the thread is not blocked (its rules are its mode's, old or new) and is checked again at the next rebuild.
     private func upgradeRules(_ gate: PolicyGate) async {
         defer { leavePolicyTransition(gate) }
         await gate.previous?.value
         guard !Task.isCancelled else { return }
         let id = gate.sessionID
+        let upgraded: [PermissionRule]
         do {
             let dto = try await call { try await $0.session(id.rawValue) }
-            guard let rules = dto.permissions, let upgraded = PermissionModeRules.upgraded(rules) else { return }
+            guard let rules = dto.permissions, let next = PermissionModeRules.upgraded(rules) else {
+                rulesUpgradeUnconfirmed.remove(id)
+                return
+            }
+            upgraded = next
+        } catch {
+            return
+        }
+        var writeError: (any Error)?
+        do {
             try await call { try await $0.updateSession(id.rawValue, SessionUpdateRequest(permissions: upgraded)) }
-            try await confirmPolicy(id, expectedAgent: nil, expectedRules: upgraded)
-            statistics.rulesUpgraded += 1
         } catch EngineError.notFound {
             return
         } catch {
-            guard !Task.isCancelled else { return }
-            policyUncertain.insert(id)
-            EngineSignposts.log.error("permission rules upgrade failed: \(EngineError.logSummary(error), privacy: .public)")
+            writeError = error
         }
+        for attempt in 0..<max(1, rulesConfirmAttempts) {
+            guard !Task.isCancelled else { return }
+            if attempt > 0 { try? await Task.sleep(for: rulesConfirmPause * attempt) }
+            guard let dto = try? await call({ try await $0.session(id.rawValue) }) else { continue }
+            if let rules = dto.permissions { setSessionField(id, \.permissionMode, PermissionModeRules.mode(from: rules)) }
+            rulesUpgradeUnconfirmed.remove(id)
+            if dto.permissions == upgraded {
+                policyUncertain.remove(id)
+                statistics.rulesUpgraded += 1
+            } else {
+                // The server shows the rules were not applied: nothing is sent until the mode is chosen again (or a later
+                // rebuild upgrades them).
+                policyUncertain.insert(id)
+                EngineSignposts.log.error(
+                    "permission rules upgrade not applied: \(writeError.map(EngineError.logSummary) ?? "other rules on the server", privacy: .public)")
+            }
+            return
+        }
+        rulesUpgradeUnconfirmed.insert(id)
+        EngineSignposts.log.error("permission rules upgrade unconfirmed: the server could not be read; checked again at the next rebuild")
     }
+
+    /// Whether this thread's rules upgrade awaits confirmation (sending is not blocked; FV06).
+    func isRulesUpgradeUnconfirmed(_ id: SessionID) -> Bool { rulesUpgradeUnconfirmed.contains(id) }
 
     /// Policy-transition gates open now (tests).
     var policyChainCount: Int { policyChains.count }
