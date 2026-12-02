@@ -115,6 +115,72 @@ struct SharedBrowserApprovalTests {
         #expect(service.approvedSessions["ses_a"] == Self.directory)
     }
 
+    /// A05: Allow Once is applied, the wake fails so the card stays, and the person then answers Deny: the session
+    /// grant the first answer applied is gone, and the thread is told it was declined.
+    @Test func denyAfterAFailedAllowOnceWakeRevokesTheSessionGrant() async throws {
+        let fixture = try Fixture.make()
+        defer { fixture.cleanup() }
+        let service = await fixture.service()
+        try #require(service.settings.enabled)
+        struct Offline: Error {}
+        let card = Self.card()
+        service.wake = { _, _, _ in throw Offline() }
+        await #expect(throws: Offline.self) {
+            try await service.answerApproval(card, session: SessionID("ses_a"), approved: true, always: false)
+        }
+        #expect(service.access(session: "ses_a", directory: Self.directory) == .allowed, "applied before the wake")
+        let told = Mutex<[String]>([])
+        service.wake = { _, text, _ in told.withLock { $0.append(text) } }
+        try await service.answerApproval(card, session: SessionID("ses_a"), approved: false, always: false)
+        #expect(service.approvedSessions["ses_a"] == nil)
+        #expect(service.access(session: "ses_a", directory: Self.directory) == .needsApproval)
+        #expect(told.withLock { $0 }.first?.contains("did not allow") == true)
+    }
+
+    /// A05: Always is stored, the wake fails, BelloCode relaunches with the card still pinned, and the person answers
+    /// Deny: the project grant that card stored is revoked, in memory and in the store.
+    @Test func denyAfterAFailedAlwaysWakeRevokesTheProjectGrantEvenAfterRelaunch() async throws {
+        let fixture = try Fixture.make()
+        defer { fixture.cleanup() }
+        let card = Self.card()
+        struct Offline: Error {}
+        let first = await fixture.service()
+        try #require(first.settings.enabled)
+        first.wake = { _, _, _ in throw Offline() }
+        await #expect(throws: Offline.self) {
+            try await first.answerApproval(card, session: SessionID("ses_a"), approved: true, always: true)
+        }
+        #expect(try await fixture.store.grants(.browserMCP).contains(Self.directory))
+
+        let relaunched = await fixture.service()
+        #expect(relaunched.access(session: "ses_x", directory: Self.directory) == .allowed)
+        relaunched.wake = { _, _, _ in }
+        try await relaunched.answerApproval(card, session: SessionID("ses_a"), approved: false, always: false)
+        #expect(!relaunched.approvedProjects.contains(Self.directory))
+        #expect(relaunched.access(session: "ses_x", directory: Self.directory) == .needsApproval)
+        #expect(try await !fixture.store.grants(.browserMCP).contains(Self.directory))
+        #expect(relaunched.pendingRevocations.isEmpty)
+    }
+
+    /// A05: answering a retained card Allow Once after a failed Always narrows the grant to the thread.
+    @Test func allowOnceAfterAFailedAlwaysWakeNarrowsTheGrant() async throws {
+        let fixture = try Fixture.make()
+        defer { fixture.cleanup() }
+        let service = await fixture.service()
+        try #require(service.settings.enabled)
+        struct Offline: Error {}
+        let card = Self.card()
+        service.wake = { _, _, _ in throw Offline() }
+        await #expect(throws: Offline.self) {
+            try await service.answerApproval(card, session: SessionID("ses_a"), approved: true, always: true)
+        }
+        service.wake = { _, _, _ in }
+        try await service.answerApproval(card, session: SessionID("ses_a"), approved: true, always: false)
+        #expect(service.access(session: "ses_a", directory: Self.directory) == .allowed)
+        #expect(service.access(session: "ses_x", directory: Self.directory) == .needsApproval)
+        #expect(try await !fixture.store.grants(.browserMCP).contains(Self.directory))
+    }
+
     @Test func aRevocationThatCannotBeSavedStaysInForceAcrossRelaunch() async throws {
         let fixture = try Fixture.make()
         defer { fixture.cleanup() }
