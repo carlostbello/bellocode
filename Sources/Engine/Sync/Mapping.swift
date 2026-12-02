@@ -407,8 +407,9 @@ public enum PermissionModeRules {
         let approvals = pluginApprovals(for: mode)
         let rest = Array(rules.dropFirst(base.count))
         if rest.starts(with: approvals) { return nil }
-        let approvalActions = Set(approvals.map(\.action))
-        return base + approvals + rest.filter { !approvalActions.contains($0.action) }
+        // Everything after the mode's rules stays, in order, after the inserted approvals: a later rule for the same
+        // action (a session's own deny for `bellocode_other_project`, say) keeps winning over the default (V11).
+        return base + approvals + rest
     }
 
     /// The actions the modes are about. Only the agent's restrictions on these are re-applied: re-applying every deny

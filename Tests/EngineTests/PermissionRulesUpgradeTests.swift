@@ -27,6 +27,17 @@ struct PermissionRulesUpgradeRuleTests {
         }
     }
 
+    /// V11: a session's own later rule for a plugin approval action (an explicit deny) survives the upgrade, after the
+    /// inserted defaults, so it still wins.
+    @Test func aSessionsOwnDenyForAPluginActionSurvivesTheUpgrade() {
+        let deny = PermissionRule(action: "bellocode_other_project", resource: "*", effect: .deny)
+        let old = PermissionModeRules.rules(for: .ask) + planDeny + [deny]
+        let upgraded = try? #require(PermissionModeRules.upgraded(old))
+        #expect(upgraded?.last == deny, "the deny is still the last rule for its action")
+        #expect(upgraded.flatMap(PermissionModeRules.mode(from:)) == .ask)
+        #expect(upgraded.map { PermissionModeRules.upgraded($0) == nil } == true, "upgrading again changes nothing")
+    }
+
     @Test func currentRulesAndRulesOfNoModeAreLeftAlone() {
         for mode in PermissionMode.allCases {
             #expect(PermissionModeRules.upgraded(PermissionModeRules.rules(for: mode, agentRules: planDeny)) == nil, "\(mode)")
