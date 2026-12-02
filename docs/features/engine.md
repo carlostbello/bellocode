@@ -119,6 +119,12 @@ streamed text; fixed by the restart rule above. Run 2 passed: killed 8.2 s into 
 (2 resyncs), cache and shown thread equal the list endpoints, one user message, no duplicates, no process left. Seen
 then: the session stays `busy` with no `idle` 3 s after restart (hence `unknown`). The orphan rule landed after run 2.
 
+A quit or restart with a run active: 2.3.2 publishes `session.execution.interrupted` with reason `shutdown`, writes no
+idle time or outcome, keeps the run claimed and resumes it at its next start (read from the binary; not exercised with a
+model). The reducer therefore ignores that reason (the thread stays as it was until the rebuild), and the plugin records
+no settled outcome or cascade for it (1.0.3 W12; `ReducerTests.aShutdownInterruptionIsNotAStop`). Whether the orphan
+rule above still fits a run 2.3.2 resumes by itself is open.
+
 ## Changes outside Engine/BelloCore
 
 OpenCodeKit: inbox list/cancel/update, message get, view, switch agent/model, prompt text on `inbox.enqueued`.

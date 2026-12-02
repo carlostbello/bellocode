@@ -318,6 +318,23 @@ describe("interrupt hold writes (F08)", () => {
     await project.dispose()
   })
 
+  // A server shutdown with a run active is not a stop: opencode resumes the run at its next start and records no
+  // outcome, so the plugin records none either (a real stop still settles as interrupted).
+  test("a shutdown interruption settles nothing", async () => {
+    const plugin = await makePlugin()
+    const meta = { bellocode: { kind: "created", by: "ses_x" } }
+    plugin.add({ id: "ses_cut", time: { created: 1, busy: 10 }, metadata: structuredClone(meta) })
+    plugin.add({ id: "ses_stop", time: { created: 1, busy: 10, idle: 20 }, metadata: structuredClone(meta) })
+    plugin.emit({ id: "evt_cut", type: "session.execution.interrupted", data: { sessionID: "ses_cut", reason: "shutdown" } })
+    plugin.emit({ id: "evt_stop", type: "session.execution.interrupted", data: { sessionID: "ses_stop", reason: "other" } })
+    for (let turn = 0; turn < 1_000 && !plugin.calls.updates.some((item: any) => item.sessionID === "ses_stop"); turn++)
+      await new Promise((done) => setImmediate(done))
+    expect((plugin.sessions.get("ses_stop")?.metadata as any)?.bellocode?.outcome).toBe("interrupted")
+    expect(plugin.calls.updates.filter((item: any) => item.sessionID === "ses_cut")).toEqual([])
+    expect((plugin.sessions.get("ses_cut")?.metadata as any)?.bellocode?.outcome).toBeUndefined()
+    await plugin.dispose()
+  })
+
   test("the keyed lock runs one step at a time per key, survives failures and forgets drained keys", async () => {
     const lock = new L.KeyedLock()
     const order: string[] = []

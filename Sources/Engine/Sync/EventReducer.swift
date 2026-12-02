@@ -140,6 +140,11 @@ enum EventReducer {
         case .executionFailed(let p):
             executionEnded(
                 SessionID(p.sessionID), outcome: .failed, error: Mapping.error(p.error), at: at, state: &state, into: &reduction)
+        case .executionInterrupted(let p) where p.reason == "shutdown":
+            // The server is stopping with this run active. Its own projection writes no idle time and no outcome, keeps
+            // the run claimed and resumes it at its next start, so it is not a stop here either: the session stays as it
+            // was until the reconnect's rebuild reads it from the server.
+            break
         case .executionInterrupted(let p):
             executionEnded(SessionID(p.sessionID), outcome: .interrupted, error: nil, at: at, state: &state, into: &reduction)
         case .retryScheduled:

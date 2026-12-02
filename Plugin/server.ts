@@ -1408,6 +1408,9 @@ export default {
           return
         }
         case "session.execution.interrupted":
+          // A server shutdown with the run active is not a stop: opencode records no outcome, keeps the run claimed and
+          // resumes it at its next start. Nothing is settled or cascaded for it.
+          if (event.data.reason === "shutdown") return
           if (event.data.reason === "user") await cascadeStop(sessionID, false, undefined, false)
           await onSettled(sessionID, "interrupted")
           return
