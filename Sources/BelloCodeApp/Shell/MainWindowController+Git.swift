@@ -13,6 +13,8 @@ final class GitUIState {
     var order: [String] = []
     weak var popover: NSPopover?
     weak var panel: NSPanel?
+    /// The open New Project panel's model (tests).
+    weak var newProject: NewProjectModel?
     /// The one watch on a commit form opening (replaced each time the Git Actions popover opens).
     let commitWatch = CommitFormWatch()
     static let limit = 16
@@ -328,29 +330,20 @@ extension MainWindowController {
     }
 
     func presentNewProject() {
-        let alert = NSAlert()
-        alert.messageText = "New Project"
-        alert.informativeText = "A folder in ~/BelloCode/Projects with git, a README and a first commit."
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-        field.placeholderString = "Project name"
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Create")
-        alert.addButton(withTitle: "Cancel")
-        alert.window.initialFirstResponder = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
-        let parent = (NSHomeDirectory() as NSString).appendingPathComponent("BelloCode/Projects")
         let engine = workspace.engine
-        Task {
+        let model = NewProjectModel(parent: NewProjectModel.defaultParent(codeRoots: engine.codeRoots.directories)) { name, parent in
             do {
                 try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
-                let directory = try await engine.gitProjects.createProject(named: name, in: parent)
-                workspace.newThread(in: directory)
-            } catch {
-                workspace.undo.showNotice((error as? GitError)?.userMessage ?? "The project could not be created.")
+                return try await engine.gitProjects.createProject(named: name, in: parent)
+            } catch let error as GitError {
+                throw NewProjectError(message: error.userMessage)
             }
         }
+        gitUI.newProject = model
+        showGitPanel(NewProjectView(model: model, close: { [weak self] directory in
+            self?.closeGitPanel()
+            if let directory { self?.workspace.newThread(in: directory) }
+        }), title: "New Project")
     }
 
     // MARK: Handoff and rewind
@@ -509,4 +502,10 @@ extension MainWindowController {
     @objc func toggleAutoPull(_ sender: Any?) { perform(.toggleAutoPull) }
     @objc func toggleCleanupOnSettle(_ sender: Any?) { perform(.toggleCleanupOnSettle) }
     @objc func toggleCleanupOnArchive(_ sender: Any?) { perform(.toggleCleanupOnArchive) }
+}
+
+/// A git failure creating a project, worded for the New Project panel.
+struct NewProjectError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
 }
