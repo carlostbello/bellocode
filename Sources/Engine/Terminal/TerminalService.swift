@@ -116,11 +116,15 @@ public final class ThreadTerminals {
     /// The latest save; each save runs after the one before it (see `save()`).
     @ObservationIgnored private var lastSave: Task<Void, Never>?
     @ObservationIgnored private var loadWaiters: [CheckedContinuation<Void, Never>] = []
-    /// Counts exits and ends known here first (a record's stream reported it, or it was closed while idle);
-    /// `endedLocally[id]` is the count at a record's latest one. A server list requested before that is older than the
-    /// record's state (see `refresh()`).
-    @ObservationIgnored private var localEndClock: UInt64 = 0
-    @ObservationIgnored private var endedLocally: [String: UInt64] = [:]
+    /// Counts changes to a PTY's existence or run state known here first: created, restarted, closed, exited or
+    /// ended. `changedLocally[id]` is the count at that ID's latest one, closed IDs included (tombstones). A server list
+    /// requested before it is older than our knowledge of that ID and is ignored for it (see `refresh()`, A10).
+    @ObservationIgnored private var localClock: UInt64 = 0
+    @ObservationIgnored private var changedLocally: [String: UInt64] = [:]
+    /// IDs whose server DELETE is in flight: a list may still have them, and must not adopt or revive them.
+    @ObservationIgnored private var closing: Set<String> = []
+    /// The `localClock` value each refresh in flight was requested at (a multiset): bounds `changedLocally`.
+    @ObservationIgnored private var refreshesInFlight: [UInt64] = []
 
     init(sessionID: SessionID, service: TerminalService) {
         self.sessionID = sessionID
@@ -156,7 +160,9 @@ public final class ThreadTerminals {
     /// leaves everything as it is and sets `isStale`.
     public func refresh() async {
         await waitUntilLoaded()
-        let requested = localEndClock
+        let requested = localClock
+        refreshesInFlight.append(requested)
+        defer { finishRefresh(requested) }
         let infos: [PTYInfo]
         do {
             infos = try await client().terminals(sessionID: sessionID.rawValue)
@@ -165,12 +171,15 @@ public final class ThreadTerminals {
             return
         }
         isStale = false
+        // The list is older than what happened here to an ID changed after it was requested, or being closed.
+        func isNewerHere(_ id: String) -> Bool {
+            closing.contains(id) || (changedLocally[id].map { $0 > requested } ?? false)
+        }
         let byID = Dictionary(infos.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
         var changed = false
         for index in set.records.indices {
             let record = set.records[index]
-            // It exited or ended here after the list was requested: the list is older; keep the record as it is.
-            if let ended = endedLocally[record.id], ended > requested { continue }
+            if isNewerHere(record.id) { continue }
             if let info = byID[record.id] {
                 var updated = record
                 updated.title = info.title
@@ -187,7 +196,7 @@ public final class ThreadTerminals {
             }
         }
         let known = Set(set.records.map(\.id))
-        for info in infos where !known.contains(info.id) {
+        for info in infos where !known.contains(info.id) && !isNewerHere(info.id) {
             set.records.append(
                 TerminalRecord(
                     id: info.id, sessionID: sessionID, title: info.title, userTitle: info.userTitle, startDirectory: info.cwd,
@@ -197,6 +206,16 @@ public final class ThreadTerminals {
         if set.selectedDrawer == nil { set.selectedDrawer = set.records(in: .drawer).first?.id }
         if set.selectedPanel == nil { set.selectedPanel = set.records(in: .panel).first?.id }
         if changed { markDirty() }
+    }
+
+    /// Drops the stamps no refresh in flight can still be older than (a later refresh is requested after all of them).
+    private func finishRefresh(_ requested: UInt64) {
+        if let index = refreshesInFlight.firstIndex(of: requested) { refreshesInFlight.remove(at: index) }
+        guard let oldest = refreshesInFlight.min() else {
+            changedLocally.removeAll()
+            return
+        }
+        changedLocally = changedLocally.filter { $0.value > oldest }
     }
 
     // MARK: Queries
@@ -231,6 +250,12 @@ public final class ThreadTerminals {
             var record = TerminalRecord(
                 id: info.id, sessionID: sessionID, title: info.title, startDirectory: directory, placement: placement)
             if !extraArgs.isEmpty { record.launchArgs = extraArgs }
+            noteLocalChange(info.id)
+            // A refresh may have adopted this PTY from the server's list before our answer arrived: one record per ID.
+            if let adopted = set.records.firstIndex(where: { $0.id == info.id }) {
+                let previous = set.records.remove(at: adopted)
+                reselect(after: previous, at: adopted)
+            }
             set.records.append(record)
             select(record.id, in: placement)
             set.trim()
@@ -248,13 +273,21 @@ public final class ThreadTerminals {
     @discardableResult
     public func restart(_ id: String, size: PTYSize? = nil) async -> TerminalRecord? {
         guard let old = set.record(id) else { return nil }
-        if old.state.isRunning { try? await client().deleteTerminal(id) }
+        if old.state.isRunning {
+            closing.insert(id)
+            try? await client().deleteTerminal(id)
+            closing.remove(id)
+        }
+        noteLocalChange(id)
                 do {
             let info = try await client().createTerminal(
                 sessionID: sessionID.rawValue,
                 PTYCreateRequest(
                     command: launch.command, args: launch.args + (old.launchArgs ?? []), cwd: old.startDirectory, title: old.title,
                     env: launch.environment, size: size?.clamped))
+            noteLocalChange(info.id)
+            // A refresh may have adopted the new PTY already: one record per ID.
+            set.records.removeAll { $0.id == info.id }
             guard let index = set.records.firstIndex(where: { $0.id == id }) else { return nil }
             var record = TerminalRecord(
                 id: info.id, sessionID: sessionID, title: info.title, userTitle: old.userTitle,
@@ -281,10 +314,15 @@ public final class ThreadTerminals {
     public func close(_ id: String) async {
         guard let index = set.records.firstIndex(where: { $0.id == id }) else { return }
         let record = set.records.remove(at: index)
-        endedLocally[id] = nil
+        noteLocalChange(id)  // a tombstone: an older list must not adopt it again
         reselect(after: record, at: index)
         markDirty()
         guard record.state.isRunning else { return }
+        closing.insert(id)
+        defer {
+            closing.remove(id)
+            noteLocalChange(id)
+        }
         do {
             try await client().deleteTerminal(id)
         } catch let error as OpenCodeError where error.status == 404 {
@@ -390,8 +428,11 @@ public final class ThreadTerminals {
         for id in idle {
             guard let index = set.records.firstIndex(where: { $0.id == id }) else { continue }
             set.records[index].state = .ended(reason: "Closed while idle")
-            noteLocalEnd(id)
+            noteLocalChange(id)
+            closing.insert(id)
             try? await client().deleteTerminal(id)
+            closing.remove(id)
+            noteLocalChange(id)
         }
         if !idle.isEmpty { markDirty() }
         return idle
@@ -410,7 +451,7 @@ public final class ThreadTerminals {
         guard let index = set.records.firstIndex(where: { $0.id == id }) else { return }
         set.records[index].state = .exited(code: code)
         set.records[index].foregroundProcess = nil
-        noteLocalEnd(id)
+        noteLocalChange(id)
         markDirty()
         Task { await save() }
     }
@@ -418,13 +459,13 @@ public final class ThreadTerminals {
     func streamEnded(_ id: String, reason: String) {
         guard let index = set.records.firstIndex(where: { $0.id == id }), set.records[index].state.isRunning else { return }
         set.records[index].state = .ended(reason: reason)
-        noteLocalEnd(id)
+        noteLocalChange(id)
         markDirty()
     }
 
-    private func noteLocalEnd(_ id: String) {
-        localEndClock += 1
-        endedLocally[id] = localEndClock
+    private func noteLocalChange(_ id: String) {
+        localClock += 1
+        changedLocally[id] = localClock
     }
 
     func streamTitleChanged(_ id: String, title: String) {

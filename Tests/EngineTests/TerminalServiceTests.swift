@@ -173,6 +173,78 @@ struct TerminalServiceTests {
         await fixture.stop()
     }
 
+    /// A10: a list requested before Create succeeded (so without the new PTY) and answered after must not mark the new,
+    /// live terminal ended; closing it then still deletes the PTY on the server.
+    @Test func aListRequestedBeforeACreateDoesNotEndTheNewTerminal() async throws {
+        let fixture = try await Fixture.start()
+        let server = fixture.harness.server
+        let terminals = fixture.service.terminals(for: fixture.sessionID)
+        await terminals.waitUntilLoaded()
+        await terminals.refresh()
+        let list = "/api/experimental/session/\(fixture.sessionID.rawValue)/terminal"
+        await server.injectHTTPFault(HTTPFault(method: "GET", pathPrefix: list, action: .holdResponse(gate: "list"), count: 1))
+        let refreshing = Task { await terminals.refresh() }
+        let held = await waitUntilAsync(timeout: .seconds(20)) { await server.heldResponseCount(gate: "list") == 1 }
+        try #require(held, "the (empty) list is read and its answer held")
+
+        let record = try #require(await terminals.create(directory: "/tmp/mock-project"))
+        await server.releaseResponses(gate: "list")
+        await refreshing.value
+        #expect(terminals.record(record.id)?.state == .running, "the older list does not end the new terminal")
+
+        await terminals.close(record.id)
+        #expect(await !server.ptyIDs().contains(record.id), "closing it deletes the live PTY")
+        await fixture.stop()
+    }
+
+    /// A10, the converse order: a refresh adopts the new PTY from the server before Create's answer arrives. There is
+    /// still one record for that ID, placed where Create asked.
+    @Test func aCreateAnsweredAfterARefreshAdoptedItKeepsOneRecord() async throws {
+        let fixture = try await Fixture.start()
+        let server = fixture.harness.server
+        let terminals = fixture.service.terminals(for: fixture.sessionID)
+        await terminals.waitUntilLoaded()
+        await terminals.refresh()
+        let create = "/api/experimental/session/\(fixture.sessionID.rawValue)/terminal"
+        await server.injectHTTPFault(HTTPFault(method: "POST", pathPrefix: create, action: .holdResponse(gate: "create"), count: 1))
+        let creating = Task { await terminals.create(directory: "/tmp/mock-project", placement: .panel) }
+        let held = await waitUntilAsync(timeout: .seconds(20)) { await server.heldResponseCount(gate: "create") == 1 }
+        try #require(held, "the PTY exists on the server; Create's answer is held")
+        let id = try #require(await server.ptyIDs().last)
+
+        await terminals.refresh()
+        #expect(terminals.record(id) != nil, "adopted from the list")
+        await server.releaseResponses(gate: "create")
+        let record = try #require(await creating.value)
+        #expect(record.id == id)
+        #expect(terminals.set.records.filter { $0.id == id }.count == 1, "one record per server ID")
+        #expect(terminals.record(id)?.placement == .panel)
+        #expect(terminals.selected(in: .panel) == id)
+        #expect(terminals.records(in: .drawer).isEmpty)
+        await fixture.stop()
+    }
+
+    /// A10: a terminal being closed is not adopted again from a list that still has it.
+    @Test func aTerminalBeingClosedIsNotAdoptedAgain() async throws {
+        let fixture = try await Fixture.start()
+        let server = fixture.harness.server
+        let terminals = fixture.service.terminals(for: fixture.sessionID)
+        await terminals.waitUntilLoaded()
+        let record = try #require(await terminals.create(directory: "/tmp/mock-project"))
+        await server.injectHTTPFault(
+            HTTPFault(method: "DELETE", pathPrefix: "/api/experimental/persistent-pty/\(record.id)", action: .holdRequest(gate: "delete"), count: 1))
+        let closing = Task { await terminals.close(record.id) }
+        let held = await waitUntilAsync(timeout: .seconds(20)) { await server.heldResponseCount(gate: "delete") == 1 }
+        try #require(held, "the DELETE has not reached the server yet")
+        #expect(terminals.record(record.id) == nil)
+        await terminals.refresh()
+        #expect(terminals.record(record.id) == nil, "the server still lists it; it is not adopted again")
+        await server.releaseResponses(gate: "delete")
+        await closing.value
+        #expect(await !server.ptyIDs().contains(record.id))
+        await fixture.stop()
+    }
+
     @Test func streamTypesResizesDetachesAndReplaysOnlyTheGap() async throws {
         let fixture = try await Fixture.start()
         let server = fixture.harness.server
