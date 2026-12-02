@@ -279,6 +279,8 @@ final class RecordingHost: MergeRequestHost {
     /// The next wake is accepted by the "server" but the answer is lost (throws after recording).
     var loseNextAnswer = false
     var failNextWake = false
+    /// When set, wakes are posted into a held thread (FV03, R06).
+    var wakeHold: WakeHold?
 
     func allSessions() async -> [Session] { [] }
     func writeLinks(_ sessionID: SessionID, _ transform: @escaping @Sendable ([LinkedMergeRequest]) -> [LinkedMergeRequest]) async throws -> [LinkedMergeRequest] {
@@ -296,7 +298,7 @@ final class RecordingHost: MergeRequestHost {
             loseNextAnswer = false
             throw ExtrasError("connection lost")
         }
-        return nil
+        return wakeHold
     }
     func pause(_ sessionID: SessionID) -> MergeRequestPause { pauses[sessionID] ?? .none }
     func checkout(of sessionID: SessionID) async -> (remote: String, branch: String)? { ("git@code.corp.test:platform/rocket.git", "feat/checklist") }

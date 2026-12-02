@@ -877,18 +877,19 @@ public final class MergeRequestService {
     }
 
     /// `hold`: the thread was held (stopped), so the wake was posted without starting a run (FV03). It is logged as held,
-    /// not delivered, and does not count as a wake (nothing ran) toward the watch's budget.
+    /// not delivered, and is not counted as a wake (nothing ran); it still counts toward the hourly budget, the bound on
+    /// posts per watch (R06).
     private func finishDelivery(
         _ key: String, generation: Int?, ref: MergeRequestRef, _ pending: PendingWake, terminalState: MergeRequestState?, hold: WakeHold? = nil
     ) async {
         guard var record = watches[key] else { return }
         record.baseline = pending.next
         record.pending = nil
+        record.recentWakes = (record.recentWakes ?? []) + [clock.now()]
         if hold == nil {
             record.wakes += 1
             record.lastWake = clock.now()
             record.lastWakeText = pending.summary
-            record.recentWakes = (record.recentWakes ?? []) + [clock.now()]
         }
         if pending.terminal { stop(&record, key, terminalState ?? pending.next.terminalReported ?? .closed) }
         watches[key] = record
