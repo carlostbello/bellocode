@@ -22,10 +22,11 @@ public final class WorkspaceDraft {
     public let projectDirectory: String
     public let projectID: ProjectID?
     public let repository: GitRepositoryModel
-    public var mode: WorkspacePreferences.Mode = .local { didSet { if mode != oldValue { savePreferences() } } }
+    /// Before the saved defaults load, setting a value (even the placeholder's) is the person's choice and is kept.
+    public var mode: WorkspacePreferences.Mode = .local { didSet { if mode != oldValue || !hydrated { chose(.mode) } } }
     /// The base for a new worktree (nil: the repository's base).
-    public var baseBranch: String? { didSet { if baseBranch != oldValue { savePreferences() } } }
-    public var startFromOrigin = false { didSet { if startFromOrigin != oldValue { savePreferences() } } }
+    public var baseBranch: String? { didSet { if baseBranch != oldValue || !hydrated { chose(.base) } } }
+    public var startFromOrigin = false { didSet { if startFromOrigin != oldValue || !hydrated { chose(.origin) } } }
     /// The new branch's name; empty: generated from the prompt when the thread is created.
     public var branchName = ""
     /// The chosen existing worktree.
@@ -39,7 +40,13 @@ public final class WorkspaceDraft {
     /// Makes a branch name from the prompt (the generated-name hook; a plain slug for now).
     @ObservationIgnored public var branchNameGenerator: @MainActor (String) -> String = { WorktreeService.slug($0) }
     @ObservationIgnored private let git: GitService
-    @ObservationIgnored private var loaded = false
+    /// Reads the project's saved defaults (A15): `prepare` waits for it, so a first send never uses the placeholder
+    /// mode, and a choice the person made meanwhile is kept over the saved one.
+    @ObservationIgnored private var hydration: Task<Void, Never>?
+    @ObservationIgnored private var worktreeLoad: Task<Void, Never>?
+    @ObservationIgnored private var hydrated = false
+    private enum Choice { case mode, base, origin }
+    @ObservationIgnored private var chosenBeforeHydration: Set<Choice> = []
 
     public init(git: GitService, projectDirectory: String, projectID: ProjectID?) {
         self.git = git
@@ -48,20 +55,40 @@ public final class WorkspaceDraft {
         repository = git.repository(for: projectDirectory)
     }
 
+    isolated deinit {
+        hydration?.cancel()
+        worktreeLoad?.cancel()
+    }
+
     /// Loads the project's saved defaults and its worktrees (once).
     public func load() {
-        guard !loaded else { return }
-        loaded = true
-        Task {
-            let saved = await git.preferences(projectDirectory: projectDirectory)
-            preferences = saved
-            isRestoring = true
-            mode = saved.mode == .existingWorktree ? .local : saved.mode
-            baseBranch = saved.baseBranch
-            startFromOrigin = saved.startFromOrigin
-            isRestoring = false
-            await reloadWorktrees()
+        guard hydration == nil else { return }
+        let git = git
+        let directory = projectDirectory
+        hydration = Task { [weak self] in
+            let saved = await git.preferences(projectDirectory: directory)
+            guard let self, !Task.isCancelled else { return }
+            self.apply(saved)
+            self.worktreeLoad = Task { [weak self] in await self?.reloadWorktrees() }
         }
+    }
+
+    /// The saved defaults, except what the person already chose while they loaded (that choice is then saved).
+    private func apply(_ saved: WorkspacePreferences) {
+        preferences = saved
+        isRestoring = true
+        if !chosenBeforeHydration.contains(.mode) { mode = saved.mode == .existingWorktree ? .local : saved.mode }
+        if !chosenBeforeHydration.contains(.base) { baseBranch = saved.baseBranch }
+        if !chosenBeforeHydration.contains(.origin) { startFromOrigin = saved.startFromOrigin }
+        isRestoring = false
+        hydrated = true
+        if !chosenBeforeHydration.isEmpty { savePreferences() }
+        chosenBeforeHydration = []
+    }
+
+    private func chose(_ choice: Choice) {
+        guard !isRestoring else { return }
+        if hydrated { savePreferences() } else { chosenBeforeHydration.insert(choice) }
     }
 
     @ObservationIgnored private var isRestoring = false
@@ -72,7 +99,7 @@ public final class WorkspaceDraft {
     }
 
     private func savePreferences() {
-        guard loaded, !isRestoring else { return }
+        guard hydrated, !isRestoring else { return }
         var value = preferences
         value.mode = mode
         value.baseBranch = baseBranch
@@ -138,6 +165,10 @@ public final class WorkspaceDraft {
     /// Returns the directory to create the thread in, creating the worktree first for `newWorktree`. `prompt` names
     /// the branch when no name was typed.
     public func prepare(prompt: String) async throws -> (directory: String, created: CreatedWorktree?) {
+        // The mode is the saved default until the person chooses: never decide on the placeholder (A15).
+        load()
+        await hydration?.value
+        try Task.checkCancellation()
         switch mode {
         case .local:
             return (projectDirectory, nil)

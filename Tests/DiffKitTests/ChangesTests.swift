@@ -167,6 +167,32 @@ struct ChangesModelTests {
         #expect(try await draft.prepare(prompt: "").directory == draft.worktrees[0].path)
     }
 
+    /// A15: a send right after the draft opens waits for the project's saved workspace mode (New Worktree here)
+    /// instead of using the Local placeholder; a choice made while the defaults load is kept and saved.
+    @Test func firstSendWaitsForTheSavedWorkspaceMode() async throws {
+        let fixture = try await ChangesFixture.make(files: ["README.md": "hi\n"])
+        defer { Task { await fixture.stop() } }
+        var preferences = WorkspacePreferences()
+        preferences.mode = .newWorktree
+        preferences.worktreeParent = fixture.root.appending(path: "worktrees").path
+        await fixture.git.setPreferences(preferences, projectDirectory: fixture.repo.path)
+
+        let draft = WorkspaceDraft(git: fixture.git, projectDirectory: fixture.repo.path, projectID: nil)
+        draft.load()
+        let prepared = try await draft.prepare(prompt: "Fix the login bug")
+        #expect(prepared.created != nil, "the saved New Worktree mode was used")
+        #expect(prepared.directory != fixture.repo.path, "not the original checkout")
+
+        // The person picks Local before the saved defaults arrive: their choice stands and becomes the saved default.
+        let chosen = WorkspaceDraft(git: fixture.git, projectDirectory: fixture.repo.path, projectID: nil)
+        chosen.load()
+        chosen.mode = .local
+        #expect(try await chosen.prepare(prompt: "anything").directory == fixture.repo.path)
+        #expect(chosen.mode == .local)
+        #expect(chosen.preferences.worktreeParent == preferences.worktreeParent, "the other saved defaults are kept")
+        #expect(await fixture.git.preferences(projectDirectory: fixture.repo.path).mode == .local)
+    }
+
     @Test func fileTreeCompactsFolders() {
         func file(_ path: String) -> ChangedFile { ChangedFile(path: path, status: .modified, additions: 1, deletions: 0, isBinary: false) }
         let tree = FileTree.build([file("Sources/App/Auth/Login.swift"), file("Sources/App/Auth/Token.swift"), file("README.md"), file("Sources/Core/x.swift")])
