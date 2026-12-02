@@ -448,6 +448,39 @@ struct SchedulerDispatchTests {
         runner.open("Report")
     }
 
+    /// R07 (1.0.3 Astra re-verification): the run's history entry cannot be saved. Its claim stays (a launch would find
+    /// it), no later occurrence is claimed or delivered meanwhile, and once history can be written the run is recorded
+    /// and the next occurrence follows: every delivery has its entry.
+    @Test func aRunWhoseHistoryCannotBeSavedKeepsItsClaimUntilItIs() async throws {
+        let clock = ManualWallClock(start)
+        let (service, runner, store) = try make(clock)
+        let task = try await service.create(ScheduledTask(name: "Digest", prompt: "p", rule: .interval(minutes: 5), directory: "/r", created: start))
+        try await store.writer.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER refuse_run_history BEFORE INSERT ON app_schedule_run
+                BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END
+                """)
+        }
+        clock.advance(by: 300)
+        await service.tick()
+        #expect(runner.names == ["Digest"])
+        #expect(try await store.scheduleRuns(task.id).isEmpty)
+        let saved = try await store.schedules().first { $0.id == task.id }
+        let claim = try #require(saved?.pendingDispatch, "the claim is kept while its run is not recorded")
+        #expect(service.lastError != nil, "the storage problem is shown")
+        clock.advance(by: 300)
+        await service.tick()
+        #expect(runner.names.count == 1, "no later occurrence is delivered before the first is recorded")
+        try await store.writer.write { db in try db.execute(sql: "DROP TRIGGER refuse_run_history") }
+        clock.advance(by: service.deferralRetry)
+        await service.tick()
+        let history = try await store.scheduleRuns(task.id)
+        #expect(runner.names.count == 2, "the due occurrence follows once the first is recorded")
+        #expect(history.count == runner.names.count, "every delivery has its history entry")
+        #expect(history.contains { $0.id == claim.runID })
+        #expect(try await store.schedules().first { $0.id == task.id }?.pendingDispatch == nil)
+    }
+
     /// The run was recorded but the task's own save was lost before a crash: the launch does not record it again.
     @Test func aRunRecordedBeforeACrashIsNotRecordedTwice() async throws {
         let clock = ManualWallClock(start)

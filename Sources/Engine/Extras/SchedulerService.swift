@@ -59,6 +59,9 @@ public final class SchedulerService {
     /// sends there instead of creating another, provided the thread was made with what the task asks for now (V05).
     /// One entry per task at most.
     @ObservationIgnored private var deferredThreads: [String: (due: Date, launch: ThreadLaunch, thread: SessionID)] = [:]
+    /// A timed run whose history entry could not be saved (R07), by task: its claim stays until the entry is saved, and
+    /// the task claims no later occurrence until then. One entry per task at most.
+    @ObservationIgnored private var unrecorded: [String: ScheduleRun] = [:]
 
     @ObservationIgnored public let clock: any WallClock
     @ObservationIgnored private let store: ProjectionStore
@@ -204,7 +207,9 @@ public final class SchedulerService {
         let due = tasks.filter { $0.isActive && !running.contains($0.id) }.compactMap { task in
             task.nextRun.map { max($0, deferredUntil[task.id] ?? .distantPast) }
         }.min()
-        return min(due ?? .distantFuture, clock.now().addingTimeInterval(3_600))
+        // A run whose history could not be saved is tried again after its back-off (R07), even when nothing else is due.
+        let retry = unrecorded.keys.compactMap { deferredUntil[$0] }.min()
+        return min(due ?? .distantFuture, retry ?? .distantFuture, clock.now().addingTimeInterval(3_600))
     }
 
     /// Runs whatever is due now (the timer, a wake from sleep, arming, launch). Single-flight: a call while a pass is in
@@ -240,9 +245,15 @@ public final class SchedulerService {
         let now = clock.now()
         for id in tasks.map(\.id) {
             guard isDispatchArmed, !Task.isCancelled else { return }
-            guard let task = task(id), !running.contains(id) else { continue }
+            guard !running.contains(id) else { continue }
             if let until = deferredUntil[id], until > now { continue }
-            guard let decision = ScheduleCalendar.decide(task, now: now), let due = task.nextRun else { continue }
+            // An earlier run whose history could not be saved is recorded first; until it is, its claim stands and no
+            // later occurrence is claimed (R07).
+            if let run = unrecorded[id] {
+                await finish(id, run: run)
+                guard unrecorded[id] == nil else { continue }
+            }
+            guard let task = task(id), let decision = ScheduleCalendar.decide(task, now: now), let due = task.nextRun else { continue }
             switch decision {
             case .run(let trigger, let missed):
                 await execute(id, trigger: trigger, due: due, missed: missed)
@@ -367,6 +378,7 @@ public final class SchedulerService {
             deferred.remove(id)
             deferredUntil[id] = nil
             deferredThreads[id] = nil
+            unrecorded[id] = nil
             return task
         }
         reschedule()
@@ -706,13 +718,27 @@ public final class SchedulerService {
     }
 
     /// Records a run on the task (a thread that no longer exists disables the task, so it does not fail forever). The
-    /// schedule itself was already moved on by `claim`.
+    /// schedule itself was already moved on by `claim`. The claim of a timed run is cleared only once its history entry
+    /// is saved (R07): otherwise the run is kept and recorded again on a later pass, and until then the task claims no
+    /// further occurrence, so a run is never delivered without its record (and a launch still finds the claim).
     private func finish(_ id: String, run: ScheduleRun) async {
         await mutating {
-            try? await store.recordScheduleRun(run)
+            let settlesClaim = self.task(id)?.pendingDispatch?.runID == run.id
+            do {
+                try await store.recordScheduleRun(run)
+                unrecorded[id] = nil
+            } catch {
+                lastError = "Scheduled runs are not being recorded: \(error.localizedDescription)"
+                if settlesClaim {
+                    log.error("scheduled run \(id, privacy: .public) not recorded; its claim is kept")
+                    unrecorded[id] = run
+                    deferredUntil[id] = clock.now().addingTimeInterval(deferralRetry)
+                    return
+                }
+            }
             guard var task = self.task(id) else { return }
             task.lastRun = run
-            if task.pendingDispatch?.runID == run.id { task.pendingDispatch = nil }
+            if settlesClaim { task.pendingDispatch = nil }
             if case .failed(let reason) = run.outcome, reason == "its thread no longer exists" { task.enabled = false }
             try? await persist(task)
         }
