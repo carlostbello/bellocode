@@ -119,6 +119,7 @@ struct SchedulerDispatchTests {
         try await waitUntil("the timer sleeps", timeout: .seconds(30)) { clock.sleeperCount > 0 }
         clock.advance(by: 300)
         try await waitUntil("all three run", timeout: .seconds(30)) { runner.names.count == 3 }
+        try await waitUntil("all three are recorded", timeout: .seconds(30)) { service.tasks.allSatisfy { $0.lastRun != nil } }
         #expect(Set(runner.names) == ["Alpha", "Beta", "Gamma"])
         #expect(runner.cancelledCalls == 0)
         #expect(service.deferred.isEmpty)
