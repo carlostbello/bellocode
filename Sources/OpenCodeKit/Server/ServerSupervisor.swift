@@ -88,6 +88,9 @@ public actor ServerSupervisor {
     /// Hands the current server's password to `bellocode-opencode` (A03); one per launch.
     private var passwordBroker: CLIPasswordBroker?
     private var nextObserverID: UInt64 = 0
+    /// Children told to exit whose exit was not observed yet, each holding its data lease until then (A07).
+    private var reapers: [UInt64: (child: any ServerProcess, task: Task<Void, Never>)] = [:]
+    private var nextReaperID: UInt64 = 0
 
     public init(
         configuration: ServerConfiguration,
@@ -119,7 +122,7 @@ public actor ServerSupervisor {
             await stopTask.value
             return
         }
-        guard runTask != nil || current != nil else {
+        guard runTask != nil || current != nil || !reapers.isEmpty else {
             publish(.stopped)
             return
         }
@@ -269,10 +272,12 @@ public actor ServerSupervisor {
         currentLog = log
         defer { current = nil }
 
+        // Every way out of here before the child's exit was observed hands the child, and the data lease with it, to
+        // a reaper (A07): a signal is not an exit, and a second server must not get the data while this one runs.
         if stopping || Task.isCancelled {
             Instrumentation.server.endInterval("start", signpost)
-            child.closeStdin()
-            child.signal(SIGKILL)
+            // `performStop` ran before this child existed, so nothing else will stop it.
+            reap(child, kill: true)
             throw CancellationError()
         }
 
@@ -285,11 +290,14 @@ public actor ServerSupervisor {
         } catch {
             Instrumentation.server.endInterval("start", signpost)
             // Never verified, or hung: it is our own child, so kill it outright.
-            child.closeStdin()
-            child.signal(SIGKILL)
+            reap(child, kill: true)
             throw error
         }
-        if stopping || Task.isCancelled { throw CancellationError() }
+        if stopping || Task.isCancelled {
+            // `performStop` saw this child (it was current while verifying) and is shutting it down gracefully.
+            reap(child, kill: !stopping)
+            throw CancellationError()
+        }
 
         generation += 1
         let endpoint = ServerEndpoint(connection: connection, info: info, generation: generation)
@@ -305,11 +313,43 @@ public actor ServerSupervisor {
             exit = try await child.waitForExit()
         } catch {
             withdrawCLIConnection(pid: child.pid)
+            // Cancelled while it runs: `performStop` has already escalated to SIGKILL; wait for the exit itself.
+            reap(child, kill: true)
             throw error
         }
         withdrawCLIConnection(pid: child.pid)
         return ("server \(exit)", readyAt)
     }
+
+    /// Keeps `child` and the data lease until the child's exit is observed (A07, rule 13). With `kill`, the stdin lease
+    /// is closed and SIGKILL sent first (only to our own unexited child); otherwise someone else is stopping it.
+    /// The lease is released by the reaper, never before the exit; a later launch meanwhile waits as `.dataInUse`.
+    private func reap(_ child: any ServerProcess, kill: Bool) {
+        let lease = dataLock
+        dataLock = nil
+        if kill {
+            child.closeStdin()
+            child.signal(SIGKILL)
+        }
+        guard child.exitStatus == nil else {
+            lease?.release()
+            return
+        }
+        nextReaperID += 1
+        let id = nextReaperID
+        // Owned by the supervisor and never cancelled: cancelling it would release the lease before the exit.
+        let task = Task {
+            _ = try? await child.waitForExit()
+            lease?.release()
+            self.reaperFinished(id)
+        }
+        reapers[id] = (child, task)
+    }
+
+    private func reaperFinished(_ id: UInt64) { reapers[id] = nil }
+
+    /// For tests and diagnostics: children signalled whose exit has not been observed yet.
+    var pendingReaps: Int { reapers.count }
 
     /// Reads the ready line and checks identity, racing the start timeout and the child's exit.
     private nonisolated func verify(
@@ -366,8 +406,23 @@ public actor ServerSupervisor {
         runTask?.cancel()
         await runTask?.value
         runTask = nil
+        await awaitReapers()
         stopping = false
         publish(.stopped)
+    }
+
+    /// Waits, for at most one grace period, until every signalled child's exit was observed. A child still not gone
+    /// keeps the data lease (its reaper releases it on exit), so a later start waits for it instead of sharing the data.
+    private func awaitReapers() async {
+        let pending = reapers.values.map(\.child)
+        guard !pending.isEmpty else { return }
+        // Waits on the exits themselves (cancellable), not on the reapers, so the time limit can end the wait.
+        let observed = try? await withTimeout(configuration.stopGracePeriod, on: time, operation: "server reap") {
+            for child in pending { _ = try await child.waitForExit() }
+        }
+        if observed == nil {
+            Instrumentation.serverLog.error("opencode exit not observed yet; its data stays locked until it exits")
+        }
     }
 
     /// Closes the stdin lease, then escalates to SIGTERM and SIGKILL, each after the grace period.
