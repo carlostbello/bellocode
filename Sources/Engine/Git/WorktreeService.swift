@@ -350,7 +350,9 @@ public struct WorktreeService: Sendable {
             if !contents.isEmpty {
                 guard force else { throw WorktreeError.filesAtRisk(contents) }
                 let index = try await indexPath(of: entry.path)
-                held = try holdContents(of: entry.path, index: FileManager.default.fileExists(atPath: index) ? index : nil)
+                let hasIndex = FileManager.default.fileExists(atPath: index)
+                if hasIndex { try await makeIndexSelfContained(entry.path) }
+                held = try holdContents(of: entry.path, index: hasIndex ? index : nil)
             }
         }
         let head = entry.head ?? ""
@@ -400,6 +402,17 @@ public struct WorktreeService: Sendable {
         }
     }
 
+    /// Rewrites the worktree's index as one self-contained file before it is copied (V03). With a split index
+    /// (`core.splitIndex`, `update-index --split-index`) the index names a `sharedindex.<hash>` file in the worktree's
+    /// git folder that `worktree remove` deletes; a copy of the index alone would then be unreadable. The content is
+    /// unchanged, and git splits it again on a later write if so configured. The other index extensions carry no
+    /// outside file: the cache tree, resolve-undo and sparse entries name objects; the untracked cache and the
+    /// file-system monitor token are only hints git re-checks. A failure throws before anything is moved.
+    private func makeIndexSelfContained(_ directory: String) async throws {
+        _ = try await GitRepository(directory: directory, runner: runner).git(
+            ["-c", "core.splitIndex=false", "update-index", "--no-split-index", "--force-write-index"], timeout: .seconds(300))
+    }
+
     /// Where a held folder keeps the worktree's index (beside the files; `putBack` never moves `.git`).
     static let heldIndex = ".git/index"
 
@@ -410,9 +423,11 @@ public struct WorktreeService: Sendable {
         return path.hasPrefix("/") ? path : (directory as NSString).appendingPathComponent(path)
     }
 
-    /// Whether every object the index names (staged blobs) is still in the repository.
+    /// Whether the restored index is readable and every object it names (staged blobs) is still in the repository.
+    /// An unreadable index (for example one saved before V03 that still names a shared index) is false, never an
+    /// error, so the files are put back either way.
     private func indexObjectsPresent(_ worktree: GitRepository) async throws -> Bool {
-        let listing = try await worktree.git(["ls-files", "-z", "--stage"], timeout: .seconds(300))
+        let listing = try await worktree.git(["ls-files", "-z", "--stage"], timeout: .seconds(300), allowFailure: true)
         guard listing.status == 0 else { return false }
         var objects = Set<String>()
         for entry in GitStatusParser.split(listing.stdout) {
@@ -476,8 +491,14 @@ public struct WorktreeService: Sendable {
             indexRestored = try await indexObjectsPresent(worktree)
         }
         // Without a usable saved index, the index matches HEAD (what a normal checkout gives); the files still come
-        // back exactly.
-        if !indexRestored { _ = try await worktree.git(["read-tree", "HEAD"], timeout: .seconds(300)) }
+        // back exactly. An unreadable copied index is removed first, so read-tree does not try to load it.
+        if !indexRestored {
+            if hadSavedIndex {
+                let target = try await indexPath(of: removed.directory)
+                if FileManager.default.fileExists(atPath: target) { try FileManager.default.removeItem(atPath: target) }
+            }
+            _ = try await worktree.git(["read-tree", "HEAD"], timeout: .seconds(300))
+        }
         try putBack(held, into: removed.directory)
         // The moved files keep their bytes but not their change times: refresh the index's stat data.
         _ = try await worktree.git(["update-index", "-q", "--refresh"], timeout: .seconds(300), allowFailure: true)
