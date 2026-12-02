@@ -54,6 +54,9 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
     private let rootStack = NSStackView()
     private let strip = AttachmentStripView()
     private var errorView: ComposerErrorView!
+    /// An error the composer found itself (a refused attachment, a prompt over the length limit). Kept until the
+    /// person edits, attaches or dismisses, so a refresh does not erase it before it is read (NEON-11).
+    private var localError: String?
     private let controlsBar = NSStackView()
     private let sendButton = ComposerSendButton()
     private let stopButton = ComposerSendButton()
@@ -121,7 +124,10 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         strip.onRemove = { [weak self] id in self?.removeAttachment(id: id) }
         strip.isHidden = true
         errorView.isHidden = true
-        errorView.onDismiss = { [weak self] in self?.controller.dismissError() }
+        errorView.onDismiss = { [weak self] in
+            self?.localError = nil
+            self?.controller.dismissError()
+        }
         errorView.onRetry = { [weak self] in self?.controller.retryDraftLoad() }
 
         buildControlsBar()
@@ -499,6 +505,7 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         }
         undo.setActionName(actionName)
         attachments = list
+        localError = nil
         showAttachments()
         let added = list.items.filter { item in !old.items.contains { $0.id == item.id } }
         if !added.isEmpty { announce(added.map(\.accessibilityDescription).joined(separator: ". ") + " added") }
@@ -512,6 +519,7 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
     }
 
     private func showLocalError(_ message: String) {
+        localError = message
         errorView.show(message)
         errorView.isHidden = false
         announce(message)
@@ -689,7 +697,7 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         if let failure = controller.draftLoadError {
             errorView.show(failure, retryable: true)
             errorView.isHidden = false
-        } else if let message = controller.errorMessage {
+        } else if let message = controller.errorMessage ?? localError {
             errorView.show(message)
             errorView.isHidden = false
         } else if !errorView.isHidden, errorView.label.stringValue != "" {
@@ -978,6 +986,7 @@ extension ComposerViewController: NSTextViewDelegate, ComposerTextViewOwner, NST
                 storage.addAttributes(baseAttributes, range: range)
             }
         }
+        localError = nil
         if !errorView.isHidden, controller.errorMessage == nil { errorView.isHidden = true }
         controller.draftDidChange()
         scheduleHeightUpdate()
