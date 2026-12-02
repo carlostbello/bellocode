@@ -63,4 +63,41 @@ import Testing
         #expect(controller.rightPanel.selectedID == panelBefore, "the panel is not forced open")
         #expect(await waitUntil(timeout: .seconds(5)) { scripts.contains("window.bellocodeFocus()") }, "the detached viewer took over")
     }
+
+    /// NEON-13: closing the main window closes its detached Shared Chrome window, stops the preview-proxy loop and
+    /// drops every viewer's observers; nothing of the window's Chrome outlives it.
+    @Test func closingTheMainWindowClosesItsSharedChrome() async throws {
+        let shell = try await IntegratedShellTests.Shell.start()
+        defer { Task { await shell.stop() } }
+        let controller = shell.controller
+        let surfaces = try #require(controller.sharedChrome)
+        #expect(surfaces.isFollowingPreviewProxy)
+        surfaces.openWindow()
+        let detached = try #require(surfaces.windowPane, "the detached window is open")
+        let detachedWindow = try #require(detached.view.window)
+        #expect(await waitUntil(timeout: .seconds(5)) { detached.isObserving }, "the open viewer observes its window")
+
+        controller.window?.close()
+        #expect(!detachedWindow.isVisible, "the detached window closed with the main window")
+        #expect(surfaces.windowPane == nil)
+        #expect(!surfaces.isFollowingPreviewProxy, "the preview-proxy loop stopped")
+        #expect(!detached.isObserving)
+        #expect(surfaces.pane?.isObserving != true)
+    }
+
+    /// NEON-13: a viewer whose view appears twice keeps one observer, and teardown leaves none.
+    @Test func aViewerTearsDownItsObservers() throws {
+        let service = try Self.service()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        let pane = SharedChromePaneController(service: service, detached: true)
+        window.contentViewController = pane
+        pane.viewDidAppear()
+        pane.viewDidAppear()
+        #expect(pane.isObserving)
+        pane.teardown()
+        #expect(!pane.isObserving)
+        pane.teardown()
+        window.close()
+    }
 }

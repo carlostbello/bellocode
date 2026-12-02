@@ -50,6 +50,22 @@ final class SharedChromeSurfaces {
         (window?.contentViewController as? SharedChromePaneController)?.display(context)
     }
 
+    /// The main window that owns these surfaces is closing (NEON-13): the preview-proxy loop stops, the detached window
+    /// closes with it, and every viewer disconnects and drops its observers. Idempotent.
+    func close() {
+        proxyLoop?.cancel()
+        proxyLoop = nil
+        if let window {
+            window.close()
+            (window.contentViewController as? SharedChromePaneController)?.teardown()
+        }
+        window = nil
+        pane?.teardown()
+    }
+
+    /// Whether the preview-proxy loop runs (tests).
+    var isFollowingPreviewProxy: Bool { proxyLoop != nil }
+
     /// The detached window's viewer while that window is open.
     var windowPane: SharedChromePaneController? {
         guard let window, window.window?.isVisible == true else { return nil }
@@ -190,6 +206,9 @@ final class SharedChromePaneController: NSViewController, WKScriptMessageHandler
 
     override func viewDidAppear() {
         super.viewDidAppear()
+        // At most one of each, however often the view appears.
+        if let occlusion { NotificationCenter.default.removeObserver(occlusion) }
+        loop?.cancel()
         occlusion = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: view.window, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateVisibility() }
         }
@@ -199,12 +218,27 @@ final class SharedChromePaneController: NSViewController, WKScriptMessageHandler
 
     override func viewDidDisappear() {
         super.viewDidDisappear()
+        teardown()
+    }
+
+    /// Drops the occlusion observer and the follow loop and disconnects the viewer (NEON-13). Runs when the view
+    /// disappears, when the owning window closes and at deinit, whichever comes first; idempotent.
+    func teardown() {
         if let occlusion { NotificationCenter.default.removeObserver(occlusion) }
         occlusion = nil
         loop?.cancel()
         loop = nil
-        setVisible(false)
+        guard visible else { return }
+        visible = false
+        disconnect()
+        let service = service
+        Task { await service.viewerDisappeared() }
     }
+
+    isolated deinit { teardown() }
+
+    /// Whether this viewer still observes its window or the service (tests).
+    var isObserving: Bool { occlusion != nil || loop != nil }
 
     private func updateVisibility() {
         let shown = view.window?.occlusionState.contains(.visible) ?? false
