@@ -361,6 +361,11 @@ struct HelperOwnershipParityTests {
             #expect(WorkspacePreferences.isOwnWorktree(checkout, projectDirectory: projectA))
             #expect(!WorkspacePreferences.isOwnWorktree(checkout, projectDirectory: projectB))
             #expect(WorkspacePreferences.ownWorktrees(in: earlier, projectDirectory: projectA) == [checkout])
+            // Through a symlinked spelling of the folder too: a relative link's `..` is physical, as Git takes it.
+            let alias = base + "/alias"
+            try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: earlier)
+            #expect(WorkspacePreferences.isOwnWorktree(alias + "/feature", projectDirectory: projectA))
+            try FileManager.default.removeItem(atPath: alias)
             service.projectsChanged([projectA, projectB].map { ProjectItem(entry: ProjectEntry(directory: $0, sortOrder: 0, added: .now), project: nil) })
             await service.update(projectA, settings: Self.settings(.projectContainer))
             await service.update(projectB, settings: Self.settings(.projectContainer))
