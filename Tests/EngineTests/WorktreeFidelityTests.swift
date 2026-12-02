@@ -76,6 +76,58 @@ struct WorktreeFidelityTests {
         #expect(!FileManager.default.fileExists(atPath: try #require(removed.heldContents)), "the holding folder is consumed")
     }
 
+    /// W11: while the worktree is held, nothing in the repository refers to the staged-only versions, so `git gc
+    /// --prune=now` deletes them. The hold keeps them in its own pack: Undo puts them back, the index is intact, and the
+    /// pack goes with the held folder (nothing is left in the repository's object store beyond the restored objects).
+    @Test func undoKeepsStagedVersionsThatGitPrunedWhileHeld() async throws {
+        let repo = try await TempRepo.make(files: ["a.txt": "base\n", "b.txt": "b\n"])
+        defer { repo.remove() }
+        let service = WorktreeService.holding(in: repo)
+        let created = try await service.create(
+            WorktreeCreation(projectDirectory: repo.path, branch: "gc", base: "main", parentDirectory: repo.base.appending(path: "wt").path, copyOnWrite: false))
+        let directory = created.directory
+        try Data("staged-only a\n".utf8).write(to: URL(filePath: directory + "/a.txt"))
+        try Data("staged-only new\n".utf8).write(to: URL(filePath: directory + "/new.txt"))
+        try await repo.git("add", "a.txt", "new.txt", in: directory)
+        try Data("working a\n".utf8).write(to: URL(filePath: directory + "/a.txt"))
+        try Data("working new\n".utf8).write(to: URL(filePath: directory + "/new.txt"))
+        let stagedA = try await repo.git("rev-parse", ":a.txt", in: directory).trimmingCharacters(in: .whitespacesAndNewlines)
+        let stagedNew = try await repo.git("rev-parse", ":new.txt", in: directory).trimmingCharacters(in: .whitespacesAndNewlines)
+        let before = try await repo.git("status", "--porcelain", in: directory)
+
+        let removed = try await service.remove(directory: directory, projectDirectory: repo.path, deleteBranch: true, force: true)
+        let held = try #require(removed.heldContents)
+        let pack = (try? FileManager.default.contentsOfDirectory(atPath: held + "/" + WorktreeService.heldObjects)) ?? []
+        #expect(pack.filter { $0.hasSuffix(".pack") }.count == 1 && pack.filter { $0.hasSuffix(".idx") }.count == 1, "\(pack)")
+        try await repo.git("gc", "--prune=now", "--quiet")
+        for object in [stagedA, stagedNew] {
+            let exists = try await repo.runner.run(["cat-file", "-e", object], in: repo.path, allowFailure: true).status
+            #expect(exists != 0, "git pruned the staged-only object")
+        }
+
+        try await service.restore(removed)
+        #expect(try await repo.git("show", ":a.txt", in: directory) == "staged-only a\n", "the staged version is back in the index")
+        #expect(try await repo.git("show", ":new.txt", in: directory) == "staged-only new\n")
+        #expect(FileManager.default.contents(atPath: directory + "/a.txt") == Data("working a\n".utf8))
+        #expect(try await repo.git("status", "--porcelain", in: directory) == before)
+        #expect(!FileManager.default.fileExists(atPath: held), "the holding folder and its pack are consumed")
+    }
+
+    /// W11: a worktree whose index stages nothing new (only working changes) holds no pack.
+    @Test func aHoldWithNothingStagedKeepsNoPack() async throws {
+        let repo = try await TempRepo.make(files: ["a.txt": "base\n"])
+        defer { repo.remove() }
+        let service = WorktreeService.holding(in: repo)
+        let created = try await service.create(
+            WorktreeCreation(projectDirectory: repo.path, branch: "plain", base: "main", parentDirectory: repo.base.appending(path: "wt").path, copyOnWrite: false))
+        try Data("working\n".utf8).write(to: URL(filePath: created.directory + "/a.txt"))
+        let removed = try await service.remove(directory: created.directory, projectDirectory: repo.path, deleteBranch: false, force: true)
+        let held = try #require(removed.heldContents)
+        #expect(!FileManager.default.fileExists(atPath: held + "/" + WorktreeService.heldObjects))
+        try await service.restore(removed)
+        #expect(FileManager.default.contents(atPath: created.directory + "/a.txt") == Data("working\n".utf8))
+    }
+
     /// V03: a held index that cannot be read (here, one that names a shared index which is gone, as a removal before
     /// this fix saved it) never strands the files: Undo puts them back with an index matching HEAD and says the staged
     /// versions were lost.

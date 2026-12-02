@@ -106,7 +106,10 @@ what the earlier one applied first, so Deny leaves no grant from that card, even
 card's applied answer is recorded under its own ID until the card is removed, and answers apply one at a time: a grant
 is reversed only when no other pinned card's answer still holds it, and a grant already in force (from Settings or a
 card already resolved) is never reversed by a Deny on a card that added nothing. Allow Once from a card still pinned
-stays in force across a relaunch, like Always (V06).
+stays in force across a relaunch, like Always (V06). "Removed" means removed on disk: the record is settled only once
+the card is in neither memory nor SQLite (the removal is write-behind, and a failed write leaves the card for a relaunch
+to restore), so a Deny on a restored card still reverses its answer; at launch, records whose card is gone are settled
+before any Allow Once is reinstalled (1.0.3 W11).
 Access is checked again when a call gets its tab (right before dispatch) and before its result is returned: revoking
 a project cancels its calls already waiting or running, none is sent afterwards, and a running call's result is
 withheld (AV05). Each admitted call carries an authorization that the pooled MCP client checks in the same step that

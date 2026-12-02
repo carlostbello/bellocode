@@ -265,7 +265,9 @@ public final class Engine {
             secretManager.codeRoots = { environments.codeRootsValidation.roots }
         }
         extras.secretManager = secretManager
-        let sharedBrowser = SharedBrowserService(store: store, configuration: configuration.sharedBrowser)
+        let sharedBrowser = SharedBrowserService(
+            store: store, configuration: configuration.sharedBrowser,
+            defaults: configuration.sharedBrowserDefaultsSuite.flatMap(UserDefaults.init(suiteName:)) ?? .standard)
         sharedBrowser.environments = environments
         sharedBrowser.secrets = secretManager
         if configuration.sharedBrowser != nil {
