@@ -1,5 +1,6 @@
 import BelloCore
 import Foundation
+import Synchronization
 import Testing
 
 @testable import Engine
@@ -14,6 +15,7 @@ struct CloneLedgerOwnershipTests {
     final class SilentServer: Sendable {
         let fd: Int32
         let port: UInt16
+        private let closed = Mutex(false)
 
         init() throws {
             let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -35,7 +37,14 @@ struct CloneLedgerOwnershipTests {
         }
 
         var url: String { "https://127.0.0.1:\(port)/group/project.git" }
-        func close() { Darwin.close(fd) }
+        /// Closes once: a second close could hit a descriptor reused by something else in this process.
+        func close() {
+            let already = closed.withLock { value -> Bool in
+                defer { value = true }
+                return value
+            }
+            if !already { Darwin.close(fd) }
+        }
     }
 
     /// The projects a service listed.
