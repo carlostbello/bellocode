@@ -48,8 +48,10 @@ public final class BrowserWorkspace {
 
     /// Opens the browser panel for a set (a link was opened, the agent opened a tab in the displayed thread).
     public var onRequestShow: ((BrowserTabSet) -> Void)?
-    /// The person picked an element and wrote a note: insert it into the thread's composer.
-    public var onPick: ((BrowserPick, BrowserTabSet) -> Void)?
+    /// The person picked an element and wrote a note: insert it into the thread's composer. Returns whether the composer
+    /// took it; when it did not (draft still loading, attachment limit, another thread shown), the pick and its note stay
+    /// pending so nothing the person wrote is lost (NEON-04).
+    public var onPick: ((BrowserPick, BrowserTabSet) -> Bool)?
     /// Anything the pane shows changed for a set (offers, inspector, history).
     var onWorkspaceChange: (() -> Void)?
 
@@ -303,13 +305,19 @@ public final class BrowserWorkspace {
     /// A pick waiting for the person's note (the pane shows the annotation bar).
     public private(set) var pendingPick: (pick: BrowserPick, setKey: String)?
 
-    /// Sends the pending pick with a note to the composer (through `onPick`).
-    public func commitPick(note: String) {
-        guard var pending = pendingPick, let set = sets[pending.setKey] else { return }
-        pendingPick = nil
+    /// Sends the pending pick with a note to the composer (through `onPick`). It stays pending, note included, until
+    /// the composer accepts it.
+    @discardableResult
+    public func commitPick(note: String) -> Bool {
+        guard var pending = pendingPick, let set = sets[pending.setKey] else { return false }
         pending.pick.note = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        onPick?(pending.pick, set)
+        guard onPick?(pending.pick, set) == true else {
+            pendingPick = pending
+            return false
+        }
+        pendingPick = nil
         onWorkspaceChange?()
+        return true
     }
 
     public func discardPick() {

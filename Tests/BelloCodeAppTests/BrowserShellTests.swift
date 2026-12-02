@@ -6,6 +6,8 @@ import Foundation
 import Testing
 
 @testable import BelloCodeApp
+@testable import BrowserKit
+import ComposerKit
 
 /// The browser seam in the real main window against MockOpenCode's simulated browser plugin.
 @MainActor @Suite(.serialized, .timeLimit(.minutes(3))) struct BrowserShellTests {
@@ -77,6 +79,58 @@ import Testing
         browser.perform(.closeTab)
         #expect(set.tabs.count == 1)
         #expect(browser.canPerform(.reopenClosedTab))
+    }
+
+    /// NEON-04: a picked element and its note stay in the browser until the thread's own composer accepts them, and
+    /// leaving a thread stops its picking (a picking tab is exempt from the live budget).
+    @Test func pickedElementWaitsForItsComposerAndLeavingAThreadStopsPicking() async throws {
+        let shell = try await IntegratedShellTests.Shell.start()
+        defer { Task { await shell.stop() } }
+        let controller = shell.controller
+        let threads = shell.threads
+        try #require(threads.count >= 2)
+        let browser = try #require(controller.browser)
+        let workspace = try #require(browser.workspace)
+        #expect(await shell.driver.select(.thread(threads[0])))
+        shell.driver.settle()
+        let endpoint = try await shell.server.start()
+        #expect(browser.open(endpoint.url))
+        let set = try #require(browser.pane?.set)
+        #expect(await waitUntil(timeout: .seconds(10)) { set.selectedTab?.isLive == true })
+
+        // Part B: picking on thread A, then switching to thread B, stops A's picking.
+        set.startPicking()
+        #expect(set.pickingTabID != nil)
+        #expect(await shell.driver.select(.thread(threads[1])))
+        shell.driver.settle()
+        #expect(browser.pane?.set !== set)
+        #expect(set.pickingTabID == nil, "the thread left behind is no longer picking")
+
+        // Part A: a pick from thread A is not given to thread B's composer; it stays pending with its note.
+        let pick = BrowserPick(url: "http://example.test/", pageTitle: "Example", selector: "#go", tag: "button", role: "button",
+                               name: "Go", text: "Go", rect: CGRect(x: 1, y: 2, width: 30, height: 10), image: nil, note: "")
+        workspace.picked(pick, in: set)
+        let composerB = try #require(controller.browserComposer)
+        let countB = composerB.attachments.items.count
+        #expect(!workspace.commitPick(note: "Make it larger"))
+        #expect(workspace.pendingPick?.pick.note == "Make it larger", "the note is kept")
+        #expect(composerB.attachments.items.count == countB, "nothing went to another thread's composer")
+
+        // Back on thread A with a full composer: refused, still pending; after room is made, accepted.
+        #expect(await shell.driver.select(.thread(threads[0])))
+        shell.driver.settle()
+        let composerA = try #require(controller.browserComposer)
+        #expect(await waitUntil(timeout: .seconds(5)) { !composerA.isLoadingDraft })
+        let limit = composerA.attachments.limits.maxCount - composerA.attachments.items.count
+        _ = composerA.add(attachments: (0..<limit).map { .text("filler \($0)", name: "filler-\($0).txt") })
+        #expect(composerA.attachments.items.count == composerA.attachments.limits.maxCount)
+        #expect(!workspace.commitPick(note: "Make it larger"))
+        #expect(workspace.pendingPick != nil, "a refused pick stays pending")
+        let filler = try #require(composerA.attachments.items.last)
+        composerA.removeAttachment(id: filler.id)
+        #expect(workspace.commitPick(note: "Make it larger"))
+        #expect(workspace.pendingPick == nil)
+        #expect(composerA.attachments.items.contains { $0.name.hasPrefix("Element <button>") })
     }
 
     // MARK: NV05: typed browser shortcuts belong to a shown, focused browser
