@@ -84,22 +84,25 @@ public struct WorkspacePreferences: Codable, Sendable, Hashable {
     /// repository's own record, which another project's container cannot write). Read from files; no git process. At
     /// most 500 entries.
     public static func ownWorktrees(in folder: String, projectDirectory: String) -> [String] {
-        let fileManager = FileManager.default
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: folder) else { return [] }
+        return names.sorted().prefix(500).map { (folder as NSString).appendingPathComponent($0) }
+            .filter { isOwnWorktree($0, projectDirectory: projectDirectory) }
+    }
+
+    /// Whether `candidate` is a worktree of `projectDirectory`'s repository: its `.git` file points into the
+    /// `worktrees/<id>` of the project's repository (its common git directory, which may be above the project folder:
+    /// a project opened at `repo/sample`, R4), and that record points back at it (a forged link does not). Reads files:
+    /// off the main actor.
+    public static func isOwnWorktree(_ candidate: String, projectDirectory: String) -> Bool {
         guard let common = LocationOwnership.projectRepository(projectDirectory),
-              let names = try? fileManager.contentsOfDirectory(atPath: folder) else { return [] }
-        var result: [String] = []
-        for name in names.sorted().prefix(500) {
-            let candidate = (folder as NSString).appendingPathComponent(name)
-            guard let link = try? String(contentsOfFile: candidate + "/.git", encoding: .utf8), link.hasPrefix("gitdir:") else { continue }
-            let gitdir = URL(filePath: link.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath().standardizedFileURL.path
-            guard gitdir.hasPrefix(common + "/worktrees/"),
-                  let back = try? String(contentsOfFile: gitdir + "/gitdir", encoding: .utf8)
-            else { continue }
-            let backPath = URL(filePath: back.trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath().standardizedFileURL.path
-            let candidateGit = URL(filePath: candidate + "/.git").resolvingSymlinksInPath().standardizedFileURL.path
-            if backPath == candidateGit { result.append(candidate) }
-        }
-        return result
+              let link = try? String(contentsOfFile: candidate + "/.git", encoding: .utf8), link.hasPrefix("gitdir:") else { return false }
+        let gitdir = URL(filePath: link.dropFirst(7).trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath().standardizedFileURL.path
+        guard gitdir.hasPrefix(common + "/worktrees/"),
+              let back = try? String(contentsOfFile: gitdir + "/gitdir", encoding: .utf8)
+        else { return false }
+        let backPath = URL(filePath: back.trimmingCharacters(in: .whitespacesAndNewlines)).resolvingSymlinksInPath().standardizedFileURL.path
+        let candidateGit = URL(filePath: candidate + "/.git").resolvingSymlinksInPath().standardizedFileURL.path
+        return backPath == candidateGit
     }
 }
 

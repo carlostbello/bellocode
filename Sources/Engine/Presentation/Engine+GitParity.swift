@@ -257,7 +257,7 @@ extension Engine {
         let base = git.repository(for: projectDirectory).baseBranch ?? "main"
         let verdict = await git.worktrees.cleanupVerdict(
             directory: session.directory, projectDirectory: projectDirectory, parent: preferences.parentDirectory(projectDirectory: projectDirectory),
-            base: base, sharedByOtherThreads: !(await threadsSharingWorktree(of: session.directory, except: session.id)).isEmpty)
+            earlierParents: preferences.earlierWorktreeFolders(projectDirectory: projectDirectory), base: base, sharedByOtherThreads: !(await threadsSharingWorktree(of: session.directory, except: session.id)).isEmpty)
         guard verdict == .remove else { return nil }
         return try? await git.removeWorktree(
             directory: session.directory, projectDirectory: projectDirectory, projectID: session.projectID, deleteBranch: false, force: false)

@@ -139,6 +139,8 @@ public struct ScheduledTask: Hashable, Sendable, Codable, Identifiable {
     public var catchUp: Bool
     /// The agent thread that created it (nil: the user).
     public var createdBy: SessionID?
+    /// The agent thread that last changed it, when not its creator (R05). Its ceiling is the narrower of the two's.
+    public var editedBy: SessionID?
     public var created: Date
     public var updated: Date
     /// Interval anchor (creation or last rule edit).
@@ -157,6 +159,9 @@ public struct ScheduledTask: Hashable, Sendable, Codable, Identifiable {
     /// breadth then. Each timed run checks the run's breadth again against it. nil: approved before 1.0.3's check (the
     /// creator's current mode stands in) or created by the person (no ceiling).
     public var approvedCeiling: PermissionMode?
+    /// A one-off's occurrence the ceiling refused (V08, R04): its claim turned the task off, so it is kept for the
+    /// person's decision. Approving the task again runs it once; declining drops it. nil otherwise.
+    public var refusedOccurrence: Date?
 
     public init(
         id: String = ScheduledTask.makeID(), name: String, prompt: String, rule: ScheduleRule,

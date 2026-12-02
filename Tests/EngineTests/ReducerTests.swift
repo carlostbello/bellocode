@@ -156,6 +156,28 @@ struct ReducerTests {
         #expect(fetch.effects.contains { if case .fetchSession(let id) = $0 { id == SessionID("ses_2") } else { false } })
     }
 
+    /// A run cut off by the server shutting down (`session.execution.interrupted`, reason `shutdown`) is not a stop:
+    /// opencode writes no outcome and resumes the run at its next start, so the thread stays running here too. A real
+    /// stop (reason `user`) still ends it as interrupted.
+    @Test func aShutdownInterruptionIsNotAStop() {
+        var state = ProjectionState()
+        var reduction = Reduction()
+        state.putSession(Fixtures.session("ses_1"), into: &reduction)
+        func envelope(_ created: Double, _ type: String, _ data: String) -> OpenCodeEventEnvelope {
+            OpenCodeEventDecoder().decode(Data(#"{"id":"evt_\#(UUID().uuidString)","created":\#(created),"type":"\#(type)","data":\#(data)}"#.utf8))
+        }
+        _ = EventReducer.reduce(envelope(10, "session.execution.started", #"{"sessionID":"ses_1"}"#), into: &state, now: now)
+        #expect(state.sessions["ses_1"]?.isRunning == true)
+        let outcome = state.sessions["ses_1"]?.outcome
+        _ = EventReducer.reduce(
+            envelope(20, "session.execution.interrupted", #"{"sessionID":"ses_1","reason":"shutdown"}"#), into: &state, now: now)
+        #expect(state.sessions["ses_1"]?.isRunning == true, "still running: the server resumes it")
+        #expect(state.sessions["ses_1"]?.outcome == outcome, "no interrupted outcome")
+        _ = EventReducer.reduce(envelope(30, "session.execution.interrupted", #"{"sessionID":"ses_1","reason":"user"}"#), into: &state, now: now)
+        #expect(state.sessions["ses_1"]?.isRunning == false)
+        #expect(state.sessions["ses_1"]?.outcome == .interrupted)
+    }
+
     @Test func promptFromElsewhereQueuesThenDelivers() {
         var state = ProjectionState()
         var reduction = Reduction()

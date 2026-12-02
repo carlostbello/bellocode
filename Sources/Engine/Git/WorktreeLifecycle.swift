@@ -21,15 +21,20 @@ public enum WorktreeCleanupVerdict: Sendable, Equatable {
 
 extension WorktreeService {
     /// Whether a worktree may be removed automatically. Kept (always; there is no "delete anyway" policy) when it is
-    /// not a BelloCode worktree under the project's worktree folder, has uncommitted, untracked or ignored files, has
-    /// commits that are neither pushed nor merged into `base`, is checked out with a detached HEAD whose commit is not
-    /// on any branch, or another thread uses it.
-    public func cleanupVerdict(directory: String, projectDirectory: String, parent: String, base: String, sharedByOtherThreads: Bool) async
-        -> WorktreeCleanupVerdict
-    {
+    /// not a BelloCode worktree (under the project's worktree folder, or directly in a folder earlier versions used,
+    /// `earlierParents`, and the project's own), has uncommitted, untracked or ignored files, has commits that are
+    /// neither pushed nor merged into `base`, is checked out with a detached HEAD whose commit is not on any branch, or
+    /// another thread uses it.
+    public func cleanupVerdict(
+        directory: String, projectDirectory: String, parent: String, earlierParents: [String] = [], base: String, sharedByOtherThreads: Bool
+    ) async -> WorktreeCleanupVerdict {
         let real = URL(filePath: directory).resolvingSymlinksInPath().path
         let realParent = URL(filePath: parent).resolvingSymlinksInPath().path
-        guard real.hasPrefix(realParent + "/") else { return .keep("not a BelloCode worktree") }
+        // R07: a worktree an earlier version made directly in a shared folder (a custom parent before 1.0.3 W10) is still
+        // this project's when its repository says so.
+        let earlier = earlierParents.contains { URL(filePath: $0).resolvingSymlinksInPath().path == (real as NSString).deletingLastPathComponent }
+            && WorkspacePreferences.isOwnWorktree(real, projectDirectory: projectDirectory)
+        guard real.hasPrefix(realParent + "/") || earlier else { return .keep("not a BelloCode worktree") }
         if sharedByOtherThreads { return .keep("another thread uses it") }
         guard let contents = try? await contents(of: directory) else { return .keep("its state could not be read") }
         if !contents.isEmpty { return .keep("it has local files (\(contents.summary))") }

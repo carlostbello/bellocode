@@ -294,6 +294,47 @@ describe("interrupt hold writes (F08)", () => {
     await plugin.dispose()
   })
 
+  // R02: opencode loads the plugin once per location and every instance receives every session event. The state that
+  // must span locations (event de-duplication, the metadata lock, cascades, guards) is the process's, not the module
+  // copy's: an event is handled by one instance only, and both copies hold the same lock.
+  test("an event every location's instance receives is handled by one of them", async () => {
+    const project = await makePlugin()
+    const worktree = await makePlugin({ location: "/worktrees/wt9", copy: "r02" })
+    for (const plugin of [project, worktree])
+      plugin.add({ id: "ses_r02", time: { created: 1, busy: 10, idle: 20 }, metadata: { bellocode: { kind: "created", by: "ses_x" } } })
+    const event = { id: "evt_r02", type: "session.execution.succeeded", data: { sessionID: "ses_r02" } }
+    project.emit(event)
+    worktree.emit(event)
+    const seen = async () => {
+      const lists = [await project.rpc("shared", { sessionID: "ses_r02" }), await worktree.rpc("shared", { sessionID: "ses_r02" })]
+      return lists.flatMap((output: any) => output.events)
+    }
+    for (let turn = 0; turn < 1_000 && (await seen()).length < 2; turn++) await new Promise((done) => setImmediate(done))
+    const events = await seen()
+    expect(events.length).toBe(2)
+    expect(events.filter((entry: any) => entry.handled).length).toBe(1)
+    expect((await project.rpc("shared")).id).toBe((await worktree.rpc("shared")).id)
+    await worktree.dispose()
+    await project.dispose()
+  })
+
+  // A server shutdown with a run active is not a stop: opencode resumes the run at its next start and records no
+  // outcome, so the plugin records none either (a real stop still settles as interrupted).
+  test("a shutdown interruption settles nothing", async () => {
+    const plugin = await makePlugin()
+    const meta = { bellocode: { kind: "created", by: "ses_x" } }
+    plugin.add({ id: "ses_cut", time: { created: 1, busy: 10 }, metadata: structuredClone(meta) })
+    plugin.add({ id: "ses_stop", time: { created: 1, busy: 10, idle: 20 }, metadata: structuredClone(meta) })
+    plugin.emit({ id: "evt_cut", type: "session.execution.interrupted", data: { sessionID: "ses_cut", reason: "shutdown" } })
+    plugin.emit({ id: "evt_stop", type: "session.execution.interrupted", data: { sessionID: "ses_stop", reason: "other" } })
+    for (let turn = 0; turn < 1_000 && !plugin.calls.updates.some((item: any) => item.sessionID === "ses_stop"); turn++)
+      await new Promise((done) => setImmediate(done))
+    expect((plugin.sessions.get("ses_stop")?.metadata as any)?.bellocode?.outcome).toBe("interrupted")
+    expect(plugin.calls.updates.filter((item: any) => item.sessionID === "ses_cut")).toEqual([])
+    expect((plugin.sessions.get("ses_cut")?.metadata as any)?.bellocode?.outcome).toBeUndefined()
+    await plugin.dispose()
+  })
+
   test("the keyed lock runs one step at a time per key, survives failures and forgets drained keys", async () => {
     const lock = new L.KeyedLock()
     const order: string[] = []

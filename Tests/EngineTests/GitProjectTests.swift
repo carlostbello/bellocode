@@ -232,6 +232,27 @@ struct GitProjectTests {
         #expect(try await repo.git("for-each-ref", "refs/bellocode/recovery").isEmpty)
     }
 
+    /// R07: worktrees made directly in a custom parent before 1.0.3 W10 (which now puts new ones in `<parent>/<name>-<hash>`)
+    /// are still cleaned up when they are the project's own; another project's checkout there is never touched.
+    @Test func cleanupAcceptsTheProjectsOwnWorktreesInAnEarlierFolder() async throws {
+        let repo = try await TempRepo.make("app")
+        let other = try await TempRepo.make("web")
+        defer { repo.remove(); other.remove() }
+        let shared = repo.base.appending(path: "shared").path
+        var preferences = WorkspacePreferences()
+        preferences.worktreeParent = shared
+        try await repo.git("worktree", "add", "-q", "-b", "old", shared + "/old")
+        try await other.git("worktree", "add", "-q", "-b", "theirs", shared + "/theirs")
+        let service = WorktreeService(runner: repo.runner)
+        func verdict(_ directory: String) async -> WorktreeCleanupVerdict {
+            await service.cleanupVerdict(
+                directory: directory, projectDirectory: repo.path, parent: preferences.parentDirectory(projectDirectory: repo.path),
+                earlierParents: preferences.earlierWorktreeFolders(projectDirectory: repo.path), base: "main", sharedByOtherThreads: false)
+        }
+        #expect(await verdict(shared + "/old") == .remove, "its own earlier worktree, clean and merged")
+        #expect(await verdict(shared + "/theirs") == .keep("not a BelloCode worktree"), "another project's checkout in the shared folder")
+    }
+
     @Test func cleanupRemovesOnlyCleanPushedOrMergedWorktrees() async throws {
         let repo = try await TempRepo.make()
         defer { repo.remove() }

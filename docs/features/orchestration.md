@@ -7,7 +7,7 @@ out into threads, message other threads; the person sees a lineage tree with att
 | Channel | What runs there | With the app closed |
 | --- | --- | --- |
 | opencode native | Child sessions (`parentID`); the `<subagent>` report + parent wake after **every** child round (durable outbox, `session/execution/subagent-report.ts`); native `subagent` tool; permissions/approvals; instruction entries | Works |
-| Server plugin `Plugin/` (TS, in the server) | 14 agent tools; cascade stop; child summaries in `metadata.bellocode`; guidance entry per session; RPC `bellocode.info` | Works (durable state lives in opencode: links, metadata, entries) |
+| Server plugin `Plugin/` (TS, in the server) | 14 agent tools; cascade stop; child summaries in `metadata.bellocode`; guidance entry per session; RPC `bellocode.info` (and `trace`, `projectConfig`, `shared`) | Works (durable state lives in opencode: links, metadata, entries) |
 | Client MCP `bellocode_app` (Swift, `OpenCodeKit/ClientMCP`) | UI tools: `open_thread`, `queue` (more since: orchestration-extras.md) | Gone: opencode drops the tools when the socket closes |
 
 Loading: `OPENCODE_CONFIG_CONTENT={"plugins":[{package:<Contents/Resources/opencode-plugin>, options:{limits}}],
@@ -62,10 +62,21 @@ Agents panel; the app mounts it as the "Agents" right-panel tab and adds the hea
   exist) do not wait (1.0.3 W6, `FirstPromptAppToolsTests`). The wait ends on the condition that means a step has the
   tools (1.0.3 W7, FV04): opencode asking for the tool list is not it (it registers them about 0.1 s after the answer
   on 2.3.2), so a location counts as having them once the plugin's view of it (`bellocode.info` → `appTools`, the
-  registry a step's tools come from) lists them; the record is dropped when the host's socket drops. Threads the plugin
+  registry a step's tools come from) lists them; the record is dropped when the host's socket drops. That confirmation
+  is bounded (5 s); when it runs out for a hosted location, the next prompt's wait there asks the plugin again for as
+  long as it lasts and ends on its first answer that lists them (1.0.3 W12, R03). Threads the plugin
   starts in another location (a `delegate_task` worktree child, a `create_threads` worktree thread) wait the same way
-  before their first prompt, through a module-level registry of each location instance's tool view, bounded by 10 s
-  and only while the app serves its tools; the tool result says when a thread started without them. A thread moved
+  before their first prompt, through a registry of each location instance's tool view, bounded by 10 s and only while
+  the app serves its tools. The tool result says when the other location's instance answered without them, and that
+  it could not confirm them when that location never answered; a call stopped during the wait fails with what it
+  created and starts nothing (1.0.3 W12, R01). opencode (2.3.2) loads the plugin module once per location in one
+  JavaScript realm, so module-level state is per location: everything that must span locations (that registry, the
+  per-session metadata lock of F08, event de-duplication, cascades in progress, guidance and instruction records, the
+  agent-interrupt guard and in-flight interrupts, delegation reservations) lives in one process-wide object on
+  `globalThis` (`processShared` in `Plugin/src/logic.ts`). Every location's instance receives every session event and
+  only the first to see it handles it. The plugin's `bellocode.shared` RPC reports that state's ID, the registered
+  locations and the events an instance received, and runs the wait from that instance
+  (`AppToolHostingRealBinaryTests.anotherLocationsInstanceSeesTheAppToolsAndSharesItsState`). A thread moved
   after creation (`delegate_task` creates the child with `parentID`, which opencode's plugin API places in the caller's
   folder, then moves it) follows opencode's `session.moved` event: the engine updates its folder, project and subpath,
   which asks for a hosting pass there (1.0.3 W7, FV01; `AppToolHostingRealBinaryTests`: a moved session gets the 39

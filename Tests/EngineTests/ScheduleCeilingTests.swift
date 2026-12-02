@@ -129,6 +129,81 @@ struct ScheduleCeilingTests {
         service.shutdown()
     }
 
+    /// R04: the ceiling refused a one-off's only occurrence, whose claim had turned the task off. Approving it again runs
+    /// that occurrence once; declining instead drops it and the task stays off.
+    @Test func approvingARefusedOneOffAgainRunsIt() async throws {
+        for approves in [true, false] {
+            let breadths = Breadths()
+            breadths.values = [creator: .mode(.auto), destination: .mode(.autoEdit)]
+            let (service, clock, runner, _, cautions) = try make(breadths)
+            runner.existing.insert(destination)
+            await service.start()
+            let created = try await service.create(
+                ScheduledTask(
+                    name: "Once", prompt: "p", rule: .once(start.addingTimeInterval(600)), directory: "/repo",
+                    destination: .thread(destination), approval: .pending, createdBy: creator, created: start))
+            try await service.approve(created.id, digest: created.definition.digest, always: false)
+            breadths.values[destination] = .mode(.fullAccess)
+            clock.advance(by: 600)
+            await service.tick()
+            #expect(runner.sent.isEmpty, "refused")
+            #expect(cautions().count == 1)
+            let refused = try #require(service.task(created.id))
+            #expect(refused.approval == .pending && refused.refusedOccurrence == start.addingTimeInterval(600))
+            if approves {
+                try await service.approve(created.id, digest: refused.definition.digest, always: false)
+                #expect(service.task(created.id)?.isActive == true, "approved and on again")
+                await service.tick()
+                #expect(runner.sent.count == 1, "approving runs the refused occurrence")
+                #expect(service.task(created.id)?.isActive == false, "a one-off: spent once it ran")
+                #expect(service.task(created.id)?.refusedOccurrence == nil)
+            } else {
+                _ = try await service.revertToApproved(created.id)
+                await service.tick()
+                #expect(runner.sent.isEmpty, "declined: nothing runs")
+                #expect(service.task(created.id)?.refusedOccurrence == nil)
+                #expect(service.task(created.id)?.isActive == false)
+            }
+            service.shutdown()
+        }
+    }
+
+    /// R05: a Full-access thread creates a task into an Ask thread, and an Ask thread changes its prompt; the person
+    /// approves the change. The ceiling recorded then is the narrower agent's (Ask), so when the destination is widened
+    /// later, the Ask thread's prompt is not sent there without asking again.
+    @Test func theCeilingFollowsTheNarrowerOfCreatorAndLastEditor() async throws {
+        let breadths = Breadths()
+        let editor = SessionID("ses_editor")
+        breadths.values = [creator: .mode(.fullAccess), editor: .mode(.ask), destination: .mode(.ask)]
+        let (service, clock, runner, _, cautions) = try make(breadths)
+        runner.existing.insert(destination)
+        await service.start()
+        let created = try await service.create(
+            ScheduledTask(
+                name: "Digest", prompt: "p", rule: .interval(minutes: 30), directory: "/repo", destination: .thread(destination),
+                approval: .pending, createdBy: creator, created: start))
+        try await service.approve(created.id, digest: created.definition.digest, always: false)
+        #expect(service.task(created.id)?.approvedCeiling == .fullAccess, "the creator's own mode")
+        var edited = try #require(service.task(created.id))
+        edited.prompt = "edited by an Ask agent"
+        #expect(try await service.update(edited, consent: false, editor: editor), "an agent's change waits for approval")
+        #expect(service.task(created.id)?.editedBy == editor)
+        let pending = try #require(service.task(created.id))
+        try await service.approve(created.id, digest: pending.definition.digest, always: false)
+        #expect(service.task(created.id)?.approvedCeiling == .ask, "the narrower of creator and editor")
+        breadths.values[destination] = .mode(.fullAccess)
+        clock.advance(by: 1800)
+        await service.tick()
+        #expect(runner.sent.isEmpty, "the edited prompt is not sent into the widened thread")
+        #expect(cautions().count == 1)
+        // A later change by the creator keeps the other agent on record: its text may still be in the task.
+        var again = try #require(service.task(created.id))
+        again.prompt = "creator again"
+        _ = try await service.update(again, consent: false, editor: creator)
+        #expect(service.task(created.id)?.editedBy == editor, "the creator's own edit keeps the other editor on record")
+        service.shutdown()
+    }
+
     /// The ceiling recorded at approval survives a relaunch (it is part of the saved task).
     @Test func theApprovedCeilingIsSaved() async throws {
         let breadths = Breadths()

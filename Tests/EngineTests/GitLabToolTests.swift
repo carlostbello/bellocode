@@ -337,6 +337,37 @@ struct GitLabToolTests {
 @Suite(.timeLimit(.minutes(3)))
 @MainActor
 struct BabysitPolicyTests {
+    /// R06: updates posted into a thread the person stopped do not count as wakes (nothing ran), but they are posts all
+    /// the same: they are bounded by the same hourly budget, so a busy merge request cannot fill a stopped thread.
+    @Test func postsIntoAStoppedThreadAreBoundedByTheBudget() async throws {
+        let server = GitLabWorld.server()
+        let clock = ManualWallClock(Date(timeIntervalSince1970: 1_800_000_000))
+        let service = MergeRequestService(
+            store: try ProjectionStore(location: .inMemory), clock: clock, transport: server, tokens: GitLabWorld.tokens(), baseInterval: 60, autoPoll: false)
+        let host = RecordingHost()
+        host.wakeHold = .stopped
+        service.host = host
+        await service.start()
+        _ = try await service.saveInstance(baseURL: GitLabWorld.instance.baseURL, token: nil)
+        await service.setBabysitPolicy(BabysitPolicy(wakesPerHour: 2))
+        let thread = SessionID("ses_stopped")
+        try await service.setWatching(GitLabWorld.ref, for: thread, true)
+        await service.waitForFetches()
+        await service.pollDue()
+        for index in 1...4 {
+            server.editMR(GitLabWorld.path, 42) { $0.discussions.append(.init(id: "n\(200 + index)", notes: [.init(id: 200 + index, author: "mara", body: "Review \(index)")])) }
+            clock.advance(by: 60)
+            await service.pollDue()
+        }
+        #expect(host.wakes.count == 2, "held posts are bounded by the budget of 2 an hour")
+        #expect(service.watch(thread, GitLabWorld.ref.url)?.wakes == 0, "none counted as a wake: nothing ran")
+        #expect(service.watch(thread, GitLabWorld.ref.url)?.deferredUntil != nil)
+        clock.advance(by: 3_600)
+        await service.pollDue()
+        #expect(host.wakes.count == 3, "an hour later the waiting updates arrive together")
+        service.shutdown()
+    }
+
     @Test func budgetDefersAndDeliversTogetherAndTerminalAlwaysArrives() async throws {
         let server = GitLabWorld.server()
         let clock = ManualWallClock(Date(timeIntervalSince1970: 1_800_000_000))

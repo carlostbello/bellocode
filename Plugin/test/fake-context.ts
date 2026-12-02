@@ -2,6 +2,7 @@
 // orchestration tools. Sessions live in memory; each operation can be overridden per test.
 
 import plugin from "../server.ts"
+import { SHARED_STATE_KEY } from "../src/logic.ts"
 
 export type FakeSession = {
   id: string
@@ -33,8 +34,12 @@ export type Overrides = {
   permissionAssert?: (input: any) => Promise<any>
   /** `ctx.tool.list()` of this location (the app's client-MCP tools appear here while BelloCode serves them). */
   toolList?: () => Promise<any[]> | any[]
-  /** A fresh copy of server.ts per distinct value: a restarted server, with none of the module's memory. */
+  /** A fresh copy of server.ts per distinct value: a restarted server, with none of the module's or the process's memory. */
   restart?: string
+  /** Another location of the server made just before: a separate copy of server.ts in the same process, sharing its
+   *  process-wide state, as opencode loads the plugin once per location (R01, R02). Without it each plugin is its own
+   *  server process. */
+  copy?: string
 }
 
 export async function makePlugin(overrides: Overrides = {}, options: Record<string, unknown> = {}) {
@@ -207,7 +212,9 @@ export async function makePlugin(overrides: Overrides = {}, options: Record<stri
       }),
     },
   }
-  const loaded = overrides.restart === undefined ? plugin : (await import(`../server.ts?restart=${encodeURIComponent(overrides.restart)}`)).default
+  if (overrides.copy === undefined) delete (globalThis as any)[SHARED_STATE_KEY]
+  const copy = overrides.restart !== undefined ? `restart=${encodeURIComponent(overrides.restart)}` : overrides.copy !== undefined ? `copy=${encodeURIComponent(overrides.copy)}` : undefined
+  const loaded = copy === undefined ? plugin : (await import(`../server.ts?${copy}`)).default
   const dispose = await loaded.setup(ctx)
 
   const add = (session: Partial<FakeSession> & { id: string }) => {
@@ -215,7 +222,7 @@ export async function makePlugin(overrides: Overrides = {}, options: Record<stri
     sessions.set(value.id, value)
     return value
   }
-  const run = async (name: string, input: any, caller = "ses_caller") => {
+  const run = async (name: string, input: any, caller = "ses_caller", signal = new AbortController().signal) => {
     const tool = tools.find((item) => item.name === name)
     if (!tool) throw new Error(`no tool ${name}`)
     return tool.execute(input, {
@@ -223,7 +230,7 @@ export async function makePlugin(overrides: Overrides = {}, options: Record<stri
       agent: "build",
       messageID: "msg_1",
       id: "call_1",
-      signal: new AbortController().signal,
+      signal,
       progress: async () => undefined,
     })
   }

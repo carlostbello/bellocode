@@ -104,6 +104,8 @@ public final class OrchestrationService {
     /// Locations whose app-tool host opencode has listed the tools of since the host started: a step there has them.
     @ObservationIgnored private var listedLocations: Set<String> = []
     @ObservationIgnored private var toolWaiters: [String: [UUID: AsyncStream<Void>.Continuation]] = [:]
+    /// Locations whose plugin view is being polled for the tools now, with the poll's token (R03).
+    @ObservationIgnored private var confirming: [String: UUID] = [:]
     /// Locations a first prompt is waiting on (their tools are not listed yet), with the number of prompts waiting.
     /// Hosted first, as if a thread ran there; the composer shows the wait.
     public private(set) var awaitingTools: [String: Int] = [:]
@@ -355,6 +357,7 @@ public final class OrchestrationService {
         for (directory, host) in hosts where !wanted.contains(directory) {
             hosts[directory] = nil
             listedLocations.remove(directory)
+            confirming[directory] = nil
             tasks.cancel("confirm-tools:\(directory)")
             await host.stop()
         }
@@ -364,7 +367,10 @@ public final class OrchestrationService {
             let stale = hosts
             hosts = [:]
             listedLocations.subtract(stale.keys)
-            for directory in stale.keys { tasks.cancel("confirm-tools:\(directory)") }
+            for directory in stale.keys {
+                confirming[directory] = nil
+                tasks.cancel("confirm-tools:\(directory)")
+            }
             hostsConnection = client.connection
             for host in stale.values { await host.stop() }
         }
@@ -398,17 +404,29 @@ public final class OrchestrationService {
     func appToolsListed(directory: String) {
         appToolListings += 1
         guard let host = hosts[directory] else { return }
+        confirmTools(in: directory, host: host, limit: appToolsConfirmLimit)
+    }
+
+    /// Polls the plugin's view of `directory` for the app tools (at most `limit`, replacing a poll in flight) and marks
+    /// the location as having them on the first answer that lists them.
+    private func confirmTools(in directory: String, host: ClientMCPHost, limit: Duration) {
         let core = self.core
-        let limit = appToolsConfirmLimit
+        let token = UUID()
+        confirming[directory] = token
         tasks.set(
             "confirm-tools:\(directory)",
             Task { [weak self] in
                 let confirmed = await Self.confirmAppTools(in: directory, limit: limit) { try await core.currentClient() }
-                guard let self, !Task.isCancelled, confirmed, self.hosts[directory] === host else { return }
+                guard let self else { return }
+                if self.confirming[directory] == token { self.confirming[directory] = nil }
+                guard !Task.isCancelled, confirmed, self.hosts[directory] === host else { return }
                 self.listedLocations.insert(directory)
                 for waiter in (self.toolWaiters[directory] ?? [:]).values { waiter.yield() }
             })
     }
+
+    /// Whether the plugin's view of `directory` is being polled for the app tools now.
+    func isConfirmingTools(in directory: String) -> Bool { confirming[directory] != nil }
 
     /// Polls the plugin at `directory` until it lists an app tool (true), or `limit` passes (false). A plugin that does
     /// not report `appTools`, or a server without the plugin, cannot confirm: opencode's request for the list is then
@@ -438,6 +456,7 @@ public final class OrchestrationService {
     private func hostDisconnected(_ directory: String, host: ClientMCPHost) {
         guard hosts[directory] === host else { return }
         listedLocations.remove(directory)
+        confirming[directory] = nil
         tasks.cancel("confirm-tools:\(directory)")
     }
 
@@ -464,6 +483,9 @@ public final class OrchestrationService {
             if let count = awaitingTools[directory] { awaitingTools[directory] = count > 1 ? count - 1 : nil }
         }
         locationsNeeded?()
+        // R03: a hosted location whose confirmation ran out (opencode listed the tools while the plugin there was slow to
+        // answer) is never confirmed by a later listing; this wait asks the plugin again, for as long as it lasts.
+        if let host = hosts[directory], confirming[directory] == nil { confirmTools(in: directory, host: host, limit: appToolsWait) }
         let wait = appToolsWait
         return await withTaskGroup(of: Bool.self) { group in
             group.addTask {

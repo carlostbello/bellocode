@@ -1,6 +1,7 @@
 import BelloCore
 import ContainerKit
 import Foundation
+import Synchronization
 import Testing
 
 @testable import Engine
@@ -240,6 +241,7 @@ struct SharedWorktreeParentMountTests {
         try await git("worktree", "add", "-q", "-b", "b", newOther, in: other)
         let model = service.environment(for: project)
         _ = service.environment(for: other)
+        await service.refreshEarlierWorktrees()
 
         let roots = service.workspaceRoots(model, create: false)
         func mounted(_ path: String) -> Bool { roots.contains { path == $0 || path.hasPrefix($0 + "/") } }
@@ -254,5 +256,39 @@ struct SharedWorktreeParentMountTests {
         #expect(config.resolve(directory: newOther + "/src")?.workspace.roots.first == other)
         #expect(config.resolve(directory: oldOwn)?.workspace.roots.first == project)
         #expect(config.resolve(directory: shared + "/notes") == nil)
+    }
+
+    /// R07: finding a location's project lists no folder on the main actor. Earlier worktrees in a shared parent are
+    /// scanned off it, and every lookup reads the last scan.
+    @Test func earlierWorktreesAreScannedOffTheMainActorNotAtEachLookup() async throws {
+        let fixture = try await MCPServiceFixture()
+        defer { fixture.stop() }
+        let service = fixture.service
+        let shared = fixture.base + "/shared"
+        var preferences = WorkspacePreferences()
+        preferences.worktreeParent = shared
+        service.worktreeParent = { preferences.parentDirectory(projectDirectory: $0) }
+        service.earlierWorktreeFolders = { preferences.earlierWorktreeFolders(projectDirectory: $0) }
+        let scans = Mutex((count: 0, onMain: 0))
+        service.earlierWorktreeScanner = { folder, project in
+            scans.withLock {
+                $0.count += 1
+                if pthread_main_np() != 0 { $0.onMain += 1 }
+            }
+            return WorkspacePreferences.ownWorktrees(in: folder, projectDirectory: project)
+        }
+        let project = fixture.project
+        try Data("x\n".utf8).write(to: URL(filePath: project + "/README.md"))
+        for arguments in [["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "initial"], ["worktree", "add", "-q", "-b", "old", shared + "/old"]] {
+            _ = try await TempRepo.testRunner.run(arguments, in: project)
+        }
+        _ = service.environment(for: project)
+        for _ in 0..<20 { _ = service.project(containing: shared + "/old") }
+        #expect(scans.withLock { $0.onMain } == 0, "lookups never list a folder on the main actor")
+        await service.refreshEarlierWorktrees()
+        #expect(scans.withLock { $0.count } >= 1)
+        // Lookups read the last scan; background refreshes (configuration writes) may scan again, never on the main actor.
+        for _ in 0..<20 { #expect(service.project(containing: shared + "/old")?.directory == project) }
+        #expect(scans.withLock { $0.onMain } == 0)
     }
 }

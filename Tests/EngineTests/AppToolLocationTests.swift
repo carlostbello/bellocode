@@ -159,12 +159,14 @@ struct FirstPromptAppToolsTests {
         let session = try await engine.createThread(in: fixture.worktree, title: "new worktree")
         let thread = engine.openThread(session.id)
         try await waitUntil("known") { thread.session != nil }
-        // The plugin's answers are held from here; the socket is let through and opencode lists the tools.
+        // The plugin's answers are held from here. The send reaches its wait first (R08: under load the listing could
+        // otherwise come before it); then the socket is let through and opencode lists the tools.
         await fixture.harness.server.clearHTTPFaults()
         await fixture.harness.server.injectHTTPFault(
             HTTPFault(pathPrefix: "/api/rpc/bellocode/info", action: .holdRequest(gate: "info"), count: nil))
-        await fixture.harness.server.releaseResponses(gate: "client-mcp")
         let send = Task { await thread.send("hello") }
+        try await waitUntil("waiting for the tools") { thread.isWaitingForAppTools }
+        await fixture.harness.server.releaseResponses(gate: "client-mcp")
         let listed = await waitUntilAsync(timeout: .seconds(20)) {
             await fixture.harness.server.clientMCPConnections().contains { $0.directory == fixture.worktree && !$0.tools.isEmpty }
         }
@@ -177,6 +179,34 @@ struct FirstPromptAppToolsTests {
         let id = await send.value
         #expect(id != nil, "\(String(describing: thread.lastError))")
         #expect(engine.orchestration.hasAppTools(in: fixture.worktree))
+        #expect(await fixture.harness.server.promptBodies().count == 1)
+        thread.close()
+        await fixture.stop()
+    }
+
+    /// R03: opencode listed the tools while the location's plugin was still activating, and the confirmation ran out.
+    /// No later listing comes, so the next prompt's wait asks the plugin again and ends as soon as it lists them, instead
+    /// of waiting out its limit and sending without them.
+    @Test func aConfirmationThatRanOutIsAskedAgainByTheNextWait() async throws {
+        let fixture = try await start()
+        let engine = fixture.engine
+        engine.orchestration.appToolsConfirmLimit = .milliseconds(200)
+        engine.orchestration.appToolsWait = .seconds(20)
+        let session = try await engine.createThread(in: fixture.worktree, title: "new worktree")
+        let thread = engine.openThread(session.id)
+        try await waitUntil("known") { thread.session != nil }
+        let listings = engine.orchestration.appToolListings
+        await fixture.harness.server.setOrchestrationPlugin(false)
+        await fixture.harness.server.clearHTTPFaults()
+        await fixture.harness.server.releaseResponses(gate: "client-mcp")
+        try await waitUntil("opencode listed the tools and the confirmation ran out", timeout: .seconds(20)) {
+            engine.orchestration.appToolListings > listings && !engine.orchestration.isConfirmingTools(in: fixture.worktree)
+        }
+        #expect(!engine.orchestration.hasAppTools(in: fixture.worktree))
+        await fixture.harness.server.setOrchestrationPlugin(true)
+        let id = await thread.send("hello")
+        #expect(id != nil, "\(String(describing: thread.lastError))")
+        #expect(engine.orchestration.hasAppTools(in: fixture.worktree), "the wait confirmed the tools before the prompt went")
         #expect(await fixture.harness.server.promptBodies().count == 1)
         thread.close()
         await fixture.stop()
@@ -296,6 +326,81 @@ struct AppToolHostingRealBinaryTests {
         #expect(listed.isSuperset(of: expected), "app tools in the worktree: \(listed.count) of \(expected.count)")
         #expect(await engine.core.statistics.resyncs == resyncs, "no reconnect or rebuild was needed")
         print("FV01 real: moved thread's worktree has \(listed.count) app tools")
+
+        let pid = await supervisor.childPID
+        await engine.stop()
+        if let pid { #expect(kill(pid, 0) != 0, "server child \(pid) still running") }
+    }
+
+    /// R01 and R02 on the pinned binary, no prompt. opencode loads the plugin once per location. The project's instance
+    /// runs the wait `delegate_task` and `create_threads` run before a first prompt in a worktree, and sees the worktree's
+    /// app tools as soon as that location has them (it used to answer "none" for any other location and wait out its
+    /// limit). Both instances use one process-wide state (the metadata lock, event de-duplication, cascades): the same
+    /// registry, and a session event every instance receives is handled by only one of them.
+    @Test func anotherLocationsInstanceSeesTheAppToolsAndSharesItsState() async throws {
+        let executable = try #require(EngineRepo.vendoredOpencode)
+        let main = try await TempRepo.make("project", files: ["f.txt": "a\n"])
+        defer { main.remove() }
+        let supervisor = ServerSupervisor(
+            configuration: ServerConfiguration(
+                executableURL: executable, dataRoot: main.base.appending(path: "server", directoryHint: .isDirectory),
+                expectedVersion: EngineRepo.pinnedVersion, pluginDirectory: OrchestrationRealBinaryTests.pluginDirectory))
+        var configuration = EngineConfiguration(server: .supervised(supervisor), store: .inMemory)
+        configuration.defaultDirectory = main.path
+        let engine = try Engine(configuration: configuration)
+        await engine.start()
+        await engine.addProject(directory: main.path)
+        try await waitUntil("live", timeout: .seconds(30)) { engine.root.connection == .live }
+        let client = try await engine.core.currentClient()
+        let projectID = try await client.location(directory: main.path).project.id
+        let worktree = try await client.createWorktree(WorktreeCreateRequest(projectID: projectID, name: "child")).directory
+        _ = try await engine.createThread(in: worktree, title: "worktree thread")
+        #expect(await waitUntilAsync(timeout: .seconds(60)) {
+            engine.orchestration.hasAppTools(in: main.path) && engine.orchestration.hasAppTools(in: worktree)
+        }, "both locations have the app tools")
+
+        func shared(_ directory: String, _ input: [String: OpenCodeKit.JSONValue] = [:]) async -> OpenCodeKit.JSONValue? {
+            try? await client.pluginRPC(OrchestrationContract.rpcID, "shared", input: .object(input), directory: directory)
+        }
+        let waited = await shared(main.path, ["appToolsIn": .string(worktree), "waitMs": .number(8_000)])
+        let appTools: OpenCodeKit.JSONValue? = waited?["appTools"]
+        let result = appTools?["result"]?.stringValue
+        #expect(result == "ready", "the project's instance sees the worktree's app tools: \(String(describing: appTools))")
+        let projectState = await shared(main.path)
+        let worktreeState = await shared(worktree)
+        let projectRegistry = projectState?["id"]?.stringValue
+        let worktreeRegistry = worktreeState?["id"]?.stringValue
+        #expect(projectRegistry != nil)
+        #expect(projectRegistry == worktreeRegistry, "one registry for both locations")
+        let registered: [OpenCodeKit.JSONValue] = projectState?["locations"]?.arrayValue ?? []
+        let locations = Set(registered.compactMap { $0.stringValue })
+        #expect(locations.isSuperset(of: [main.path, worktree]), "registered locations: \(locations)")
+
+        // Two marker sessions, one after the other. Each instance receives events in order, so once both instances have
+        // received the second, both have received (and decided on) the first.
+        let first = try await client.createSession(SessionCreateRequest(directory: main.path, title: "marker 1")).id
+        let second = try await client.createSession(SessionCreateRequest(directory: main.path, title: "marker 2")).id
+        func events(_ sessionID: String, _ directory: String) async -> [OpenCodeKit.JSONValue] {
+            let output = await shared(directory, ["sessionID": .string(sessionID)])
+            let entries: [OpenCodeKit.JSONValue] = output?["events"]?.arrayValue ?? []
+            return entries.filter { $0["type"]?.stringValue == "session.created" }
+        }
+        #expect(await waitUntilAsync(timeout: .seconds(30)) {
+            for directory in [main.path, worktree] {
+                if await events(second, directory).isEmpty { return false }
+            }
+            return true
+        }, "both instances received the second marker's creation")
+        var received = 0
+        var handled = 0
+        for directory in [main.path, worktree] {
+            let entries = await events(first, directory)
+            received += entries.count
+            handled += entries.filter { $0["handled"]?.boolValue == true }.count
+        }
+        #expect(received == 2, "each instance received the first marker's creation once")
+        #expect(handled == 1, "one instance handled it")
+        print("R01 real: wait from the project for the worktree: \(result ?? "nil") after \(appTools?["elapsedMs"]?.numberValue ?? -1) ms; R02: received \(received), handled \(handled)")
 
         let pid = await supervisor.childPID
         await engine.stop()

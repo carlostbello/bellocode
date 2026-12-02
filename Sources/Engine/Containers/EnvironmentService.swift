@@ -217,6 +217,16 @@ public final class EnvironmentService {
     @ObservationIgnored var earlierWorktreeFolders: @MainActor (String) -> [String] = { directory in
         [WorkspacePreferences.legacyParent(projectDirectory: directory)]
     }
+    /// Lists a project's own worktrees in one earlier folder (`WorkspacePreferences.ownWorktrees`). Called off the main
+    /// actor only (R07); tests count the calls.
+    @ObservationIgnored var earlierWorktreeScanner: @Sendable (_ folder: String, _ projectDirectory: String) -> [String] = { folder, project in
+        WorkspacePreferences.ownWorktrees(in: folder, projectDirectory: project)
+    }
+    /// Each project's own worktrees in its earlier folders, with the folders they were scanned from (R07). Scanned off
+    /// the main actor (`refreshEarlierWorktrees`), before every step that makes worktree folders or starts a container,
+    /// and when a lookup finds the folders changed; one entry per known project.
+    @ObservationIgnored private var earlierWorktreeScan: [String: (folders: [String], worktrees: [String])] = [:]
+    @ObservationIgnored private var earlierScanRequested = false
     /// The folders the person added as projects (the first-run code-roots suggestion is derived from them).
     @ObservationIgnored var projectDirectories: Set<String> = []
     /// The shared workspace's identity (one per developer). The smoke test uses its own, never the developer's.
@@ -664,6 +674,12 @@ public final class EnvironmentService {
                         return
                     }
                 }
+                // The project's earlier worktrees as they are now (R07): a changed set is a new spec.
+                if await self.refreshEarlierWorktrees().contains(model.directory), self.workspaceSpec(model) != spec {
+                    guard self.generations[model.directory] == generation, !Task.isCancelled else { return }
+                    self.refreshImageAndPhase(model, recreate: recreate)
+                    return
+                }
                 // Worktree folders made, and every mount checked, off the main actor (N30).
                 let unmountable = await Self.prepareMounts(spec)
                 guard self.generations[model.directory] == generation, !Task.isCancelled else { return }
@@ -753,6 +769,12 @@ public final class EnvironmentService {
                     return
                 }
                 if pullFirst { try await runtimeRef.pull(spec.image, auth: auth) { _ in } }
+                // The project's earlier worktrees as they are now (R07): a removed one is not made again as an empty folder.
+                var spec = spec
+                if let self, !spec.isShared, await self.refreshEarlierWorktrees().contains(model.directory) {
+                    guard self.generations[model.directory] == generation, !Task.isCancelled, let fresh = self.workspaceSpec(model) else { return }
+                    spec = fresh
+                }
                 if !spec.isShared { await Self.makeFolders(spec.extraMounts) }
                 let previousID = model.record.containerID
                 let wasStopped = !wasRunning
@@ -1223,6 +1245,8 @@ public final class EnvironmentService {
     /// Ensures the container runs and returns (id, spec, shell). Throws the blocked message otherwise.
     func readyContainer(_ directory: String) async throws -> (String, WorkspaceSpec, String) {
         guard isEnabled else { throw EnvironmentBlockedError(message: "Container execution is off in this build.") }
+        // Earlier worktrees as they are now (R07): ownership and mounts below read the scan.
+        await refreshEarlierWorktrees()
         if case .ambiguous = owner(of: directory) { throw EnvironmentBlockedError(message: Self.ambiguousLocationMessage(directory)) }
         let model = environment(for: directory)
         if let message = policyBlock(model) { throw EnvironmentBlockedError(message: message) }
@@ -1264,10 +1288,57 @@ public final class EnvironmentService {
     /// Worktrees earlier versions made beside other projects' (the shared `~/.bellocode/worktrees/<name>` folder, and a
     /// custom worktree parent before 1.0.3 W10): only this project's own, one by one, never the folder, which other
     /// projects share.
+    ///
+    /// Read from the last scan (R07: the folder may be a large shared one, and this runs on the main actor for every
+    /// project at each location lookup). Folders not scanned yet count as none until the scan, which this requests.
     func earlierOwnWorktrees(_ model: ProjectEnvironment) -> [String] {
+        let folders = earlierFolders(model)
+        if folders.isEmpty { return [] }
+        if let scan = earlierWorktreeScan[model.directory], scan.folders == folders { return scan.worktrees }
+        requestEarlierWorktreeScan()
+        return []
+    }
+
+    /// The earlier folders of `model` other than its current worktree folder.
+    private func earlierFolders(_ model: ProjectEnvironment) -> [String] {
         let current = (worktreeParent(model.directory) as NSString).standardizingPath
         return earlierWorktreeFolders(model.directory).filter { ($0 as NSString).standardizingPath != current }
-            .flatMap { WorkspacePreferences.ownWorktrees(in: $0, projectDirectory: model.directory) }
+    }
+
+    /// Scans every known project's earlier folders off the main actor and keeps the result. Returns the projects whose
+    /// earlier worktrees changed.
+    @discardableResult
+    func refreshEarlierWorktrees() async -> Set<String> {
+        let jobs = models.values.map { (directory: $0.directory, folders: earlierFolders($0)) }
+        let scanned = await Self.scanEarlierWorktrees(jobs, scanner: earlierWorktreeScanner)
+        var changed: Set<String> = []
+        for entry in scanned where models[entry.directory] != nil {
+            let old = earlierWorktreeScan[entry.directory]
+            if old?.worktrees != entry.worktrees { changed.insert(entry.directory) }
+            earlierWorktreeScan[entry.directory] = (entry.folders, entry.worktrees)
+        }
+        earlierWorktreeScan = earlierWorktreeScan.filter { models[$0.key] != nil }
+        return changed
+    }
+
+    /// A lookup found a project whose earlier folders were not scanned: scan soon (coalesced) and, when that finds
+    /// worktrees, write the helper configuration again.
+    private func requestEarlierWorktreeScan() {
+        guard !earlierScanRequested else { return }
+        earlierScanRequested = true
+        tasks.set("earlier-worktrees", Task { [weak self] in
+            guard let self else { return }
+            let changed = await self.refreshEarlierWorktrees()
+            self.earlierScanRequested = false
+            if !changed.isEmpty { self.scheduleConfigWrite() }
+        })
+    }
+
+    @concurrent
+    nonisolated static func scanEarlierWorktrees(
+        _ jobs: [(directory: String, folders: [String])], scanner: @Sendable (String, String) -> [String]
+    ) async -> [(directory: String, folders: [String], worktrees: [String])] {
+        jobs.map { job in (job.directory, job.folders, job.folders.flatMap { scanner($0, job.directory) }) }
     }
 
     /// Makes the worktree folders a project container mounts and returns the mounts that cannot be used, off the main
@@ -1432,6 +1503,8 @@ public final class EnvironmentService {
     /// closed. The problem is published and the write retried.
     private func performConfigWrite() async {
         guard let url = configuration?.execConfigURL else { return }
+        // Earlier worktrees as they are now (R07), before the configuration lists them and their folders are made.
+        await refreshEarlierWorktrees()
         let body = helperConfig()
         // The worktree folders project containers mount (the helper may create a container from this configuration).
         await Self.makeFolders(body.workspaces.compactMap(\.spec).filter { !$0.isShared }.flatMap(\.extraMounts))

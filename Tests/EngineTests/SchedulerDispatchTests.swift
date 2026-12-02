@@ -336,6 +336,83 @@ struct SchedulerDispatchTests {
         #expect(service.task(task.id)?.lastRun?.sessionID == runner.created[1])
     }
 
+    // MARK: W11 (deferred retry and the reused thread's rules)
+
+    /// What the server reports for each thread's rules (nil: the read failed).
+    final class Rules {
+        var values: [SessionID: PermissionBreadth] = [:]
+    }
+
+    /// Runs `task`'s occurrence once with the send failing as offline, so the thread it created is kept for the retry.
+    func deferAfterCreating(_ service: SchedulerService, _ runner: Runner, _ clock: ManualWallClock, _ task: ScheduledTask) async {
+        runner.sendFailures = [EngineError.offline]
+        clock.advance(by: 60)
+        await service.tick()
+        #expect(runner.created.count == 1)
+        #expect(service.deferred.contains(task.id))
+    }
+
+    /// The retry reads the thread it created from the server: still the task's mode, it is reused; other rules (changed
+    /// while opencode was unreachable) or rules that cannot be read get a new thread, and the old one receives nothing.
+    @Test func aDeferredRetryReusesItsThreadOnlyWhileItStillHasTheTasksMode() async throws {
+        for (label, reported, reuses) in [
+            ("unchanged", PermissionBreadth?.some(.mode(.ask)), true), ("widened", .mode(.auto), false),
+            ("narrowed", .mode(.ask), false), ("unreadable", nil, false),
+        ] {
+            let clock = ManualWallClock(start)
+            let (service, runner, _) = try make(clock)
+            let rules = Rules()
+            service.permissionBreadth = { rules.values[$0] }
+            var draft = once("Nightly", at: start.addingTimeInterval(60))
+            draft.permissionMode = label == "narrowed" ? .autoEdit : .ask
+            let task = try await service.create(draft)
+            await deferAfterCreating(service, runner, clock, task)
+            if let reported { rules.values[runner.created[0]] = reported }
+            clock.advance(by: service.deferralRetry)
+            await service.tick()
+            #expect(runner.created.count == (reuses ? 1 : 2), "\(label): threads created")
+            #expect(runner.deliveries.count == 1, "\(label): one delivery")
+            #expect(runner.deliveries.first?.thread == runner.created.last, "\(label): delivered to \(String(describing: runner.deliveries.first?.thread))")
+            #expect(runner.launches.allSatisfy { $0.mode == draft.permissionMode }, "\(label): created with the task's mode")
+            #expect(!service.deferred.contains(task.id))
+        }
+    }
+
+    /// An agent's task whose deferred thread was widened beyond the approved ceiling while opencode was unreachable: the
+    /// retry sends nothing anywhere, records why, and the task asks for the person's approval again (V08's rule).
+    @Test func aDeferredRetryIntoAThreadWidenedBeyondTheCeilingIsRefused() async throws {
+        let clock = ManualWallClock(start)
+        let (service, runner, _) = try make(clock)
+        let rules = Rules()
+        let creator = SessionID("ses_agent")
+        rules.values[creator] = .mode(.ask)
+        service.permissionBreadth = { rules.values[$0] }
+        var cautions: [String?] = []
+        service.needsApproval = { _, caution in cautions.append(caution) }
+        var draft = once("Nightly", at: start.addingTimeInterval(60))
+        draft.permissionMode = .ask
+        draft.approval = .pending
+        draft.createdBy = creator
+        let created = try await service.create(draft)
+        try await service.approve(created.id, digest: created.definition.digest, always: false)
+        #expect(service.task(created.id)?.approvedCeiling == .ask)
+        await deferAfterCreating(service, runner, clock, created)
+        rules.values[runner.created[0]] = .mode(.fullAccess)
+        clock.advance(by: service.deferralRetry)
+        await service.tick()
+        #expect(runner.created.count == 1, "no other thread is created")
+        #expect(runner.deliveries.isEmpty, "the widened thread receives nothing")
+        let refused = service.task(created.id)
+        guard case .failed(let reason) = refused?.lastRun?.outcome else {
+            Issue.record("the refused retry is recorded as failed: \(String(describing: refused?.lastRun?.outcome))")
+            return
+        }
+        #expect(reason.contains("the thread it created for this run") && reason.contains("fullAccess"), "\(reason)")
+        #expect(refused?.approval == .pending, "it waits for approval")
+        #expect(cautions.count == 1)
+        #expect(!service.deferred.contains(created.id))
+    }
+
     // MARK: V04
 
     /// The process dies after the claim was saved and before anything is sent. The next launch finds the claim: the
