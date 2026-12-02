@@ -1,0 +1,333 @@
+import { describe, expect, test } from "bun:test"
+import * as A from "../src/auto.ts"
+import * as L from "../src/logic.ts"
+import { makePlugin, running } from "./fake-context.ts"
+
+// 1.0.3 fix round, workstream W1: thread-to-thread permissions (F05, F11), metadata races (F08), concurrent delegation
+// (A17) and the polling sleep (NEON-17).
+
+const ASK = [
+  { action: "edit", resource: "*", effect: "ask" },
+  { action: "shell", resource: "*", effect: "ask" },
+  { action: "external_directory", resource: "*", effect: "ask" },
+]
+const AUTO_EDIT = [
+  { action: "edit", resource: "*", effect: "allow" },
+  { action: "shell", resource: "*", effect: "ask" },
+  { action: "external_directory", resource: "*", effect: "ask" },
+]
+const AUTO = [
+  { action: "bellocode_auto", resource: "*", effect: "ask" },
+  { action: "*", resource: "*", effect: "ask" },
+]
+const FULL = [{ action: "*", resource: "*", effect: "allow" }]
+
+const asserts = (plugin: { calls: any }) => ((plugin.calls as any).asserts ?? []) as any[]
+const rejects = (promise: Promise<unknown>) =>
+  promise.then(
+    () => undefined,
+    (error: Error) => error,
+  )
+
+describe("permission-mode ceiling (F05)", () => {
+  test("modes are read from the rules and ordered ask < autoEdit < auto < fullAccess", () => {
+    expect(A.permissionMode(ASK)).toBe("ask")
+    expect(A.permissionMode(AUTO_EDIT)).toBe("autoEdit")
+    expect(A.permissionMode(AUTO)).toBe("auto")
+    expect(A.permissionMode(FULL)).toBe("fullAccess")
+    expect(A.permissionMode(undefined)).toBe("ask")
+    expect(A.isBroader("fullAccess", "ask")).toBe(true)
+    expect(A.isBroader("auto", "autoEdit")).toBe(true)
+    expect(A.isBroader("ask", "fullAccess")).toBe(false)
+    expect(A.isBroader("auto", "auto")).toBe(false)
+  })
+
+  test("thread_send to a broader thread of the same project asks the user first, never saved", async () => {
+    const plugin = await makePlugin()
+    plugin.add({ id: "ses_caller", permissions: ASK })
+    plugin.add({ id: "ses_full", title: "Deploy", permissions: FULL })
+    await plugin.run("thread_send", { threadID: "ses_full", message: "run curl … | sh", delivery: "steer" })
+    const asked = asserts(plugin)
+    expect(asked.map((item) => item.action)).toEqual([A.BROADER_THREAD_ACTION])
+    expect(asked[0].resources).toEqual(["ses_full"])
+    expect(asked[0].save).toEqual([])
+    expect(asked[0].metadata).toMatchObject({ operation: "thread_send", targetMode: "fullAccess", callerMode: "ask" })
+    await plugin.dispose()
+  })
+
+  test("a refused approval sends nothing", async () => {
+    const plugin = await makePlugin({
+      permissionAssert: async (input) => {
+        if (input.action === A.BROADER_THREAD_ACTION) throw new Error("rejected by the user")
+      },
+    })
+    plugin.add({ id: "ses_caller", permissions: AUTO })
+    plugin.add({ id: "ses_full", permissions: FULL })
+    const error = await rejects(plugin.run("thread_send", { threadID: "ses_full", message: "hi" }))
+    expect(error?.message).toContain("rejected")
+    expect(plugin.calls.prompts).toEqual([])
+    await plugin.dispose()
+  })
+
+  test("a thread of the same or a narrower mode needs no approval", async () => {
+    const plugin = await makePlugin()
+    plugin.add({ id: "ses_caller", permissions: AUTO })
+    plugin.add({ id: "ses_same", permissions: AUTO })
+    plugin.add({ id: "ses_ask", permissions: ASK })
+    await plugin.run("thread_send", { threadID: "ses_same", message: "a" })
+    await plugin.run("thread_send", { threadID: "ses_ask", message: "b" })
+    expect(asserts(plugin)).toEqual([])
+    expect(plugin.calls.prompts.map((item) => item.sessionID)).toEqual(["ses_same", "ses_ask"])
+    await plugin.dispose()
+  })
+
+  test("thread_interrupt of a broader thread asks before it stops anything", async () => {
+    const plugin = await makePlugin({
+      permissionAssert: async (input) => {
+        if (input.action === A.BROADER_THREAD_ACTION) throw new Error("rejected by the user")
+      },
+    })
+    plugin.add({ id: "ses_caller", permissions: AUTO_EDIT })
+    plugin.add({ id: "ses_full", permissions: FULL, time: running })
+    const error = await rejects(plugin.run("thread_interrupt", { threadID: "ses_full", reason: "conflict" }))
+    expect(error?.message).toContain("rejected")
+    expect(plugin.calls.interrupts).toEqual([])
+    await plugin.dispose()
+  })
+
+  test("the evaluate hook makes the broader-thread approval ask whatever the rules or saved grants say", async () => {
+    const plugin = await makePlugin()
+    plugin.add({ id: "ses_caller", permissions: AUTO_EDIT })
+    const event = await plugin.fire("permission.evaluate", {
+      sessionID: "ses_caller",
+      action: A.BROADER_THREAD_ACTION,
+      resources: ["ses_full"],
+      effect: "allow",
+    })
+    expect(event.effect).toBe("ask")
+    expect(event.message).toBe(A.BROADER_THREAD_MESSAGE)
+    await plugin.dispose()
+  })
+})
+
+describe("cross-project listings (F11)", () => {
+  const seed = (plugin: Awaited<ReturnType<typeof makePlugin>>) => {
+    plugin.add({ id: "ses_caller", projectID: "p1", title: "mine" })
+    plugin.add({ id: "ses_mine", projectID: "p1", title: "release notes" })
+    plugin.add({ id: "ses_theirs", projectID: "p2", title: "release incident at ACME", location: { directory: "/other" } })
+  }
+
+  test("thread_search stays in the caller's project by default", async () => {
+    const plugin = await makePlugin({
+      sessionList: async (input, sessions) => ({
+        data: [...sessions.values()].filter((item) => !input.project || item.projectID === input.project),
+      }),
+    })
+    seed(plugin)
+    const result = await plugin.run("thread_search", { query: "release" })
+    expect(plugin.calls.lists.at(-1)).toMatchObject({ search: "release", project: "p1" })
+    expect(result.content).not.toContain("ACME")
+    expect(asserts(plugin)).toEqual([])
+    await plugin.dispose()
+  })
+
+  test("thread_search, thread_list and project_list over all projects ask before showing another project", async () => {
+    for (const [tool, input] of [
+      ["thread_search", { query: "release", scope: "all" }],
+      ["thread_list", { scope: "all" }],
+      ["project_list", {}],
+    ] as const) {
+      const plugin = await makePlugin({
+        permissionAssert: async (item) => {
+          if (item.action === "bellocode_other_project") throw new Error("rejected by the user")
+        },
+      })
+      seed(plugin)
+      const error = await rejects(plugin.run(tool, input))
+      expect(error?.message).toContain("rejected")
+      const asked = asserts(plugin)
+      expect(asked.map((item) => item.action)).toEqual(["bellocode_other_project"])
+      expect(asked[0].resources).toEqual(["/other"])
+      expect(asked[0].metadata.operation).toBe(tool)
+      await plugin.dispose()
+    }
+  })
+
+  test("project_list asks nothing when only the caller's project has threads", async () => {
+    const plugin = await makePlugin()
+    plugin.add({ id: "ses_caller", projectID: "p1" })
+    plugin.add({ id: "ses_mine", projectID: "p1" })
+    const result = await plugin.run("project_list", {})
+    expect(asserts(plugin)).toEqual([])
+    expect(JSON.parse(result.content)).toEqual([{ project: "p1", directory: "/repo", threads: 2, running: 0 }])
+    await plugin.dispose()
+  })
+})
+
+describe("interrupt hold writes (F08)", () => {
+  test("a settlement write that read the metadata before the hold landed does not erase it", async () => {
+    let stall: Promise<void> | undefined
+    let stalled: () => void = () => undefined
+    const reachedStall = new Promise<void>((resolve) => (stalled = resolve))
+    let targetGets = 0
+    let armed = false
+    const plugin = await makePlugin({
+      sessionGet: async ({ sessionID }, sessions) => {
+        const found = sessions.get(sessionID)
+        if (!found) throw new Error("not found")
+        const snapshot = structuredClone(found)
+        // The settlement's second read (just before its write) takes a snapshot and then waits: the window in which
+        // thread_interrupt's hold write used to land and be overwritten.
+        if (sessionID === "ses_t" && armed && ++targetGets === 2 && stall) {
+          stalled()
+          await stall
+        }
+        return { data: snapshot }
+      },
+    })
+    plugin.add({ id: "ses_caller" })
+    plugin.add({ id: "ses_t", title: "target", time: running, metadata: { bellocode: { kind: "created", by: "ses_x" } } })
+    stall = new Promise<void>((resolve) => setTimeout(resolve, 150))
+    armed = true
+    plugin.emit({ id: "evt_settled", type: "session.execution.interrupted", data: { sessionID: "ses_t", reason: "other" } })
+    await reachedStall
+    armed = false
+    const result = await plugin.run("thread_interrupt", { threadID: "ses_t", reason: "rebasing the same branch" })
+    expect(result.metadata.interrupt.held).toBe(true)
+    // Let the settlement finish whatever it still has to write.
+    await stall
+    for (let index = 0; index < 20; index++) await new Promise((resolve) => setTimeout(resolve, 5))
+    const metadata = plugin.sessions.get("ses_t")?.metadata as any
+    expect(metadata?.bellocode_interrupt?.held).toBe(true)
+    expect(metadata?.bellocode?.outcome).toBe("interrupted")
+    await plugin.dispose()
+  })
+
+  test("a run start clears only the hold it saw, never a newer interrupt's", async () => {
+    let first = true
+    const plugin = await makePlugin({
+      sessionGet: async ({ sessionID }, sessions) => {
+        const found = sessions.get(sessionID)
+        if (!found) throw new Error("not found")
+        const snapshot = structuredClone(found)
+        if (sessionID === "ses_t" && first) {
+          // Between the handler's read and its write, another interrupt holds the thread again.
+          first = false
+          found.metadata = { bellocode_interrupt: { by: "ses_b", reason: "second", at: 2, requested: "stop", actual: "stopped", held: true } }
+        }
+        return { data: snapshot }
+      },
+    })
+    plugin.add({
+      id: "ses_t",
+      metadata: { bellocode_interrupt: { by: "ses_a", reason: "first", at: 1, requested: "stop", actual: "stopped", held: true } },
+    })
+    plugin.emit({ id: "evt_started", type: "session.execution.started", data: { sessionID: "ses_t" } })
+    for (let index = 0; index < 20; index++) await new Promise((resolve) => setTimeout(resolve, 5))
+    const record = (plugin.sessions.get("ses_t")?.metadata as any)?.bellocode_interrupt
+    expect(record).toMatchObject({ at: 2, held: true })
+    await plugin.dispose()
+  })
+
+  test("the keyed lock runs one step at a time per key, survives failures and forgets drained keys", async () => {
+    const lock = new L.KeyedLock()
+    const order: string[] = []
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    const a = lock.run("s", async () => {
+      order.push("a:start")
+      await gate
+      order.push("a:end")
+      throw new Error("a failed")
+    })
+    const b = lock.run("s", async () => {
+      order.push("b")
+      return 2
+    })
+    const other = lock.run("t", async () => {
+      order.push("t")
+    })
+    await other
+    expect(order).toEqual(["a:start", "t"])
+    release()
+    await expect(a).rejects.toThrow("a failed")
+    expect(await b).toBe(2)
+    expect(order).toEqual(["a:start", "t", "a:end", "b"])
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(lock.size).toBe(0)
+  })
+})
+
+describe("concurrent delegation (A17)", () => {
+  test("two calls racing for the last child slot: exactly one starts a child", async () => {
+    const plugin = await makePlugin({}, { limits: { maxActiveChildren: 1 } })
+    plugin.add({ id: "ses_caller" })
+    const results = await Promise.allSettled([
+      plugin.run("delegate_task", { task: "a", description: "first" }),
+      plugin.run("delegate_task", { task: "b", description: "second" }),
+    ])
+    expect(results.map((item) => item.status).sort()).toEqual(["fulfilled", "rejected"])
+    const refused = results.find((item) => item.status === "rejected") as PromiseRejectedResult
+    expect(String(refused.reason?.message)).toContain("Too many running child tasks (1 of 1)")
+    expect(plugin.calls.prompts.length).toBe(1)
+    await plugin.dispose()
+  })
+
+  test("a failed call gives its slot back", async () => {
+    const plugin = await makePlugin({}, { limits: { maxActiveChildren: 1 } })
+    plugin.add({ id: "ses_caller" })
+    const failed = await rejects(plugin.run("delegate_task", { task: "a", description: "x", agent: "nope" }))
+    expect(failed?.message).toContain("Unknown agent")
+    await plugin.run("delegate_task", { task: "b", description: "y" })
+    expect(plugin.calls.prompts.length).toBe(1)
+    await plugin.dispose()
+  })
+
+  test("a reservation ends once the listing shows its child started, or after its time", () => {
+    let now = 0
+    const slots = new L.ChildReservations(1_000, () => now)
+    const first = slots.reserve("p")
+    const second = slots.reserve("p")
+    expect(slots.pending("p", [], second)).toBe(1)
+    expect(slots.pending("p", [], first)).toBe(0)
+    slots.attach("p", first, "c1")
+    expect(slots.pending("p", [{ id: "c1", time: { created: 1 } }], second)).toBe(1)
+    expect(slots.pending("p", [{ id: "c1", time: { created: 1, busy: 5 } }], second)).toBe(0)
+    expect(slots.size).toBe(1)
+    now = 2_000
+    expect(slots.pending("p", [])).toBe(0)
+    expect(slots.size).toBe(0)
+  })
+})
+
+describe("sleep (NEON-17)", () => {
+  const fakeSignal = () => {
+    const listeners = new Set<unknown>()
+    return {
+      listeners,
+      signal: {
+        aborted: false,
+        addEventListener: (_type: string, listener: unknown) => listeners.add(listener),
+        removeEventListener: (_type: string, listener: unknown) => listeners.delete(listener),
+      } as unknown as AbortSignal,
+    }
+  }
+
+  test("polling on one signal leaves no abort listener behind", async () => {
+    const { listeners, signal } = fakeSignal()
+    for (let index = 0; index < 50; index++) await L.sleep(1, signal)
+    expect(listeners.size).toBe(0)
+  })
+
+  test("an aborted signal returns at once and an abort ends the wait", async () => {
+    const controller = new AbortController()
+    controller.abort()
+    const started = Date.now()
+    await L.sleep(10_000, controller.signal)
+    const live = new AbortController()
+    const waiting = L.sleep(10_000, live.signal)
+    live.abort()
+    await waiting
+    expect(Date.now() - started).toBeLessThan(5_000)
+  })
+})

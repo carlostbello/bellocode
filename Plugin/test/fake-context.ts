@@ -29,6 +29,8 @@ export type Overrides = {
   failingReloads?: string[]
   /** `ctx.agent.list` entries (default: opencode's general, build and plan). */
   agents?: Array<{ id: string; mode: string }>
+  /** `ctx.permission.assert`: rejects to deny (default: allowed, recorded in `calls.asserts`). */
+  permissionAssert?: (input: any) => Promise<any>
   /** A fresh copy of server.ts per distinct value: a restarted server, with none of the module's memory. */
   restart?: string
 }
@@ -168,6 +170,7 @@ export async function makePlugin(overrides: Overrides = {}, options: Record<stri
     permission: {
       assert: async (input: any) => {
         ;(calls as any).asserts = [...((calls as any).asserts ?? []), input]
+        if (overrides.permissionAssert) await overrides.permissionAssert(input)
       },
       list: async () => ({ data: [] }),
       reply: async () => undefined,

@@ -74,15 +74,12 @@ function list<T>(value: any): T[] {
   return []
 }
 
-function sleep(ms: number, signal?: AbortSignal) {
-  return new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, ms)
-    signal?.addEventListener("abort", () => {
-      clearTimeout(timer)
-      resolve()
-    })
-  })
-}
+const sleep = L.sleep
+
+/** Every read-modify-write of a session's metadata in this server process, one at a time per session (F08): the
+ *  interrupt hold, the settled summary and clearing the hold. Module-level, because the instance that handles an event
+ *  is not necessarily the one running the tool. Writers in other processes (the app) are covered by their own lock. */
+const metadataLock = new L.KeyedLock()
 
 export default {
   id: "bellocode",
@@ -396,19 +393,45 @@ export default {
       source: { type: "tool", messageID: tool.messageID, id: tool.id },
     })
 
-    /** Resolves the target and asks the user (approval card) when it is in another project. */
-    const reach = async (tool: ToolContext, threadID: string, action: string) => {
+    /** Asks the user (approval card) before an agent sees or acts on other projects' threads (`directories`). */
+    const assertOtherProjects = async (tool: ToolContext, directories: string[], action: string, threadID?: string) => {
+      await ctx.permission.assert({
+        ...invocation(tool),
+        action: "bellocode_other_project",
+        resources: directories,
+        save: directories,
+        metadata: { operation: action, ...(threadID ? { threadID } : {}) },
+      })
+    }
+
+    /** Before a listing shows other projects' threads (titles, folders): the same approval as acting on them (F11). */
+    const revealOtherProjects = async (tool: ToolContext, caller: Session, sessions: Session[], action: string) => {
+      const others = L.otherProjects(caller, sessions)
+      if (others.sessions.length) await assertOtherProjects(tool, others.directories, action)
+    }
+
+    /** Resolves the target and asks the user (approval card) when it is in another project. `acts`: the call drives or
+     *  stops the target, so a target whose permission mode is broader than the caller's also needs the user's approval
+     *  (F05, T3 Code's ceiling); never saved, and Auto always hands it to the user. */
+    const reach = async (tool: ToolContext, threadID: string, action: string, acts = false) => {
       const caller = await get(tool.sessionID)
       const target = await get(threadID)
       const scope = L.scopeOf(caller, target, await ancestors(target))
       if (scope === "other_project") {
-        await ctx.permission.assert({
-          ...invocation(tool),
-          action: "bellocode_other_project",
-          resources: [target.location?.directory ?? target.projectID ?? threadID],
-          save: [target.location?.directory ?? target.projectID ?? threadID],
-          metadata: { operation: action, threadID },
-        })
+        await assertOtherProjects(tool, [target.location?.directory ?? target.projectID ?? threadID], action, threadID)
+      }
+      if (acts && scope !== "self") {
+        const callerMode = A.permissionMode(caller.permissions as A.Rule[] | undefined)
+        const targetMode = A.permissionMode(target.permissions as A.Rule[] | undefined)
+        if (A.isBroader(targetMode, callerMode)) {
+          await ctx.permission.assert({
+            ...invocation(tool),
+            action: A.BROADER_THREAD_ACTION,
+            resources: [target.id],
+            save: [],
+            metadata: { operation: action, threadID: target.id, title: target.title ?? null, targetMode, callerMode },
+          })
+        }
       }
       return { caller, target, scope }
     }
@@ -547,7 +570,11 @@ export default {
         }
         const mode = await modeOfSession(event.sessionID)
         const decided = A.autoEffect(mode, effectIn)
-        if (decided.changed) {
+        if (event.action === A.BROADER_THREAD_ACTION && event.effect === "allow") {
+          // Whatever the caller's rules or saved grants say, the user decides (F05).
+          event.effect = "ask"
+          event.message = A.BROADER_THREAD_MESSAGE
+        } else if (decided.changed) {
           event.effect = decided.effect
           event.message = mode === "unknown" ? A.UNKNOWN_MODE_MESSAGE : A.AUTO_MESSAGE
         }
@@ -574,16 +601,120 @@ export default {
       hooks.executeAfter = true
     }
 
+    // delegate_task slots taken by calls whose child has not started yet (A17). A parent's tool calls all run in its own
+    // location's instance, so one per instance covers them.
+    const reservations = new L.ChildReservations()
+
     // Agent-initiated interrupts: rate limits, cascade cap, de-duplication (in this server process).
     const interruptGuard = new A.InterruptGuard()
     const interrupting = new Map<string, Promise<any>>()
 
-    const writeInterrupt = async (sessionID: string, record: A.InterruptRecord | null) => {
-      const fresh = await get(sessionID)
-      const metadata = { ...(fresh.metadata ?? {}) } as Record<string, unknown>
-      if (record) metadata.bellocode_interrupt = record
-      else delete metadata.bellocode_interrupt
-      await ctx.session.update({ sessionID, metadata })
+    const writeInterrupt = (sessionID: string, record: A.InterruptRecord | null) =>
+      metadataLock.run(sessionID, async () => {
+        const fresh = await get(sessionID)
+        const metadata = { ...(fresh.metadata ?? {}) } as Record<string, unknown>
+        if (record) metadata.bellocode_interrupt = record
+        else delete metadata.bellocode_interrupt
+        await ctx.session.update({ sessionID, metadata })
+      })
+
+    /** Ends the hold `at` names, if it is still the hold on record (a newer interrupt's hold is kept, F08). */
+    const releaseHold = (sessionID: string, at: number) =>
+      metadataLock.run(sessionID, async () => {
+        const fresh = await get(sessionID)
+        const record = (fresh.metadata as any)?.bellocode_interrupt as A.InterruptRecord | undefined
+        if (!record?.held || record.at !== at) return
+        const metadata = { ...(fresh.metadata ?? {}), bellocode_interrupt: { ...record, held: false } }
+        await ctx.session.update({ sessionID, metadata })
+      })
+
+    /** delegate_task after its slot is reserved (`token`); the reservation then follows the child it started. */
+    const delegate = async (input: any, tool: ToolContext, token: number) => {
+      const caller = await get(tool.sessionID)
+      const chain = [caller, ...(await ancestors(caller))]
+      const listed = await children(caller.id)
+      const running = listed.filter(L.isRunning).length + reservations.pending(caller.id, listed, token)
+      const refusal = L.checkDelegate({ callerDepth: L.depthOf(chain), activeChildren: running, limits })
+      if (refusal) fail(refusal)
+      const agentID = (input.agent as string | undefined)?.trim() || "general"
+      const agent = list<any>(await ctx.agent.list({})).find((item) => item.id === agentID)
+      if (!agent) fail(`Unknown agent "${agentID}". Call orchestrator_capabilities for the list.`)
+      if (agent.mode === "primary") fail(`Agent "${agentID}" is a primary agent and cannot run as a child task.`)
+      await ctx.permission.assert({ ...invocation(tool), action: "subagent", resources: [agentID], save: [agentID] })
+      const parsed = L.parseModel(input.model, input.variant)
+      if (parsed && "error" in parsed) fail(parsed.error)
+      // The call's model, else the agent's, else the owner's default for delegated threads (Settings ▸ Models;
+      // read at each call, so a change applies without a restart).
+      const modelDefaultsFile: string | undefined = typeof ctx.options?.modelDefaultsFile === "string" ? ctx.options.modelDefaultsFile : undefined
+      const ownerDefault = modelDefaultsFile ? L.readModelDefaults(() => readFileSync(modelDefaultsFile, "utf8")) : undefined
+      let catalog: any[] | undefined
+      if (!parsed && !agent.model && ownerDefault && ownerDefault !== "thread" && ownerDefault !== "server") {
+        catalog = await Promise.resolve()
+          .then(() => ctx.model.list({}))
+          .then((value: any) => list<any>(value), () => undefined)
+      }
+      const model = parsed ?? agent.model ?? L.childModel(ownerDefault, caller.model, (item) => L.modelUsable(catalog, item)) ?? undefined
+      let directory: string | undefined
+      const made = { threads: [] as string[], worktrees: [] as string[] }
+      if (input.workspace === "worktree") {
+        if (!caller.projectID) fail("This thread has no project, so it cannot get a worktree.")
+        directory = await createWorktree(caller.projectID, made)
+        made.worktrees.push(directory)
+      }
+      const description = L.oneLine(String(input.description), 80)
+      const created = await ctx.session.create({
+        parentID: caller.id,
+        title: description,
+        agent: agentID,
+        ...(model ? { model } : {}),
+        metadata: {
+          bellocode: {
+            kind: "delegated",
+            by: caller.id,
+            description,
+            workspace: directory ? "worktree" : "shared",
+          } satisfies L.BelloMeta,
+        },
+      })
+      const child = (created?.data ?? created) as Session
+      made.threads.push(child.id)
+      reservations.attach(caller.id, token, child.id)
+      // S2: a child inherits the caller's session rules on the server; prompt only once that is confirmed.
+      if (!L.rulesConfirmed(caller.permissions, (await get(child.id)).permissions))
+        fail(`Created child ${child.id}, but the server did not confirm this thread's permission rules for it, so the task was not started.${L.recoveryNote(made)}`)
+      // C1: the child is prompted only once it is confirmed in its worktree (never silently in this checkout).
+      if (directory) await placeIn(child, directory, made)
+      await tool.progress({ sessionID: child.id, status: "running", agent: agentID })
+      await putGuidance(child)
+      await ctx.session.prompt({
+        sessionID: child.id,
+        text: [
+          "You are a delegated child task started by another BelloCode thread. Work only on this task.",
+          "Finish with a concise final message: it is reported to the thread that started you.",
+          "",
+          String(input.task),
+        ].join("\n"),
+      })
+      const seconds = L.clampWait(Number(input.wait ?? 0), limits)
+      if (seconds > 0) {
+        const waited = await waitIdle(child.id, seconds, true, tool.signal)
+        if (waited.settled) {
+          const state = L.taskState(waited.session, await children(child.id))
+          const summary = await summaryOf(child.id)
+          return {
+            content: `Task ${child.id} ${state}.\n\n${summary}\n\n(The same result also arrives as a <subagent> report; do not act on it twice.)`,
+            metadata: { sessionID: child.id, status: state, agent: agentID },
+          }
+        }
+      }
+      return {
+        content: [
+          `Started task ${child.id} (${agentID}${directory ? `, worktree ${directory}` : ""}).`,
+          "You will receive a <subagent> report when it finishes. Do not poll, sleep or duplicate its work.",
+          "Work on something else or end your turn.",
+        ].join(" "),
+        metadata: { sessionID: child.id, status: "running", agent: agentID },
+      }
     }
 
     // MARK: Tools
@@ -629,88 +760,14 @@ export default {
           ["task", "description"],
         ),
         execute: async (input: any, tool: ToolContext) => {
-          const caller = await get(tool.sessionID)
-          const chain = [caller, ...(await ancestors(caller))]
-          const running = (await children(caller.id)).filter(L.isRunning).length
-          const refusal = L.checkDelegate({ callerDepth: L.depthOf(chain), activeChildren: running, limits })
-          if (refusal) fail(refusal)
-          const agentID = (input.agent as string | undefined)?.trim() || "general"
-          const agent = list<any>(await ctx.agent.list({})).find((item) => item.id === agentID)
-          if (!agent) fail(`Unknown agent "${agentID}". Call orchestrator_capabilities for the list.`)
-          if (agent.mode === "primary") fail(`Agent "${agentID}" is a primary agent and cannot run as a child task.`)
-          await ctx.permission.assert({ ...invocation(tool), action: "subagent", resources: [agentID], save: [agentID] })
-          const parsed = L.parseModel(input.model, input.variant)
-          if (parsed && "error" in parsed) fail(parsed.error)
-          // The call's model, else the agent's, else the owner's default for delegated threads (Settings ▸ Models;
-          // read at each call, so a change applies without a restart).
-          const modelDefaultsFile: string | undefined = typeof ctx.options?.modelDefaultsFile === "string" ? ctx.options.modelDefaultsFile : undefined
-          const ownerDefault = modelDefaultsFile ? L.readModelDefaults(() => readFileSync(modelDefaultsFile, "utf8")) : undefined
-          let catalog: any[] | undefined
-          if (!parsed && !agent.model && ownerDefault && ownerDefault !== "thread" && ownerDefault !== "server") {
-            catalog = await Promise.resolve()
-              .then(() => ctx.model.list({}))
-              .then((value: any) => list<any>(value), () => undefined)
-          }
-          const model = parsed ?? agent.model ?? L.childModel(ownerDefault, caller.model, (item) => L.modelUsable(catalog, item)) ?? undefined
-          let directory: string | undefined
-          const made = { threads: [] as string[], worktrees: [] as string[] }
-          if (input.workspace === "worktree") {
-            if (!caller.projectID) fail("This thread has no project, so it cannot get a worktree.")
-            directory = await createWorktree(caller.projectID, made)
-            made.worktrees.push(directory)
-          }
-          const description = L.oneLine(String(input.description), 80)
-          const created = await ctx.session.create({
-            parentID: caller.id,
-            title: description,
-            agent: agentID,
-            ...(model ? { model } : {}),
-            metadata: {
-              bellocode: {
-                kind: "delegated",
-                by: caller.id,
-                description,
-                workspace: directory ? "worktree" : "shared",
-              } satisfies L.BelloMeta,
-            },
-          })
-          const child = (created?.data ?? created) as Session
-          made.threads.push(child.id)
-          // S2: a child inherits the caller's session rules on the server; prompt only once that is confirmed.
-          if (!L.rulesConfirmed(caller.permissions, (await get(child.id)).permissions))
-            fail(`Created child ${child.id}, but the server did not confirm this thread's permission rules for it, so the task was not started.${L.recoveryNote(made)}`)
-          // C1: the child is prompted only once it is confirmed in its worktree (never silently in this checkout).
-          if (directory) await placeIn(child, directory, made)
-          await tool.progress({ sessionID: child.id, status: "running", agent: agentID })
-          await putGuidance(child)
-          await ctx.session.prompt({
-            sessionID: child.id,
-            text: [
-              "You are a delegated child task started by another BelloCode thread. Work only on this task.",
-              "Finish with a concise final message: it is reported to the thread that started you.",
-              "",
-              String(input.task),
-            ].join("\n"),
-          })
-          const seconds = L.clampWait(Number(input.wait ?? 0), limits)
-          if (seconds > 0) {
-            const waited = await waitIdle(child.id, seconds, true, tool.signal)
-            if (waited.settled) {
-              const state = L.taskState(waited.session, await children(child.id))
-              const summary = await summaryOf(child.id)
-              return {
-                content: `Task ${child.id} ${state}.\n\n${summary}\n\n(The same result also arrives as a <subagent> report; do not act on it twice.)`,
-                metadata: { sessionID: child.id, status: state, agent: agentID },
-              }
-            }
-          }
-          return {
-            content: [
-              `Started task ${child.id} (${agentID}${directory ? `, worktree ${directory}` : ""}).`,
-              "You will receive a <subagent> report when it finishes. Do not poll, sleep or duplicate its work.",
-              "Work on something else or end your turn.",
-            ].join(" "),
-            metadata: { sessionID: child.id, status: "running", agent: agentID },
+          // Reserved before the first await, so calls running at the same time count each other's children (A17).
+          const parentID = tool.sessionID
+          const token = reservations.reserve(parentID)
+          try {
+            return await delegate(input, tool, token)
+          } catch (error) {
+            reservations.release(parentID, token)
+            throw error
           }
         },
       },
@@ -831,7 +888,7 @@ export default {
       },
       {
         name: "thread_list",
-        description: "List threads: this project's (default) or all projects', newest first, with their state.",
+        description: "List threads: this project's (default) or all projects' (asks the user first when other projects' threads would be shown), newest first, with their state.",
         input: obj({
           scope: oneOf(["project", "all"], "project (default) or all."),
           includeChildren: bool("Include child tasks (default false)."),
@@ -842,32 +899,49 @@ export default {
           const caller = await get(tool.sessionID)
           const limit = Math.min(50, Math.max(1, Number(input.limit ?? 20)))
           const query: Record<string, unknown> = { limit: 200 }
-          if (input.scope !== "all" && caller.projectID) query.project = caller.projectID
+          const all = input.scope === "all" || !caller.projectID
+          if (!all) query.project = caller.projectID
           let sessions = list<Session>(await ctx.session.list(query))
           if (!input.includeChildren) sessions = sessions.filter((session) => !session.parentID)
           if (input.running) sessions = sessions.filter(L.isRunning)
-          const output = sessions.slice(0, limit).map((session) => describe(session))
+          sessions = sessions.slice(0, limit)
+          // Other projects' titles and folders are shown only with the approval the other cross-project tools need (F11).
+          if (all) await revealOtherProjects(tool, caller, sessions, "thread_list")
+          const output = sessions.map((session) => describe(session))
           return { content: JSON.stringify(output, null, 1) }
         },
       },
       {
         name: "thread_search",
-        description: "Search thread titles across projects.",
-        input: obj({ query: str("Words in the title."), limit: num("Default 10, max 50.") }, ["query"]),
-        execute: async (input: any) => {
+        description: "Search thread titles in this project (default) or in every project (scope all; asks the user first when other projects' threads match).",
+        input: obj(
+          {
+            query: str("Words in the title."),
+            scope: oneOf(["project", "all"], "project (default) or all."),
+            limit: num("Default 10, max 50."),
+          },
+          ["query"],
+        ),
+        execute: async (input: any, tool: ToolContext) => {
+          const caller = await get(tool.sessionID)
           const limit = Math.min(50, Math.max(1, Number(input.limit ?? 10)))
-          const output = list<Session>(await ctx.session.list({ search: String(input.query), limit })).map((session) =>
-            describe(session),
-          )
+          const all = input.scope === "all" || !caller.projectID
+          const query: Record<string, unknown> = { search: String(input.query), limit }
+          if (!all) query.project = caller.projectID
+          const sessions = list<Session>(await ctx.session.list(query))
+          if (all) await revealOtherProjects(tool, caller, sessions, "thread_search")
+          const output = sessions.map((session) => describe(session))
           return { content: JSON.stringify(output, null, 1) }
         },
       },
       {
         name: "project_list",
-        description: "List the projects that have threads, with their directories and thread counts.",
+        description: "List the projects that have threads, with their directories and thread counts. Asks the user first when it would show other projects.",
         input: obj({}),
-        execute: async () => {
+        execute: async (_input: any, tool: ToolContext) => {
+          const caller = await get(tool.sessionID)
           const sessions = list<Session>(await ctx.session.list({ limit: 500 }))
+          await revealOtherProjects(tool, caller, sessions, "project_list")
           const byProject = new Map<string, { project: string; directory?: string; threads: number; running: number }>()
           for (const session of sessions) {
             const key = session.projectID ?? "global"
@@ -913,7 +987,7 @@ export default {
           ["threadID", "message"],
         ),
         execute: async (input: any, tool: ToolContext) => {
-          const { caller, target, scope } = await reach(tool, String(input.threadID), "thread_send")
+          const { caller, target, scope } = await reach(tool, String(input.threadID), "thread_send", true)
           if (scope === "self") fail("That is this thread. Answer directly instead.")
           const from = scope === "descendant" ? "your parent thread" : `thread "${caller.title ?? caller.id}" (${caller.id})`
           // A thread another agent stopped stays stopped until the user resumes it: steering is turned into queueing,
@@ -980,7 +1054,7 @@ export default {
           const reason = A.cleanReason(input.reason)
           if (!reason) fail("Give a reason: the user sees who stopped the thread and why.")
           if (!tool.sessionID) fail("Unattributed interrupt refused: no calling thread.")
-          const { caller, target, scope } = await reach(tool, String(input.threadID), "thread_interrupt")
+          const { caller, target, scope } = await reach(tool, String(input.threadID), "thread_interrupt", true)
           if (scope === "self") fail("Use your own final message to stop; you cannot interrupt yourself.")
           if ((target.time as any)?.archived) fail(`Thread ${target.id} is archived, so it was not interrupted.`)
           const inflight = interrupting.get(target.id)
@@ -1204,11 +1278,14 @@ export default {
       if (!session.parentID && !L.belloMeta(session).kind) return
       const summary = L.oneLine(L.lastReply(await messages(sessionID)), 280)
       // Read the metadata again just before writing and change only the `bellocode` key, so keys other writers set
-      // meanwhile (BelloCode's merge-request links) are not replaced with the copy read before the transcript.
-      const fresh = await get(sessionID)
-      const metadata = { ...(fresh.metadata ?? {}) }
-      metadata.bellocode = { ...L.belloMeta(fresh), summary, outcome, settledAt: Date.now() }
-      await ctx.session.update({ sessionID, metadata })
+      // meanwhile (BelloCode's merge-request links) are not replaced with the copy read before the transcript. Under the
+      // session's lock: an interrupt hold written meanwhile by thread_interrupt is never overwritten (F08).
+      await metadataLock.run(sessionID, async () => {
+        const fresh = await get(sessionID)
+        const metadata = { ...(fresh.metadata ?? {}) }
+        metadata.bellocode = { ...L.belloMeta(fresh), summary, outcome, settledAt: Date.now() }
+        await ctx.session.update({ sessionID, metadata })
+      })
     }
 
     const handle = async (event: any) => {
@@ -1224,7 +1301,7 @@ export default {
           const started = await get(sessionID).catch(() => undefined)
           const record = (started?.metadata as any)?.bellocode_interrupt as A.InterruptRecord | undefined
           const cut = cascading.get(sessionID)
-          if (record?.held && !(cut && cut > Date.now())) await writeInterrupt(sessionID, { ...record, held: false }).catch(() => undefined)
+          if (record?.held && !(cut && cut > Date.now())) await releaseHold(sessionID, record.at).catch(() => undefined)
           // Sessions created before the plugin (or while it reloaded) get their guidance at their next run; with
           // containers, every run refreshes it (image, tools, blocked state).
           if (!guided.has(sessionID) || container) await putGuidance(await get(sessionID)).catch(() => undefined)
