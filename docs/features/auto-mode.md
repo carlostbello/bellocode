@@ -135,7 +135,13 @@ clears the hold and posts a resuming note that starts a run (opencode then deliv
 continuation, not a rollback. `thread_send` to a held thread is queued, never steered, and admitted with
 `resume: false`, so it never wakes the thread or clears the hold (v1.0.1 GF02). A `thread_send` that arrives while an
 interrupt of that thread is still confirming its stop waits for it and is held the same way, even if the hold record
-could not be written (GV08).
+could not be written (GV08). **The app's own wakes respect the hold and the person's Stop (1.0.3, F04):** a merge-request
+event, a push, secret, service or Chrome result posted to a thread whose last run was stopped, or that an interrupt
+holds, is admitted without starting a run (`EngineCore.postSynthetic`, `WakeHold`): the text waits in the transcript
+and the model reads it when the person resumes the thread or sends a message; a scheduled message into such a thread
+is not sent and its run says why. Only Resume bypasses the gate. The plugin's metadata writes (the hold, the settled
+summary, clearing the hold at a run start) run one at a time per session, and a run start clears only the hold it
+read, never a newer one (F08).
 
 ## Verification
 `make test` (Swift Testing, 1,069 tests; new: RiskPolicy 18, AutoReviewer 8, AutoMode 9 + interrupt 2 + audit store 1);

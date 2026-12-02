@@ -96,10 +96,17 @@ public final class OrchestrationService {
     @ObservationIgnored private(set) var appToolListings = 0
     @ObservationIgnored private var started = false
 
+    /// The locations the engine last chose to host (`toolLocations`, before dropping folders that do not exist), for
+    /// noticing a thread in a location without tools.
+    @ObservationIgnored var wantedLocations: Set<String> = []
+    /// Asks the engine for a hosting pass (a thread appeared in, moved to or started in a location without app tools).
+    @ObservationIgnored var locationsNeeded: (@MainActor () -> Void)?
+
     /// The client-MCP server name: tools appear to the agent as `bellocode_app_<tool>`.
     public static let appServerName = "bellocode_app"
-    /// Locations served at once (each holds one WebSocket).
-    public static let maxHostedLocations = 8
+    /// Locations served at once (each holds one WebSocket per client-MCP server). Above it the least recently active
+    /// locations go first; a thread that starts running in one gets it back at once (F01).
+    public static let maxHostedLocations = 32
 
     init(core: EngineCore, store: ProjectionStore, engine: Engine) {
         self.core = core
@@ -154,6 +161,7 @@ public final class OrchestrationService {
         for root in lineages.keys { refreshLineage(root) }
         if oldChildren != graph.children { structureRevision += 1 }
         refreshOpenThreads(Set(graph.nodes.keys))
+        noticeLocations(Set(graph.nodes.keys))
     }
 
     func apply(_ change: ChangeSet) {
@@ -176,6 +184,51 @@ public final class OrchestrationService {
             for root in lineages.keys { refreshLineage(root) }
         }
         refreshOpenThreads(result.nodes)
+        noticeLocations(Set(change.sessions.keys).union(change.statuses.keys))
+    }
+
+    /// A thread created in, moved to or running in a location the engine is not hosting asks for a hosting pass.
+    private func noticeLocations(_ ids: Set<SessionID>) {
+        guard let locationsNeeded else { return }
+        let missing = ids.contains { id in
+            guard let session = graph.sessions[id], session.archivedAt == nil, !session.directory.isEmpty else { return false }
+            return !wantedLocations.contains(session.directory)
+        }
+        if missing { locationsNeeded() }
+    }
+
+    /// Every location a thread of the app can run in (F01): the project folders and the folders of unarchived threads,
+    /// worktrees included, as opencode attaches client-MCP tools to one location only. Running threads' locations first,
+    /// then by the latest thread activity there; at most `maxHostedLocations`.
+    func toolLocations(projects: [String]) -> [String] {
+        Self.toolLocations(
+            projects: projects, sessions: Array(graph.sessions.values),
+            active: Set(graph.nodes.values.filter { $0.ownStatus.isActive }.map(\.id)), limit: Self.maxHostedLocations)
+    }
+
+    nonisolated static func toolLocations(projects: [String], sessions: [Session], active: Set<SessionID>, limit: Int) -> [String] {
+        struct Candidate {
+            var active = false
+            var latest = -Double.infinity
+            var order = Int.max
+        }
+        var candidates: [String: Candidate] = [:]
+        for (index, directory) in projects.enumerated() where !directory.isEmpty {
+            candidates[directory, default: Candidate()].order = min(candidates[directory]?.order ?? .max, index)
+        }
+        for session in sessions where session.archivedAt == nil && !session.directory.isEmpty {
+            var candidate = candidates[session.directory] ?? Candidate()
+            candidate.latest = max(candidate.latest, session.updated.milliseconds)
+            if active.contains(session.id) || session.isRunning { candidate.active = true }
+            candidates[session.directory] = candidate
+        }
+        let ranked = candidates.sorted { lhs, rhs in
+            if lhs.value.active != rhs.value.active { return lhs.value.active }
+            if lhs.value.latest != rhs.value.latest { return lhs.value.latest > rhs.value.latest }
+            if lhs.value.order != rhs.value.order { return lhs.value.order < rhs.value.order }
+            return lhs.key < rhs.key
+        }
+        return ranked.prefix(max(0, limit)).map(\.key)
     }
 
     private func refreshLineage(_ root: SessionID) {
@@ -277,8 +330,8 @@ public final class OrchestrationService {
 
     // MARK: - App-hosted tools (client MCP)
 
-    /// Serves the app tools for these locations (at most `maxHostedLocations`; others are dropped first-in). Tools exist
-    /// only while the app is connected; they vanish when it quits.
+    /// Serves the app tools for these locations (at most `maxHostedLocations`, in the order given; hosts for others
+    /// stop). Tools exist only while the app is connected; they vanish when it quits.
     public func hostAppTools(directories: [String]) async {
         let wanted = Array(directories.prefix(Self.maxHostedLocations))
         for (directory, host) in hosts where !wanted.contains(directory) {

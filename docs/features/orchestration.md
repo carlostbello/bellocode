@@ -44,9 +44,16 @@ Agents panel; the app mounts it as the "Agents" right-panel tab and adds the hea
 - `send_to_user` Markdown the person must read now: a titled quoted card in the transcript (input persists).
 - `orchestrator_capabilities` sub-agents, chat models with variants, limits.
 - App (client MCP): `bellocode_app_open_thread`, `bellocode_app_queue` (list / cancel / steer).
-  The engine hosts the app (and shared Chrome) client-MCP servers for every project on connect and on every
-  project-list change while live, and replaces the hosts when the server connection changes (a supervised restart has
-  a new port and password); v1.0.1 NF01, `ClientMCPEngineTests`, `OrchestrationRealBinaryTests`.
+  opencode attaches a client-MCP server to one location, so the engine hosts the app (and shared Chrome) servers for
+  every location a thread can run in (1.0.3, F01): each project folder and the folder of every unarchived thread,
+  worktrees included, ranked running first, then by latest activity, up to 32 locations (above that the least recently
+  active go; a thread that starts running in one gets it back at once). Hosting passes run on connect, on project-list
+  changes and when a thread appears in, moves to or starts in a location without the tools; folders that no longer
+  exist are skipped. Hosts are replaced when the server connection changes (a supervised restart has a new port and
+  password); v1.0.1 NF01, `AppToolHostingTests`, `AppToolHostingRealBinaryTests` (a git worktree thread and a ninth
+  project each see all 39 app tools on 2.3.2), `OrchestrationRealBinaryTests`. A thread's very first step in a brand-new
+  location can start before its host has connected (not measured); later steps have the tools. Project MCP servers
+  (containers.md) still register for project roots only.
 
 ## Lifecycle, verified on 2.3.0 (10 prompts on `opencode/big-pickle`)
 - Wake once: a child created via `parentID` (plugin or API) posts exactly one `<subagent … state="completed">` report and
@@ -76,7 +83,17 @@ Attribution: plugin tools get `sessionID` from the tool context; client-MCP call
 (unattributed calls are refused). Own descendants: free. Same project: free, including `thread_interrupt` since
 Auto mode (docs/features/auto-mode.md): attributed, with a reason, rate-limited, shown in both threads, target held
 until Resume. Another project: every read/send/wait/interrupt asks (`bellocode_other_project`,
-"always" saves per project). `delegate_task` asserts the native `subagent` permission. App tools: same project only.
+"always" saves per project), and so do `thread_search` and `thread_list` with `scope: all` and `project_list` when they
+would show another project's threads (`thread_search` searches the caller's project by default; 1.0.3, F11).
+**Permission-mode ceiling (1.0.3, F05, T3 Code's rule):** modes are ordered Ask < Auto-edit < Auto < Full access;
+`thread_send` and `thread_interrupt` on a thread whose mode is broader than the caller's ask the person first
+(`bellocode_broader_thread`, never saved: the plugin's evaluate hook turns any allow into ask, and Auto always escalates
+it). `bellocode_app_queue` refuses to steer a broader thread's queue, and `run_scheduled_task_now` refuses a task whose
+run is broader than the caller (orchestration-extras.md). opencode 2.3.2 allows an action no rule names, so the Ask and
+Auto-edit rules name both approvals as `ask` (`PermissionModeRules.pluginApprovals`; threads keep the rules they were
+created with until their mode is set again). `delegate_task` asserts the native `subagent` permission, and reserves its
+child slot before its first await so concurrent calls never exceed the running-children limit (A17). App tools: same
+project only.
 
 ## Guidance
 Instruction entry `bellocode.orchestration` (~900 chars) written by the plugin at `session.created` and at the first run

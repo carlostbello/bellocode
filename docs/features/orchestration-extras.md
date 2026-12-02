@@ -33,12 +33,16 @@ first successful reconcile** (deep review 1, C7): definitions show at once, but 
 live (launch before the server is ready, a reconnect). A run that cannot reach opencode (no endpoint, connection
 refused, 503) keeps its due occurrence (no record, a one-off stays enabled; `SchedulerService.deferred`) and is retried
 30 s later or on the next arm; a rejection, timeout or unknown delivery is recorded as before. Destination: a new thread per run in
-the project, or a message into a thread (queued if running; a deleted thread disables the task). Prompts are prefixed
+the project, or a message into a thread (queued if running; a deleted thread disables the task; a thread whose last
+run was stopped, or that another thread's interrupt holds, is left stopped: the message is not sent and the run is
+recorded as failed with the reason, 1.0.3 F04). Prompts are prefixed
 `[Scheduled task “name”]`. **Permission mode first (S2):** a new-thread run creates the thread with the approved mode's
 rules in the create request, confirmed by the server; if creation or confirmation fails the run fails and nothing is
 sent (no fallback to default rules). An agent's first task in a project is paused behind an approval card (Allow Once / Always in
 This Project / Deny = delete); agents may only change agent-created tasks of their own project and never request a
-permission mode broader than their own. **Approval binding (M6-B, review C2):** a task stores the definition the user
+permission mode broader than their own. `run_scheduled_task_now` runs only a task whose run is no broader than the
+caller's mode (a new thread: the task's mode; a thread: that thread's mode), at most 3 times per calling thread in 10
+minutes (1.0.3, F09); the person runs any task from Settings. **Approval binding (M6-B, review C2):** a task stores the definition the user
 approved (name, prompt, rule, time zone, project, destination, agent, model, permission mode, catch-up) and runs (timer,
 catch-up, Run Now) only while its definition equals it; a mismatch found at run time records a failed run and asks
 again. Any agent change to those fields, or an agent turning a paused task back on, makes it pending and replaces its
