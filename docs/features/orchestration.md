@@ -59,7 +59,17 @@ Agents panel; the app mounts it as the "Agents" right-panel tab and adds the hea
   not listed yet now waits for that listing, at most 10 s: the location is ranked with the running ones meanwhile, the
   message shows as sending and the composer's hint reads "Connecting BelloCode tools…"; after the bound it is sent
   without them (a degraded step, never a lost prompt). Folders that would not be hosted (a thread folder that does not
-  exist) do not wait (1.0.3 W6, `FirstPromptAppToolsTests`). Project MCP servers follow the same locations
+  exist) do not wait (1.0.3 W6, `FirstPromptAppToolsTests`). The wait ends on the condition that means a step has the
+  tools (1.0.3 W7, FV04): opencode asking for the tool list is not it (it registers them about 0.1 s after the answer
+  on 2.3.2), so a location counts as having them once the plugin's view of it (`bellocode.info` → `appTools`, the
+  registry a step's tools come from) lists them; the record is dropped when the host's socket drops. Threads the plugin
+  starts in another location (a `delegate_task` worktree child, a `create_threads` worktree thread) wait the same way
+  before their first prompt, through a module-level registry of each location instance's tool view, bounded by 10 s
+  and only while the app serves its tools; the tool result says when a thread started without them. A thread moved
+  after creation (`delegate_task` creates the child with `parentID`, which opencode's plugin API places in the caller's
+  folder, then moves it) follows opencode's `session.moved` event: the engine updates its folder, project and subpath,
+  which asks for a hosting pass there (1.0.3 W7, FV01; `AppToolHostingRealBinaryTests`: a moved session gets the 39
+  app tools in its worktree with no resync). Project MCP servers follow the same locations
   (containers.md).
 
 ## Lifecycle, verified on 2.3.0 (10 prompts on `opencode/big-pickle`)
