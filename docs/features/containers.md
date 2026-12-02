@@ -26,6 +26,10 @@ docker-only mode, as one filtered `docker` command; opencode stays a native host
 - **EnvironmentService** (Engine, `@MainActor`, owned tasks, generation-checked): runtime polling and events, one
   `ProjectEnvironment` per project, helper configuration, idle stop, reaper, ports, file-watch bridge, secrets, setup
   scripts, MCP registration (project and global), stacks, services, caches, policy, network, prune, the self-check.
+  Idle stop needs a known zero: an exec count that could not be read (a failed inspection, more exec records than are
+  inspected) counts as busy, and the project is idle only after the stop succeeded (1.0.3 A12). Global MCP list
+  changes run one at a time and remove by server ID (1.0.3 A11). The filtered Docker endpoint bounds every part of a
+  chunked body, trailers included (8 KiB, NEON-07); refused requests carry a stable ID for the pane's rows (A23).
 
 ## Execution modes ([execution-modes.md](execution-modes.md))
 
