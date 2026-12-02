@@ -282,9 +282,12 @@ final class FakeMergeRequestHost: MergeRequestHost {
 
     /// When set, posting a wake fails with it (a lost answer, the server away).
     var wakeError: (any Error)?
-    func wake(_ sessionID: SessionID, text: String, url: String) async throws {
+    /// When set, wakes are posted into a held thread (FV03).
+    var wakeHold: WakeHold?
+    func wake(_ sessionID: SessionID, text: String, url: String) async throws -> WakeHold? {
         if let wakeError { throw wakeError }
         wakes.append((sessionID, text))
+        return wakeHold
     }
     func pause(_ sessionID: SessionID) -> MergeRequestPause {
         onPause?()
@@ -341,6 +344,34 @@ struct MergeRequestServiceTests {
         #expect(service.nextPollDate(thread, GitLabFixtures.ref.url) == nil)
         #expect(host.links[thread]?.first?.watching == false)
         for (_, text) in host.wakes { #expect(!text.contains("SENTINEL"), "the token never reaches a wake") }
+        service.shutdown()
+    }
+
+    /// FV03: a wake posted into a thread the person stopped did not start it: logged as held, not delivered, and not
+    /// counted as a wake toward the budget; the next wake into a running-again thread is a normal delivery.
+    @Test func aWakeIntoAStoppedThreadIsLoggedAsHeld() async throws {
+        let (service, clock, host, transport) = try await make()
+        GitLabFixtures.install(transport, mr: GitLabFixtures.mr(), jobs: GitLabFixtures.jobs([("unit", "running")]))
+        try await service.setWatching(GitLabFixtures.ref, for: thread, true)
+        await service.waitForFetches()
+        await service.pollDue()
+        host.wakeHold = .stopped
+        GitLabFixtures.install(transport, mr: GitLabFixtures.mr(pipelineStatus: "failed"), jobs: GitLabFixtures.jobs([("unit", "failed")]))
+        clock.advance(by: 120)
+        await service.pollDue()
+        try #require(host.wakes.count == 1, "the update is posted (it waits in the transcript)")
+        await service.loadWakeLog(thread, GitLabFixtures.ref.url)
+        let held = try #require(service.wakeLog(thread, GitLabFixtures.ref.url).first)
+        #expect(held.outcome == .held)
+        #expect(held.summary.contains("not started") && held.summary.contains("it was stopped"), "\(held.summary)")
+        #expect(service.watch(thread, GitLabFixtures.ref.url)?.wakes == 0, "nothing ran, so no wake is counted")
+        host.wakeHold = nil
+        GitLabFixtures.install(transport, mr: GitLabFixtures.mr(pipelineStatus: "failed"), jobs: GitLabFixtures.jobs([("unit", "failed")]), approvals: GitLabFixtures.approvals(["mara"]))
+        clock.advance(by: 120)
+        await service.pollDue()
+        await service.loadWakeLog(thread, GitLabFixtures.ref.url)
+        #expect(service.wakeLog(thread, GitLabFixtures.ref.url).first?.outcome == .delivered)
+        #expect(service.watch(thread, GitLabFixtures.ref.url)?.wakes == 1)
         service.shutdown()
     }
 
@@ -779,8 +810,11 @@ struct ExtrasToolTests {
         let second = await fixture.call("schedule_task", ["name": "Ping", "prompt": "p", "everyMinutes": 30], session: session.id)
         #expect(second.text.hasPrefix("Scheduled “Ping”"))
         #expect(await engine.core.appRequests().isEmpty)
-        // A broader permission mode than the caller's is refused; a bad weekday too.
-        let broad = await fixture.call("schedule_task", ["name": "X", "prompt": "p", "everyMinutes": 30, "permissionMode": "fullAccess"], session: session.id)
+        // A broader permission mode than the caller's is refused. The caller above has no mode, which opencode allows
+        // everything (FV02), so the narrower caller here is an Ask thread.
+        let narrow = try await engine.createThread(in: "/tmp/mock-extras", title: "narrow", permissionMode: .ask)
+        try await waitUntil("graph") { engine.orchestration.node(narrow.id) != nil }
+        let broad = await fixture.call("schedule_task", ["name": "X", "prompt": "p", "everyMinutes": 30, "permissionMode": "fullAccess"], session: narrow.id)
         #expect(broad.isError)
         let list = await fixture.call("list_scheduled_tasks", [:], session: session.id)
         #expect(list.text.contains("Nightly triage") && list.text.contains("Ping"))

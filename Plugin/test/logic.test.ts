@@ -126,6 +126,14 @@ describe("text", () => {
     expect(leaf.length).toBeLessThan(2400)
   })
 
+  // FV05: Full access (the default for new threads) reaches other projects without a card, as T3 Code does; the
+  // guidance and the cross-project tools say exactly that.
+  test("guidance says when other projects ask", () => {
+    const text = L.guidance({ depth: 0, limits: L.DEFAULT_LIMITS, delegated: false })
+    expect(text).toContain("other projects need the user's approval unless this thread runs in Full access")
+    expect(text).toContain("broader than yours always does")
+  })
+
   test("app tools are recognised by namespace or id", () => {
     expect(L.isAppTool({ id: "bellocode_app_html_render" })).toBe(true)
     expect(L.isAppTool({ name: "html_render", options: { namespace: "bellocode_app" } })).toBe(true)

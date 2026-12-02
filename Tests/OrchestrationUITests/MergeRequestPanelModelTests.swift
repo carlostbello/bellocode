@@ -14,7 +14,7 @@ final class PanelHost: MergeRequestHost {
         links[sessionID] = updated
         return updated
     }
-    func wake(_ sessionID: SessionID, text: String, url: String) async throws {}
+    func wake(_ sessionID: SessionID, text: String, url: String) async throws -> WakeHold? { nil }
     func pause(_ sessionID: SessionID) -> MergeRequestPause { .none }
     func checkout(of sessionID: SessionID) async -> (remote: String, branch: String)? { ("git@gitlab.corp.test:team/app.git", "feat/parser") }
 }

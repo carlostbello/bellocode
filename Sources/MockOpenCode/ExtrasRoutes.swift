@@ -44,7 +44,7 @@ extension MockOpenCodeServer {
                 }
                 let hold = body["resume"]?.boolValue == false
                 let inboxID = self.admitSynthetic(
-                    to: session.id, text: text, description: nil, metadata: body["metadata"] ?? .object([]), hold: hold)
+                    to: session.id, text: text, description: body["description"]?.stringValue, metadata: body["metadata"] ?? .object([]), hold: hold)
                 return .json(["data": ["id": .string(inboxID), "sessionID": .string(session.id), "type": "synthetic"]])
             }
         case ("POST", "generate"):
@@ -86,6 +86,12 @@ extension MockOpenCodeServer {
     public var syntheticTexts: [String] { state.syntheticLog }
 
     /// Synthetic texts with whether each was admitted without a run (`resume: false`): what a wake did to a thread.
+    /// The `description` of the first synthetic message whose text contains `fragment` (nil: none, or no description).
+    public func syntheticDescription(containing fragment: String) -> String? {
+        guard let index = state.syntheticLog.firstIndex(where: { $0.contains(fragment) }), index < state.syntheticDescriptions.count else { return nil }
+        return state.syntheticDescriptions[index]
+    }
+
     public var syntheticDeliveries: [(text: String, held: Bool)] { Array(zip(state.syntheticLog, state.syntheticHeldLog)).map { (text: $0.0, held: $0.1) } }
 
     /// Every session environment set through `PUT /api/session/{id}/environment` (tests: what agent shells receive).

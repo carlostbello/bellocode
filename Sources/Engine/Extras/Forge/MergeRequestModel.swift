@@ -724,6 +724,8 @@ public struct MergeRequestWakeLogEntry: Hashable, Sendable, Codable, Identifiabl
     public enum Outcome: String, Hashable, Sendable, Codable {
         /// The thread was woken.
         case delivered
+        /// Posted into a held (stopped) thread without starting a run: it waits for the person (FV03).
+        case held
         /// The thread was settled: recorded, not woken.
         case absorbed
         /// The budget was spent: waiting.

@@ -104,6 +104,11 @@ export function belloMeta(session: SessionLike): BelloMeta {
   return raw && typeof raw === "object" ? (raw as BelloMeta) : {}
 }
 
+/** The thread's last run was stopped and nothing has run since (`WakeHold.stopped` in Swift, FV03). */
+export function isStopped(session: SessionLike): boolean {
+  return !isRunning(session) && session.outcome === "interrupted"
+}
+
 export function isRunning(session: SessionLike): boolean {
   const busy = session.time?.busy
   if (busy == null) return false
@@ -219,7 +224,8 @@ export type Scope = "self" | "descendant" | "same_project" | "other_project"
 
 /**
  * How `target` relates to `caller`. `ancestors(target)` is the target's ancestor chain (parent first). Agents act freely
- * on their own descendants and on threads of their own project; other projects need the user's approval.
+ * on their own descendants and on threads of their own project; other projects need the user's approval, except in Full
+ * access (and for a thread without a permission mode), which opencode lets do everything (FV05).
  */
 export function scopeOf(caller: SessionLike, target: SessionLike, targetAncestors: readonly SessionLike[]): Scope {
   if (caller.id === target.id) return "self"
@@ -317,7 +323,7 @@ export function guidance(input: { readonly depth: number; readonly limits: Limit
       ? "- delegate_task starts a child agent on a self-contained task (give it all context). You are woken with a <subagent> report when it finishes: do not poll, sleep or wait in a loop. task_status / task_cancel manage it; thread_send to the child sends a follow-up."
       : "- You cannot delegate further (depth limit). Do the work yourself.",
     "- create_threads fans work out into new top-level threads the user sees in the sidebar.",
-    "- thread_list, thread_search, thread_read, thread_send, thread_wait, thread_interrupt work with other threads of this project; other projects need the user's approval, and so does sending to or stopping a thread whose permission mode is broader than yours. thread_interrupt needs a reason, is shown to the user in both threads and is rate-limited.",
+    "- thread_list, thread_search, thread_read, thread_send, thread_wait, thread_interrupt work with other threads of this project; other projects need the user's approval unless this thread runs in Full access, and sending to or stopping a thread whose permission mode is broader than yours always does. thread_interrupt needs a reason, is shown to the user in both threads and is rate-limited.",
     "- send_to_user shows the user something they must read now (a draft, a decision, a summary).",
     "Use these only when parallel or separate work clearly helps; small tasks are faster done directly.",
     ...extrasGuidance,
@@ -420,6 +426,44 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 /** Runs async work one at a time per key (F08: every read-modify-write of one session's metadata in this server
  *  process). A failed step does not block the next. Keys are dropped once their chain drains, so it stays bounded by
  *  the work in flight. */
+/** Each location instance's view of the app's tools there, by directory (FV04). A thread the plugin starts in another
+ *  location (a delegated child moved into a worktree, a created thread in its own worktree) is prompted from the
+ *  caller's instance, so that instance asks the target location's instance, through this module-level registry, whether
+ *  opencode has the app's tools there yet: its `ctx.tool.list()` is the registry a step's tools come from. */
+export class AppToolProbes {
+  private probes = new Map<string, () => Promise<number>>()
+
+  /** Registers a location's probe (the number of app tools it has); returns the unregister function. */
+  register(directory: string, probe: () => Promise<number>): () => void {
+    this.probes.set(directory, probe)
+    return () => {
+      if (this.probes.get(directory) === probe) this.probes.delete(directory)
+    }
+  }
+
+  /** App tools in `directory` (0 when its location is not loaded yet or the probe fails). */
+  async count(directory: string | undefined): Promise<number> {
+    const probe = directory ? this.probes.get(directory) : undefined
+    if (!probe) return 0
+    try {
+      return await probe()
+    } catch {
+      return 0
+    }
+  }
+
+  /** Waits until `directory` has app tools ("ready"), at most `ms` ("timeout"). */
+  async wait(directory: string, ms: number, poll = 50, signal?: AbortSignal): Promise<"ready" | "timeout"> {
+    const deadline = Date.now() + ms
+    for (;;) {
+      if ((await this.count(directory)) > 0) return "ready"
+      const left = deadline - Date.now()
+      if (left <= 0 || signal?.aborted) return "timeout"
+      await sleep(Math.min(poll, left), signal)
+    }
+  }
+}
+
 export class KeyedLock {
   private chains = new Map<string, Promise<unknown>>()
 

@@ -138,6 +138,24 @@ struct ReducerTests {
         #expect(merged.created == Fixtures.t(50))
     }
 
+    /// FV01: opencode reports a move after creation (delegate_task's worktree children) with `session.moved`; the
+    /// thread's folder follows it, so hosting and the header see the worktree without a resync.
+    @Test func aMovedSessionTakesItsNewLocation() {
+        var state = ProjectionState()
+        var reduction = Reduction()
+        state.putSession(Fixtures.session("ses_1"), into: &reduction)
+        let frame = #"{"id":"evt_move","created":90,"type":"session.moved","durable":{"aggregateID":"ses_1","seq":3,"version":1},"data":{"sessionID":"ses_1","location":{"directory":"/repo-wt/child"},"projectID":"prj_1","subpath":""}}"#
+        let moved = EventReducer.reduce(OpenCodeEventDecoder().decode(Data(frame.utf8)), into: &state, now: now)
+        #expect(state.sessions["ses_1"]?.directory == "/repo-wt/child")
+        #expect(state.sessions["ses_1"]?.projectID == ProjectID("prj_1"))
+        #expect(state.sessions["ses_1"]?.subpath == nil)
+        #expect(moved.writes.sessions.map(\.id) == [SessionID("ses_1")], "the move is persisted and published")
+        // A move of a session the app does not know yet fetches it.
+        let unknown = #"{"id":"evt_move2","created":91,"type":"session.moved","durable":{"aggregateID":"ses_2","seq":1,"version":1},"data":{"sessionID":"ses_2","location":{"directory":"/x"},"projectID":"prj_1"}}"#
+        let fetch = EventReducer.reduce(OpenCodeEventDecoder().decode(Data(unknown.utf8)), into: &state, now: now)
+        #expect(fetch.effects.contains { if case .fetchSession(let id) = $0 { id == SessionID("ses_2") } else { false } })
+    }
+
     @Test func promptFromElsewhereQueuesThenDelivers() {
         var state = ProjectionState()
         var reduction = Reduction()

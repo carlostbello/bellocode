@@ -39,9 +39,13 @@ extension MockOpenCodeServer {
             "maxDepth": 2, "maxActiveChildren": 6, "maxCreate": 8, "maxWaitSeconds": 45, "readMaxMessages": 20,
             "readMaxChars": 12000,
         ]
+        // Like the real plugin's `ctx.tool.list()`: a client-MCP server's tools appear once opencode has their list (after
+        // the `tools/list` answer), named `<server>_<tool>`.
+        let appTools = clientMCPConnections().filter { $0.directory == directory && $0.initialized && $0.name == "bellocode_app" }
+            .last?.tools.map { JSONValue.object([("id", .string("bellocode_app_" + $0)), ("codemode", .bool(false))]) } ?? []
         let output: JSONValue = [
             "contract": 2, "plugin": "bellocode", "location": directory.map(JSONValue.string) ?? .null, "limits": limits,
-            "tools": .array(Self.orchestrationTools.map(JSONValue.string)),
+            "tools": .array(Self.orchestrationTools.map(JSONValue.string)), "appTools": .array(appTools),
         ]
         return .response(.json(["output": output]))
     }

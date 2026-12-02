@@ -39,7 +39,9 @@ Agents panel; the app mounts it as the "Agents" right-panel tab and adds the hea
 - `thread_list`, `thread_search` (titles), `project_list`, `thread_read` (bounded: 20 messages, 12,000 chars).
 - `thread_send` (queue|steer, prefixed "[Message from …]"), `thread_wait` (≤ 45 s), `thread_interrupt` (cascades).
   To a thread another agent interrupted (held), `thread_send` queues without waking it (`resume: false`; GF02), and a
-  send during an interrupt still in flight waits for it and is held too (GV08).
+  send during an interrupt still in flight waits for it and is held too (GV08). To a thread whose last run the person
+  stopped, another thread's `thread_send` is posted the same way, without starting it; a parent may still restart its
+  own child (1.0.3 W7, FV03).
 - `pending_requests` list approvals in self + descendants; deny a child's request. Agents can never approve.
 - `send_to_user` Markdown the person must read now: a titled quoted card in the transcript (input persists).
 - `orchestrator_capabilities` sub-agents, chat models with variants, limits.
@@ -57,7 +59,17 @@ Agents panel; the app mounts it as the "Agents" right-panel tab and adds the hea
   not listed yet now waits for that listing, at most 10 s: the location is ranked with the running ones meanwhile, the
   message shows as sending and the composer's hint reads "Connecting BelloCode tools…"; after the bound it is sent
   without them (a degraded step, never a lost prompt). Folders that would not be hosted (a thread folder that does not
-  exist) do not wait (1.0.3 W6, `FirstPromptAppToolsTests`). Project MCP servers follow the same locations
+  exist) do not wait (1.0.3 W6, `FirstPromptAppToolsTests`). The wait ends on the condition that means a step has the
+  tools (1.0.3 W7, FV04): opencode asking for the tool list is not it (it registers them about 0.1 s after the answer
+  on 2.3.2), so a location counts as having them once the plugin's view of it (`bellocode.info` → `appTools`, the
+  registry a step's tools come from) lists them; the record is dropped when the host's socket drops. Threads the plugin
+  starts in another location (a `delegate_task` worktree child, a `create_threads` worktree thread) wait the same way
+  before their first prompt, through a module-level registry of each location instance's tool view, bounded by 10 s
+  and only while the app serves its tools; the tool result says when a thread started without them. A thread moved
+  after creation (`delegate_task` creates the child with `parentID`, which opencode's plugin API places in the caller's
+  folder, then moves it) follows opencode's `session.moved` event: the engine updates its folder, project and subpath,
+  which asks for a hosting pass there (1.0.3 W7, FV01; `AppToolHostingRealBinaryTests`: a moved session gets the 39
+  app tools in its worktree with no resync). Project MCP servers follow the same locations
   (containers.md).
 
 ## Lifecycle, verified on 2.3.0 (10 prompts on `opencode/big-pickle`)
@@ -87,20 +99,31 @@ confirm refuses to send until the mode is chosen again.
 Attribution: plugin tools get `sessionID` from the tool context; client-MCP calls from `_meta["ai.opencode/sessionID"]`
 (unattributed calls are refused). Own descendants: free. Same project: free, including `thread_interrupt` since
 Auto mode (docs/features/auto-mode.md): attributed, with a reason, rate-limited, shown in both threads, target held
-until Resume. Another project: every read/send/wait/interrupt asks (`bellocode_other_project`,
-"always" saves per project), and so do `thread_search` and `thread_list` with `scope: all` and `project_list` when they
-would show another project's threads (`thread_search` searches the caller's project by default; 1.0.3, F11).
+until Resume. Another project: every read/send/wait/interrupt goes through `bellocode_other_project`, and so do
+`thread_search` and `thread_list` with `scope: all` and `project_list` when they would show another project's threads
+(`thread_search` searches the caller's project by default; 1.0.3, F11). The thread's mode decides (1.0.3 W7, FV05):
+Ask and Auto-edit ask ("always" saves per project), Auto's policy always asks, and Full access (the default for new
+threads) and a thread without a mode allow it without a card, as T3 Code's full access does. The plugin's guidance and
+tool descriptions say so.
 **Permission-mode ceiling (1.0.3, F05, T3 Code's rule):** modes are ordered Ask < Auto-edit < Auto < Full access;
 `thread_send` and `thread_interrupt` on a thread whose mode is broader than the caller's ask the person first
 (`bellocode_broader_thread`, never saved: the plugin's evaluate hook turns any allow into ask, and Auto always escalates
 it). `bellocode_app_queue` refuses to steer a broader thread's queue, and `run_scheduled_task_now` refuses a task whose
-run is broader than the caller (orchestration-extras.md). opencode 2.3.2 allows an action no rule names, so the Ask and
+run is broader than the caller (orchestration-extras.md). Breadth is what opencode allows (1.0.3 W7, FV02): a thread
+with no session rules (Move Changes to New Worktree, a scheduled run left at "Project default", and what those start) is
+allowed everything by opencode 2.3.2 and ranks with Full access, as a target and as a caller; BelloCode's opencode
+configuration sets no default rules of its own. Rules that are not a mode's fail closed (broadest as a target, narrowest
+as a caller). Breadth is read from the server's rules (`PermissionBreadth`, `Plugin/src/auto.ts` `ceilingMode`), so a
+mode-less target needs the person's approval like a Full-access one. A delegated child carries its parent's rules, so
+following it up never needs one. opencode 2.3.2 allows an action no rule names, so the Ask and
 Auto-edit rules name both approvals as `ask` (`PermissionModeRules.pluginApprovals`). opencode keeps each thread's
 rules, so after every rebuild (launch, reconnect, server restart) the engine brings a thread whose stored rules an
 earlier version wrote up to its mode's current rules (`PermissionModeRules.upgraded`: the mode and the agent's
 restrictions are kept; saved project grants are not session rules and still apply). Each such thread takes its place in
-the policy chain first, so a send waits for its upgrade, and one the server does not confirm refuses to send until the
-mode is chosen again (1.0.3 W6, `PermissionRulesUpgradeRealBinaryTests`: a thread created with the 1.0.2 Ask rules asks
+the policy chain first, so a send waits for its upgrade. The result is read back up to three times; only a read that
+shows other rules (the write was not applied) makes the thread refuse to send until the mode is chosen again or a
+later rebuild upgrades it. When no read succeeds (the connection dropped after the write), the thread is not blocked,
+since its rules are its mode's, old or new, and the next rebuild settles it (1.0.3 W7, FV06) (1.0.3 W6, `PermissionRulesUpgradeRealBinaryTests`: a thread created with the 1.0.2 Ask rules asks
 for `bellocode_other_project` after a relaunch, and a saved "always" for another project still applies). `delegate_task` asserts the native `subagent` permission, and reserves its
 child slot before its first await so concurrent calls never exceed the running-children limit (A17). App tools: same
 project only.

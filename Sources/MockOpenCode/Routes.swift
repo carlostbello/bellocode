@@ -32,6 +32,7 @@ struct ServerState: Sendable {
     var syntheticLog: [String] = []
     /// For each entry of `syntheticLog`: admitted with `resume: false` (no run started).
     var syntheticHeldLog: [Bool] = []
+    var syntheticDescriptions: [String?] = []
     /// `PUT /session/{id}/environment` variables, by session (in memory only, as on the real server).
     var environments: [String: [String: String]] = [:]
 

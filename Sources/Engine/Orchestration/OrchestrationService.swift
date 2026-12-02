@@ -109,9 +109,11 @@ public final class OrchestrationService {
     public private(set) var awaitingTools: [String: Int] = [:]
     /// How long a first prompt waits for the tools in its location before it is sent without them.
     @ObservationIgnored var appToolsWait: Duration = .seconds(10)
+    /// How long the plugin's view of a location is polled for the tools after opencode asked for them.
+    @ObservationIgnored var appToolsConfirmLimit: Duration = .seconds(5)
 
     /// The client-MCP server name: tools appear to the agent as `bellocode_app_<tool>`.
-    public static let appServerName = "bellocode_app"
+    public nonisolated static let appServerName = "bellocode_app"
     /// Locations served at once (each holds one WebSocket per client-MCP server). Above it the least recently active
     /// locations go first; a thread that starts running in one gets it back at once (F01).
     public static let maxHostedLocations = 32
@@ -353,6 +355,7 @@ public final class OrchestrationService {
         for (directory, host) in hosts where !wanted.contains(directory) {
             hosts[directory] = nil
             listedLocations.remove(directory)
+            tasks.cancel("confirm-tools:\(directory)")
             await host.stop()
         }
         guard let client = try? await core.currentClient() else { return }
@@ -361,6 +364,7 @@ public final class OrchestrationService {
             let stale = hosts
             hosts = [:]
             listedLocations.subtract(stale.keys)
+            for directory in stale.keys { tasks.cancel("confirm-tools:\(directory)") }
             hostsConnection = client.connection
             for host in stale.values { await host.stop() }
         }
@@ -369,21 +373,69 @@ public final class OrchestrationService {
                 name: Self.appServerName, directory: directory, dialer: WebSocketClientMCPDialer(connection: client.connection),
                 provider: AppToolProvider(service: self))
             hosts[directory] = host
+            await host.observeState { [weak self] state in
+                // Only a dropped socket (it then waits to redial) or a stop; never the start's own idle/connecting.
+                switch state {
+                case .waiting, .stopped: Task { @MainActor [weak self] in self?.hostDisconnected(directory, host: host) }
+                case .idle, .connecting, .connected: break
+                }
+            }
             await host.start()
         }
     }
 
     public var hostedDirectories: [String] { Array(hosts.keys).sorted() }
 
-    /// opencode listed the app tools at `directory`: steps there have them; prompts waiting for them go.
+    /// opencode asked for the app tools at `directory`. That is not yet the moment a step there has them: opencode
+    /// registers them after our answer (about 0.1 s later on 2.3.2, FV04). The location counts as having the tools once
+    /// the plugin's view of it (`bellocode.info` → `appTools`, the registry a step's tools are taken from) lists them.
     func appToolsListed(directory: String) {
         appToolListings += 1
-        guard hosts[directory] != nil else { return }
-        listedLocations.insert(directory)
-        for waiter in (toolWaiters[directory] ?? [:]).values { waiter.yield() }
+        guard let host = hosts[directory] else { return }
+        let core = self.core
+        let limit = appToolsConfirmLimit
+        tasks.set(
+            "confirm-tools:\(directory)",
+            Task { [weak self] in
+                let confirmed = await Self.confirmAppTools(in: directory, limit: limit) { try await core.currentClient() }
+                guard let self, !Task.isCancelled, confirmed, self.hosts[directory] === host else { return }
+                self.listedLocations.insert(directory)
+                for waiter in (self.toolWaiters[directory] ?? [:]).values { waiter.yield() }
+            })
     }
 
-    /// Whether opencode has the app tools at `directory` (listed since its host started).
+    /// Polls the plugin at `directory` until it lists an app tool (true), or `limit` passes (false). A plugin that does
+    /// not report `appTools`, or a server without the plugin, cannot confirm: opencode's request for the list is then
+    /// the best signal there is (true).
+    nonisolated static func confirmAppTools(
+        in directory: String, limit: Duration, client: @Sendable () async throws -> OpenCodeClient
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + limit
+        while !Task.isCancelled {
+            do {
+                let info = try await client().orchestrationInfo(directory: directory, attempts: 1)
+                guard let tools = info.appTools else { return true }
+                if tools.contains(where: { $0.id.hasPrefix(appServerName + "_") }) { return true }
+            } catch let error as BrowserRPCError {
+                // The location is still activating (`rpc.unavailable`): ask again. Anything else: no plugin to ask.
+                guard case .rpc(let type, _) = error, type.hasSuffix("unavailable") else { return true }
+            } catch {
+                return false
+            }
+            guard ContinuousClock.now < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return false
+    }
+
+    /// The host at `directory` lost its socket: opencode dropped the tools there until it lists them again.
+    private func hostDisconnected(_ directory: String, host: ClientMCPHost) {
+        guard hosts[directory] === host else { return }
+        listedLocations.remove(directory)
+        tasks.cancel("confirm-tools:\(directory)")
+    }
+
+    /// Whether opencode has the app tools at `directory` (the plugin listed them since its host connected).
     public func hasAppTools(in directory: String) -> Bool { listedLocations.contains(directory) }
 
     /// Whether a first prompt in `directory` is waiting for the app tools there (the composer says so).
@@ -462,11 +514,11 @@ public final class OrchestrationService {
         // Steering pushes a queued prompt into another thread's current run: not for a thread whose permission mode is
         // broader than the caller's (F05, the plugin's thread_send ceiling).
         if action == "steer", node.id != caller {
-            let own = await core.knownSession(caller)?.permissionMode
-            let target = await core.knownSession(node.id)?.permissionMode
+            let own = await core.permissionBreadth(caller)
+            let target = await core.permissionBreadth(node.id)
             if PermissionCeiling.isBroader(target, than: own) {
                 return .error(
-                    "\"\(node.title)\" runs with a broader permission mode (\((target ?? .ask).rawValue)) than this thread (\((own ?? .ask).rawValue)), so only the user can steer its queue.")
+                    "\"\(node.title)\" runs with broader permissions (\(target?.label ?? "unknown")) than this thread (\(own?.label ?? "unknown")), so only the user can steer its queue.")
             }
         }
         let queued = await core.queuedPrompts(node.id)

@@ -69,6 +69,13 @@ public enum OrchestrationContract {
         public var location: String?
         public var limits: Limits
         public var tools: [String]
+        /// The app's client-MCP tools opencode has in this location (`ctx.tool.list()`, the registry a step's tools come
+        /// from); nil from a plugin that does not report them.
+        public var appTools: [AppTool]?
+
+        public struct AppTool: Sendable, Equatable, Decodable {
+            public var id: String
+        }
 
         public var isCompatible: Bool { contract == OrchestrationContract.version }
         /// Tools the app expects that the plugin did not register.

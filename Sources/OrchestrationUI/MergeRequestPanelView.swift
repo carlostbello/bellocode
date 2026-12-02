@@ -548,6 +548,13 @@ struct BabysitSection: View {
                     }
                 }
             }
+            // FV03: the latest wake went into a stopped thread and is waiting for the person.
+            if link.watching, watch?.stoppedReason == nil, log.first?.outcome == .held {
+                Label("Waiting for you: the thread is stopped, so updates are posted without starting it. Resume the thread to continue.",
+                      systemImage: "pause.circle")
+                    .foregroundStyle(SwiftUI.Color.ds.warningText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let reason = watch?.stoppedReason, !link.watching || watch?.stoppedReason != nil {
                 Label("Stopped: \(reason)", systemImage: "eye.slash").foregroundStyle(SwiftUI.Color.ds.text3)
             }
@@ -570,6 +577,7 @@ struct BabysitSection: View {
     static func word(_ outcome: MergeRequestWakeLogEntry.Outcome) -> String {
         switch outcome {
         case .delivered: "Woke"
+        case .held: "Held"
         case .absorbed: "Quiet"
         case .deferred: "Waiting"
         case .failed: "Retrying"
@@ -581,7 +589,7 @@ struct BabysitSection: View {
     static func tone(_ outcome: MergeRequestWakeLogEntry.Outcome) -> SwiftUI.Color {
         switch outcome {
         case .delivered: SwiftUI.Color.ds.infoText
-        case .deferred, .failed: SwiftUI.Color.ds.warningText
+        case .deferred, .failed, .held: SwiftUI.Color.ds.warningText
         default: SwiftUI.Color.ds.text3
         }
     }

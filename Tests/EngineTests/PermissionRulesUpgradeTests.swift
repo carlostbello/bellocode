@@ -65,6 +65,73 @@ struct PermissionRulesUpgradeMockTests {
     }
 }
 
+/// FV06: an upgrade whose confirmation read fails no longer leaves the thread refusing every send. The read is retried;
+/// only a read that shows other rules blocks sending; with no read at all the thread is not blocked and the next rebuild
+/// settles it.
+@Suite("Permission rules upgrade confirmation", .serialized, .timeLimit(.minutes(3)))
+@MainActor
+struct PermissionRulesUpgradeConfirmationTests {
+    private func oldAskThread(_ harness: MockHarness) async throws -> SessionInfo {
+        try await harness.client.createSession(
+            SessionCreateRequest(directory: "/tmp/mock-project", title: "old ask", agent: "build", permissions: PermissionModeRules.rules(for: .ask)))
+    }
+
+    @Test func anUpgradeWhoseReadBackFailsDoesNotBlockSending() async throws {
+        let harness = try await MockHarness.start()
+        let created = try await oldAskThread(harness)
+        let id = SessionID(created.id)
+        let expected = PermissionModeRules.rules(for: .ask, agentRules: [])
+        // The write lands but its answer is held; meanwhile every read of the thread fails.
+        await harness.server.injectHTTPFault(HTTPFault(method: "PATCH", pathPrefix: "/api/session/\(created.id)", action: .holdResponse(gate: "patch")))
+        let engine = try makeEngine(harness)
+        await engine.start()
+        try await waitUntil("live") { engine.root.connection == .live }
+        #expect(await waitUntilAsync(timeout: .seconds(15)) { (try? await harness.client.session(created.id).permissions) == expected })
+        await harness.server.injectHTTPFault(.status(503, method: "GET", pathPrefix: "/api/session/\(created.id)", count: nil))
+        await harness.server.releaseResponses(gate: "patch")
+        #expect(await waitUntilAsync(timeout: .seconds(15)) { await engine.core.isRulesUpgradeUnconfirmed(id) }, "shown as unconfirmed")
+        await harness.server.clearHTTPFaults()
+        // Not blocked: its rules are its mode's, old or new.
+        let sent = try await engine.send("hello", to: id)
+        #expect(sent != MessageID(""))
+        // The next rebuild reads the current rules and settles it.
+        await harness.server.dropEventStreams()
+        #expect(await waitUntilAsync(timeout: .seconds(15)) { await !engine.core.isRulesUpgradeUnconfirmed(id) })
+        await engine.stop()
+        await harness.stop()
+    }
+
+    @Test func anUpgradeTheServerShowsWasNotAppliedBlocksSendingWithAClearReason() async throws {
+        let harness = try await MockHarness.start()
+        let created = try await oldAskThread(harness)
+        let id = SessionID(created.id)
+        // The write is refused; the read back shows the old rules.
+        await harness.server.injectHTTPFault(.status(500, method: "PATCH", pathPrefix: "/api/session/\(created.id)", count: nil))
+        let engine = try makeEngine(harness)
+        await engine.start()
+        try await waitUntil("live") { engine.root.connection == .live }
+        let thread = engine.openThread(id)
+        try await waitUntil("known") { thread.session != nil }
+        var refusal: (any Error)?
+        let refused = await waitUntilAsync(timeout: .seconds(15)) {
+            do {
+                _ = try await engine.send("hello", to: id)
+                return false
+            } catch {
+                refusal = error
+                return true
+            }
+        }
+        #expect(refused, "blocked: the server shows the rules were not applied")
+        #expect(EngineError.from(refusal!).userMessage.contains("Choose the permission mode again"))
+        #expect(await !engine.core.isRulesUpgradeUnconfirmed(id))
+        thread.close()
+        await harness.server.clearHTTPFaults()
+        await engine.stop()
+        await harness.stop()
+    }
+}
+
 /// On the pinned opencode with the bundled plugin, no model prompt: a thread created with the 1.0.2 Ask rules lets an
 /// agent act on another project without asking; after BelloCode relaunches against the same data it asks, its mode is
 /// still Ask, and the person's saved "always" for a project still applies.

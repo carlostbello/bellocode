@@ -81,6 +81,11 @@ const sleep = L.sleep
  *  is not necessarily the one running the tool. Writers in other processes (the app) are covered by their own lock. */
 const metadataLock = new L.KeyedLock()
 
+/** Every loaded location's view of the app's tools (FV04), so a first prompt in another location can wait for them. */
+const appToolProbes = new L.AppToolProbes()
+/** How long a first prompt the plugin sends in another location waits for the app's tools there (the app's own wait). */
+const APP_TOOLS_WAIT_MS = 10_000
+
 export default {
   id: "bellocode",
   setup: async (ctx: Ctx) => {
@@ -118,6 +123,10 @@ export default {
     const projectConfig = P.projectConfigOptions(ctx.options)
     const locationDirectory: string | undefined = ctx.location?.directory
     let projectLoaded: P.Loaded = P.EMPTY
+    const unregisterAppTools = locationDirectory
+      ? appToolProbes.register(locationDirectory, async () => list<any>(await ctx.tool.list()).filter(L.isAppTool).length)
+      : undefined
+    const appToolsWaitMs = Number.isFinite(Number(ctx.options?.appToolsWaitMs)) ? Number(ctx.options.appToolsWaitMs) : APP_TOOLS_WAIT_MS
     /** The trust file revision the last refresh read (acknowledged to the app by `bellocode.projectConfig`). */
     let trustRevision = 0
     /** Re-reads the trust file and the repository. Never throws: a hostile or malformed repository must not abort
@@ -384,6 +393,16 @@ export default {
       fail(`${session.id} is not running in worktree ${directory} after the move, so it was not started.${L.recoveryNote(created)}`)
     }
 
+    /** FV04: before a thread's first prompt in another location (a new worktree), waits (bounded) until opencode has
+     *  the app's tools there, so its first step has them. Only while the app serves its tools here (it is open):
+     *  otherwise none will come. Returns a sentence for the tool result when the prompt goes without them. */
+    const awaitAppTools = async (directory: string | undefined, signal?: AbortSignal): Promise<string> => {
+      if (!directory || directory === locationDirectory) return ""
+      if ((await appToolProbes.count(locationDirectory)) === 0) return ""
+      if ((await appToolProbes.wait(directory, appToolsWaitMs, 50, signal)) === "ready") return ""
+      return ` BelloCode's app tools were not available in ${directory} after ${Math.round(appToolsWaitMs / 1000)} s, so it started without them.`
+    }
+
     const messages = async (sessionID: string): Promise<L.MessageLike[]> =>
       list<L.MessageLike>(await ctx.session.context({ sessionID }))
 
@@ -393,7 +412,9 @@ export default {
       source: { type: "tool", messageID: tool.messageID, id: tool.id },
     })
 
-    /** Asks the user (approval card) before an agent sees or acts on other projects' threads (`directories`). */
+    /** Asks the user (approval card) before an agent sees or acts on other projects' threads (`directories`). The
+     *  session's rules decide: Ask and Auto-edit name it `ask`, Auto's policy asks, Full access (and no rules) allows it
+     *  without a card, as T3 Code does (FV05). */
     const assertOtherProjects = async (tool: ToolContext, directories: string[], action: string, threadID?: string) => {
       await ctx.permission.assert({
         ...invocation(tool),
@@ -421,9 +442,11 @@ export default {
         await assertOtherProjects(tool, [target.location?.directory ?? target.projectID ?? threadID], action, threadID)
       }
       if (acts && scope !== "self") {
-        const callerMode = A.permissionMode(caller.permissions as A.Rule[] | undefined)
-        const targetMode = A.permissionMode(target.permissions as A.Rule[] | undefined)
-        if (A.isBroader(targetMode, callerMode)) {
+        const callerRules = caller.permissions as A.Rule[] | undefined
+        const targetRules = target.permissions as A.Rule[] | undefined
+        if (A.isBroader(A.ceilingMode(targetRules, "target"), A.ceilingMode(callerRules, "caller"))) {
+          const targetMode = A.modeLabel(targetRules)
+          const callerMode = A.modeLabel(callerRules)
           await ctx.permission.assert({
             ...invocation(tool),
             action: A.BROADER_THREAD_ACTION,
@@ -684,6 +707,7 @@ export default {
         fail(`Created child ${child.id}, but the server did not confirm this thread's permission rules for it, so the task was not started.${L.recoveryNote(made)}`)
       // C1: the child is prompted only once it is confirmed in its worktree (never silently in this checkout).
       if (directory) await placeIn(child, directory, made)
+      const toolsNote = await awaitAppTools(directory, tool.signal)
       await tool.progress({ sessionID: child.id, status: "running", agent: agentID })
       await putGuidance(child)
       await ctx.session.prompt({
@@ -709,7 +733,7 @@ export default {
       }
       return {
         content: [
-          `Started task ${child.id} (${agentID}${directory ? `, worktree ${directory}` : ""}).`,
+          `Started task ${child.id} (${agentID}${directory ? `, worktree ${directory}` : ""}).${toolsNote}`,
           "You will receive a <subagent> report when it finishes. Do not poll, sleep or duplicate its work.",
           "Work on something else or end your turn.",
         ].join(" "),
@@ -877,18 +901,19 @@ export default {
             if (spec.prompt && !L.rulesConfirmed(caller.permissions, (await get(session.id)).permissions))
               fail(`Created thread ${session.id}, but the server did not confirm this thread's permission rules for it, so its first prompt was not sent.${L.recoveryNote(made)}`)
             await putGuidance(session)
+            const toolsNote = spec.prompt ? await awaitAppTools(directory, tool.signal) : ""
             if (spec.prompt) await ctx.session.prompt({ sessionID: session.id, text: String(spec.prompt) })
-            created.push({ threadID: session.id, title: session.title, started: Boolean(spec.prompt), directory })
+            created.push({ threadID: session.id, title: session.title, started: Boolean(spec.prompt), directory, toolsNote })
           }
           return {
-            content: `Created ${created.length} thread(s):\n${created.map((item) => `- ${item.threadID} ${item.title}`).join("\n")}`,
+            content: `Created ${created.length} thread(s):\n${created.map((item) => `- ${item.threadID} ${item.title}${item.toolsNote}`).join("\n")}`,
             metadata: { group, threadIDs: created.map((item) => item.threadID) },
           }
         },
       },
       {
         name: "thread_list",
-        description: "List threads: this project's (default) or all projects' (asks the user first when other projects' threads would be shown), newest first, with their state.",
+        description: "List threads: this project's (default) or all projects' (asks the user first when other projects' threads would be shown, unless this thread runs in Full access), newest first, with their state.",
         input: obj({
           scope: oneOf(["project", "all"], "project (default) or all."),
           includeChildren: bool("Include child tasks (default false)."),
@@ -913,7 +938,7 @@ export default {
       },
       {
         name: "thread_search",
-        description: "Search thread titles in this project (default) or in every project (scope all; asks the user first when other projects' threads match).",
+        description: "Search thread titles in this project (default) or in every project (scope all; asks the user first when other projects' threads match, unless this thread runs in Full access).",
         input: obj(
           {
             query: str("Words in the title."),
@@ -936,7 +961,7 @@ export default {
       },
       {
         name: "project_list",
-        description: "List the projects that have threads, with their directories and thread counts. Asks the user first when it would show other projects.",
+        description: "List the projects that have threads, with their directories and thread counts. Asks the user first when it would show other projects, unless this thread runs in Full access.",
         input: obj({}),
         execute: async (_input: any, tool: ToolContext) => {
           const caller = await get(tool.sessionID)
@@ -995,20 +1020,31 @@ export default {
           // that run would clear the hold). The hold is read fresh, and an interrupt still in flight (its hold is
           // written only once the stop is confirmed) is waited for; when it stopped the thread the message is held even
           // if its record could not be written. No await separates the last check from the prompt below (GV08).
-          let held = Boolean(((await get(target.id)).metadata as any)?.bellocode_interrupt?.held)
+          // A thread whose last run was stopped (the person's Stop, or a cascade) is held the same way for anyone but
+          // its own parent, as the app's wakes are (FV03): a parent may still restart its own child.
+          let fresh = await get(target.id)
+          let held = Boolean((fresh.metadata as any)?.bellocode_interrupt?.held)
           for (let inflight = interrupting.get(target.id); inflight; inflight = interrupting.get(target.id)) {
             const outcome = await inflight.catch(() => undefined)
-            held = outcome?.metadata?.interrupt?.held === true || Boolean(((await get(target.id)).metadata as any)?.bellocode_interrupt?.held)
+            fresh = await get(target.id)
+            held = outcome?.metadata?.interrupt?.held === true || Boolean((fresh.metadata as any)?.bellocode_interrupt?.held)
           }
-          const delivery = input.delivery === "steer" && !held ? "steer" : "queue"
+          const stopped = !held && scope !== "descendant" && L.isStopped(fresh)
+          const waits = held || stopped
+          const delivery = input.delivery === "steer" && !waits ? "steer" : "queue"
           await ctx.session.prompt({
             sessionID: target.id,
             text: `[Message from ${from}]\n${String(input.message)}`,
             delivery,
-            ...(held ? { resume: false } : {}),
+            ...(waits ? { resume: false } : {}),
           })
+          const note = held
+            ? " That thread was stopped by an interrupt; your message waits until the user resumes it."
+            : stopped
+              ? " That thread was stopped by the user; your message is posted without starting it and waits until the user resumes it or sends a message."
+              : ""
           return {
-            content: `Sent to ${target.id} (${delivery}).${held ? " That thread was stopped by an interrupt; your message waits until the user resumes it." : ""}`,
+            content: `Sent to ${target.id} (${delivery}).${note}`,
             metadata: { threadID: target.id },
           }
         },
@@ -1044,7 +1080,7 @@ export default {
         description: [
           "Stop another thread's current run and its child tasks, with a reason. In this project it runs without asking:",
           "it is attributed to you and shown in both threads, and the stopped thread's queued work is held until the user resumes it.",
-          "A thread in another project needs the user's approval. Rate-limited; use it only when that thread is doing harmful or conflicting work.",
+          "A thread in another project needs the user's approval unless this thread runs in Full access. Rate-limited; use it only when that thread is doing harmful or conflicting work.",
         ].join(" "),
         input: obj(
           { threadID: str("Thread to stop."), reason: str("Why, in one sentence. Shown to the user in both threads.") },
@@ -1340,6 +1376,7 @@ export default {
 
     return async () => {
       stopped = true
+      unregisterAppTools?.()
       await iterator.return?.().catch?.(() => undefined)
       await rpc?.dispose?.().catch?.(() => undefined)
     }
