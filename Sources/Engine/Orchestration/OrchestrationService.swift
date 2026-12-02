@@ -355,6 +355,7 @@ public final class OrchestrationService {
         for (directory, host) in hosts where !wanted.contains(directory) {
             hosts[directory] = nil
             listedLocations.remove(directory)
+            tasks.cancel("confirm-tools:\(directory)")
             await host.stop()
         }
         guard let client = try? await core.currentClient() else { return }
@@ -363,6 +364,7 @@ public final class OrchestrationService {
             let stale = hosts
             hosts = [:]
             listedLocations.subtract(stale.keys)
+            for directory in stale.keys { tasks.cancel("confirm-tools:\(directory)") }
             hostsConnection = client.connection
             for host in stale.values { await host.stop() }
         }
@@ -372,8 +374,11 @@ public final class OrchestrationService {
                 provider: AppToolProvider(service: self))
             hosts[directory] = host
             await host.observeState { [weak self] state in
-                guard state != .connected else { return }
-                Task { @MainActor [weak self] in self?.hostDisconnected(directory, host: host) }
+                // Only a dropped socket (it then waits to redial) or a stop; never the start's own idle/connecting.
+                switch state {
+                case .waiting, .stopped: Task { @MainActor [weak self] in self?.hostDisconnected(directory, host: host) }
+                case .idle, .connecting, .connected: break
+                }
             }
             await host.start()
         }
