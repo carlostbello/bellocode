@@ -35,7 +35,8 @@ public struct GitLabNamespace: Sendable, Hashable, Identifiable {
 
 // Git parity (docs/features/git-parity.md rows 19, 20, 28): clone picker, publish, protected-branch check. Endpoints:
 // `GET /projects?membership=true&search=…&order_by=last_activity_at&simple=true`, `GET /namespaces?search=…`,
-// `POST /projects` (private by default), `GET /projects/:P/repository/branches/:name` (`protected`, `can_push`).
+// `POST /projects` (private by default), `GET /projects/:P/repository/branches/:name` (`protected`, `can_push`),
+// `GET /projects/:P/protected_branches` (rules, for a branch not on GitLab yet).
 extension GitLabProvider {
     @concurrent
     public func searchProjects(_ instance: GitLabInstance, search: String, limit: Int = 50) async throws -> [GitLabProjectSummary] {
@@ -75,6 +76,32 @@ extension GitLabProvider {
         } catch ForgeError.notFound {
             return nil
         }
+    }
+
+    /// Whether a branch that does not exist on GitLab yet would be protected when pushed: matched against the
+    /// project's protected-branch rules (`GET /projects/:P/protected_branches`; names may use `*` wildcards). Throws
+    /// when the rules cannot be read completely (for example a 403 for a token without access to them): the caller
+    /// then treats protection as unknown (F06).
+    @concurrent
+    public func matchesProtectedBranchRule(_ instance: GitLabInstance, project: String, branch: String) async throws -> Bool {
+        let page = try await getPaged("projects/\(Self.encode(project))/protected_branches?per_page=100", instance, maxPages: 5)
+        if page.truncated { throw ForgeError.unexpected("Too many protected-branch rules to check.") }
+        return page.items.compactMap { $0["name"] as? String }.contains { Self.protectedBranchRule($0, matches: branch) }
+    }
+
+    /// GitLab's wildcard rule match: `*` stands for any run of characters (slashes included); the rest is literal.
+    static func protectedBranchRule(_ rule: String, matches branch: String) -> Bool {
+        let parts = rule.components(separatedBy: "*")
+        guard parts.count > 1 else { return rule == branch }
+        var rest = Substring(branch)
+        guard rest.hasPrefix(parts[0]) else { return false }
+        rest = rest.dropFirst(parts[0].count)
+        for part in parts.dropFirst().dropLast() where !part.isEmpty {
+            guard let range = rest.range(of: part) else { return false }
+            rest = rest[range.upperBound...]
+        }
+        let last = parts[parts.count - 1]
+        return last.isEmpty || (rest.count >= last.count && rest.hasSuffix(last))
     }
 
     static func project(_ item: [String: Any]) -> GitLabProjectSummary? {

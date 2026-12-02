@@ -36,7 +36,7 @@ project-settings.md, composer.md; `GitActionsControl.logic.ts`, `BranchToolbar*`
 | 25 | MR auto-discovery, several links per thread | GitLab 1 | verify | done (GitLab 1) |
 | 26 | Git status in header, sidebar, composer line | header + composer (M2-C); sidebar rows add `↑2 ↓1` / `⚠ Conflict` for loaded checkouts | build | done |
 | 27 | Diff panel, review comments, open in editor | DiffKit | keep | done (M2-C) |
-| 28 | Agent pushes with the host's credentials | `bellocode_app_git_push` (ExtrasHub+GitPush): card with remote, branch, commits; protected/default warning; separate force card | adapt | done |
+| 28 | Agent pushes with the host's credentials | `bellocode_app_git_push` (ExtrasHub+GitPush): card with remote, branch, commits; protected/default warning; separate force card. Full access skips the card only when both checks positively answer no (1.0.3, F06): protection from GitLab's branch API, or its protected-branch rules (wildcards included) for a branch not on GitLab yet; the default branch from GitLab's `default_branch`, else a recorded `origin/HEAD`. An unanswered check (API error or 403, a remote that is not a configured GitLab instance, no default branch found) shows the card with "Could not check…" / "Could not tell…" | adapt | done |
 | 29 | Remove agent credits on merge | — | drop: niche | dropped |
 | 30 | Stacks, PR page, review guides, other forges, PR sharing | — | drop: GitLab-only; the review UI is another package's | dropped |
 | 31 | Sparse worktrees | — | drop: no `t3.json` equivalent yet | dropped |

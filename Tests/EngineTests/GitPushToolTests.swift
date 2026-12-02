@@ -126,4 +126,81 @@ struct GitPushToolTests {
         let wake = await fixture.harness.server.syntheticTexts.last ?? ""
         #expect(wake.contains("force-with-lease"), "\(wake)")
     }
+
+    // MARK: F06: fail closed in Full access
+
+    /// GitLab cannot say whether the branch is protected (a 403 for a token with repository scopes only): the card
+    /// shows, says so, and nothing is pushed.
+    @Test func fullAccessShowsTheCardWhenProtectionCannotBeChecked() async throws {
+        let fixture = try await Fixture.start()
+        defer { Task { await fixture.stop() } }
+        fixture.fake.fail("repository/branches/feat", status: 403)
+        let session = try await fixture.thread(.fullAccess)
+        let result = await fixture.push(session)
+        #expect(result.text.contains("Asked the user"), "\(result.text)")
+        let (_, approval) = try #require(await fixture.cards(.gitPush).first)
+        #expect(approval.detail.contains("Could not check whether feat/x is a protected branch"))
+        #expect(!fixture.setup.server.recorded().contains { $0.path.hasSuffix("git-receive-pack") && $0.authorized })
+    }
+
+    /// The default branch is `develop` on GitLab, `origin/HEAD` was never recorded (a project made with `git init`
+    /// and published from BelloCode), and the branch is not protected: Full access still asks.
+    @Test func fullAccessShowsTheCardForADefaultBranchOtherThanMain() async throws {
+        let fixture = try await Fixture.start()
+        defer { Task { await fixture.stop() } }
+        fixture.fake.edit("group/project") { $0.defaultBranch = "develop"; $0.branches.append("develop") }
+        try await fixture.setup.repo.git("switch", "-q", "-c", "develop")
+        let session = try await fixture.thread(.fullAccess)
+        let result = await fixture.push(session)
+        #expect(result.text.contains("Asked the user"), "\(result.text)")
+        let (_, approval) = try #require(await fixture.cards(.gitPush).first)
+        #expect(approval.detail.contains("develop is the repository's default branch"))
+        #expect(!fixture.setup.server.recorded().contains { $0.path.hasSuffix("git-receive-pack") && $0.authorized })
+    }
+
+    /// Neither GitLab (no default branch reported) nor `origin/HEAD` (never recorded) names the default branch:
+    /// unknown, so the card shows.
+    @Test func fullAccessShowsTheCardWhenTheDefaultBranchIsUnknown() async throws {
+        let fixture = try await Fixture.start()
+        defer { Task { await fixture.stop() } }
+        fixture.fake.edit("group/project") { $0.defaultBranch = "" }
+        let session = try await fixture.thread(.fullAccess)
+        let result = await fixture.push(session)
+        #expect(result.text.contains("Asked the user"), "\(result.text)")
+        let (_, approval) = try #require(await fixture.cards(.gitPush).first)
+        #expect(approval.detail.contains("Could not tell whether feat/x is the repository's default branch"), "\(approval.detail)")
+    }
+
+    /// A branch not on GitLab yet is checked against the protected-branch rules: a wildcard match asks, an
+    /// unreadable rule list asks, and no match pushes at once.
+    @Test func aNewBranchIsCheckedAgainstProtectedBranchRules() async throws {
+        let fixture = try await Fixture.start()
+        defer { Task { await fixture.stop() } }
+        fixture.fake.edit("group/project") { $0.protectedBranches.insert("release/*") }
+        try await fixture.setup.repo.git("switch", "-q", "-c", "release/1.0")
+        let session = try await fixture.thread(.fullAccess)
+        #expect(await fixture.push(session).text.contains("Asked the user"))
+        #expect(try #require(await fixture.cards(.gitPush).first).1.detail.contains("matches a protected-branch rule"))
+
+        try await fixture.setup.repo.git("switch", "-q", "-c", "feat/unlisted")
+        fixture.fake.fail("protected_branches", status: 403)
+        let denied = await fixture.push(session)
+        #expect(denied.text.contains("Asked the user"), "\(denied.text)")
+        #expect(await fixture.cards(.gitPush).contains { $0.1.detail.contains("Could not check whether feat/unlisted is a protected branch") })
+
+        let pushed = await fixture.push(session)
+        #expect(pushed.text.contains("Pushed feat/unlisted"), "\(pushed.text)")
+    }
+
+    @Test func protectedBranchRulesMatchLikeGitLab() {
+        #expect(GitLabProvider.protectedBranchRule("main", matches: "main"))
+        #expect(!GitLabProvider.protectedBranchRule("main", matches: "main2"))
+        #expect(GitLabProvider.protectedBranchRule("release/*", matches: "release/1.0"))
+        #expect(GitLabProvider.protectedBranchRule("release/*", matches: "release/a/b"))
+        #expect(!GitLabProvider.protectedBranchRule("release/*", matches: "hotfix/release/1"))
+        #expect(GitLabProvider.protectedBranchRule("*-stable", matches: "1-0-stable"))
+        #expect(GitLabProvider.protectedBranchRule("*", matches: "anything"))
+        #expect(GitLabProvider.protectedBranchRule("a*b*c", matches: "aXbYc") && !GitLabProvider.protectedBranchRule("a*b*c", matches: "aXcYb"))
+        #expect(!GitLabProvider.protectedBranchRule("ab*ba", matches: "aba"))
+    }
 }

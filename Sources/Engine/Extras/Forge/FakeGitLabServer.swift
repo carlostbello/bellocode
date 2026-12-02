@@ -253,7 +253,8 @@ public final class FakeGitLabServer: ForgeTransport {
         public var branches: [String] = ["main"]
         public var members: [GitLabUserRef] = []
         public var mrs: [Int: MR] = [:]
-        /// Git parity: protected branches (`repository/branches/:name` reports `protected`).
+        /// Git parity: protected branches and wildcard rules (`repository/branches/:name` reports `protected`;
+        /// `protected_branches` lists them).
         public var protectedBranches: Set<String> = []
         public var name: String?
         public var lastActivity = "2026-11-17T10:00:00.000Z"
@@ -435,8 +436,10 @@ public final class FakeGitLabServer: ForgeTransport {
         case ("GET", "repository") where rest.count >= 3 && rest[1] == "branches":
             let name = rest.dropFirst(2).joined(separator: "/")
             guard project.branches.contains(name) else { return Self.json(404, ["message": "404 Branch Not Found"]) }
-            let isProtected = project.protectedBranches.contains(name)
+            let isProtected = project.protectedBranches.contains { GitLabProvider.protectedBranchRule($0, matches: name) }
             return Self.json(200, ["name": name, "protected": isProtected, "can_push": !isProtected, "default": name == project.defaultBranch])
+        case ("GET", "protected_branches"):
+            return page(project.protectedBranches.sorted().map { ["name": $0] })
         case ("GET", "repository"):
             let search = query["search"] ?? ""
             return page(project.branches.filter { search.isEmpty || $0.contains(search) }.map { ["name": $0] })

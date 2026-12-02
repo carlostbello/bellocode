@@ -6,7 +6,8 @@ import OpenCodeKit
 /// credentials, so `git push` there cannot reach GitLab; this tool runs the push on the Mac with the person's token
 /// (through the app's credential helper) after an approval card that shows the remote, branch, the commits being sent
 /// and whether it would force. Never force-pushes without a separate force-push card; warns before pushing to a branch
-/// GitLab reports as protected; there is no "Always".
+/// GitLab reports as protected; there is no "Always". Full access skips the card only for a branch positively known to
+/// be neither protected nor the default (F06: an unknown answer shows the card).
 public enum GitPushTool {
     public static let push = "git_push"
     public static let all = [push]
@@ -46,20 +47,34 @@ extension ExtrasHub {
         }
         let instance = ForgeProject.resolve(remote: plan.remoteURL, instances: mergeRequests.instances)
         var warnings: [String] = []
-        var isProtected = false
+        // F06: each check is yes, no or unknown; Full access skips the card only on two positive "no" answers.
+        var isProtected: Bool?
         if let instance {
-            if let protection = try? await mergeRequests.provider.branchProtection(instance.instance, project: instance.projectPath, branch: plan.branch),
-               protection.protected
-            {
-                isProtected = true
-                warnings.append("⚠ \(plan.branch) is a protected branch on GitLab\(protection.canPush == false ? " and your account may not push to it" : "").")
+            do {
+                if let protection = try await mergeRequests.provider.branchProtection(instance.instance, project: instance.projectPath, branch: plan.branch) {
+                    isProtected = protection.protected
+                    if protection.protected {
+                        warnings.append("⚠ \(plan.branch) is a protected branch on GitLab\(protection.canPush == false ? " and your account may not push to it" : "").")
+                    }
+                } else {
+                    // Not on GitLab yet: a wildcard rule (`release/*`) may still protect it once pushed.
+                    isProtected = try await mergeRequests.provider.matchesProtectedBranchRule(instance.instance, project: instance.projectPath, branch: plan.branch)
+                    if isProtected == true { warnings.append("⚠ \(plan.branch) matches a protected-branch rule on GitLab.") }
+                }
+            } catch {
+                isProtected = nil
             }
             if let scopes = engine?.git.tokenScopes(instance.instance.baseURL), let problem = GitTokenScopes.problem(.write, scopes: scopes) { throw ExtrasError(problem) }
         } else if !plan.remoteURL.lowercased().hasPrefix("https://") {
             warnings.append("The remote is not HTTPS on a configured GitLab instance: git uses your own credentials for it.")
         }
-        let isDefault = (try? await repository.defaultRemoteBranch(remote: "origin")) == plan.branch
-        if isDefault { warnings.append("⚠ \(plan.branch) is the repository's default branch.") }
+        if isProtected == nil { warnings.append("⚠ Could not check whether \(plan.branch) is a protected branch.") }
+        let isDefault = await isDefaultBranch(plan.branch, instance: instance, repository: repository)
+        switch isDefault {
+        case .some(true): warnings.append("⚠ \(plan.branch) is the repository's default branch.")
+        case nil: warnings.append("⚠ Could not tell whether \(plan.branch) is the repository's default branch.")
+        case .some(false): break
+        }
         let localHead = plan.localHead
         let remoteHead = plan.remoteHead
         let commitLines = plan.commits.prefix(20).map { "  \($0.shortHash) \(String($0.subject.prefix(100)))" }.joined(separator: "\n")
@@ -75,8 +90,9 @@ extension ExtrasHub {
             """.trimmingCharacters(in: .whitespacesAndNewlines)
         let digest = SHA256Hex.of(detail)
         let pending = PendingGitPush(sessionID: caller.sessionID, directory: caller.directory, plan: plan, force: force, digest: digest)
-        // Full access acts at once only for an ordinary push to a non-default, unprotected branch.
-        if caller.permissionMode == .fullAccess, !force, !isProtected, !isDefault {
+        // Full access acts at once only for an ordinary push to a branch known to be neither protected nor the default:
+        // an answer that could not be established shows the card (fail closed, F06).
+        if caller.permissionMode == .fullAccess, !force, isProtected == false, isDefault == false {
             return ClientMCPResult(text: try await executeGitPush(pending))
         }
         if pendingGitPushes.count >= Self.maxPendingGitPushes, let oldest = pendingGitPushes.keys.sorted().first { pendingGitPushes[oldest] = nil }
@@ -91,6 +107,17 @@ extension ExtrasHub {
                     digest: digest)),
                 received: .now))
         return ClientMCPResult(text: "Asked the user to approve this push (a card shows the remote, branch and commits). Nothing was pushed yet. You are woken with the result; end your turn now.")
+    }
+
+    /// Whether `branch` is the repository's default branch: GitLab's `default_branch` when the remote is a configured
+    /// instance, else the `origin/HEAD` the remote reported. Nil when neither answers. A `main`/`master` name is
+    /// only ever taken as a yes, never as proof that another branch is not the default (F06).
+    func isDefaultBranch(_ branch: String, instance: ForgeProject?, repository: GitRepository) async -> Bool? {
+        if let instance, let info = try? await mergeRequests.projectInfo(instance), let name = info.defaultBranch, !name.isEmpty {
+            return name == branch
+        }
+        if let recorded = try? await repository.recordedRemoteHead(remote: "origin") { return recorded == branch }
+        return ["main", "master"].contains(branch) ? true : nil
     }
 
     /// Pushes once, exactly what the card showed (AF06): the card's commit to the card's resolved URL, after checking
