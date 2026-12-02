@@ -577,8 +577,10 @@ public final class Engine {
             let projects = self.root.projects.map(\.directory)
             let wanted = orchestration.toolLocations(projects: projects)
             orchestration.wantedLocations = Set(wanted)
-            // A folder that no longer exists (a removed worktree) would only make its host retry forever.
-            let directories = await Self.existingDirectories(wanted)
+            // A thread's folder that no longer exists (a removed worktree) would only make its host retry forever.
+            // Project folders are hosted as they always were.
+            let present = Set(await Self.existingDirectories(wanted.filter { !projects.contains($0) }))
+            let directories = wanted.filter { projects.contains($0) || present.contains($0) }
             // Checked on connect, and again once a location exists if no check could run before.
             if checkPlugin || orchestration.pluginStatus == .unknown, let first = projects.first ?? self.configuration.defaultDirectory {
                 await orchestration.checkPlugin(directory: first)

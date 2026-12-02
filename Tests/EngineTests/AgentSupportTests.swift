@@ -76,7 +76,8 @@ struct AgentSupportTests {
         try await waitUntil("known") { engine.openThread(session.id).session != nil }
         try await engine.setPermissionMode(.autoEdit, for: session.id)
         var rules = try await harness.client.session(session.id.rawValue).permissions ?? []
-        #expect(rules == PermissionModeRules.rules(for: .autoEdit))
+        #expect(rules == PermissionModeRules.rules(for: .autoEdit, agentRules: []))
+        #expect(rules.contains { $0.action == "bellocode_other_project" && $0.effect == .ask }, "F11: the cross-project approval asks")
         try await engine.setAgent("plan", for: session.id)
         rules = try await harness.client.session(session.id.rawValue).permissions ?? []
         #expect(rules.contains { $0.action == "edit" && $0.effect == .deny })

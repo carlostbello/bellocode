@@ -374,9 +374,9 @@ public enum PermissionModeRules {
     public static let autoMarker = "bellocode_auto"
 
     /// The session rules for `mode` with the agent's restrictions re-applied last, so a mode never loosens what the
-    /// agent itself denies (plan stays read-only in every mode), then the approvals the plugin asserts.
+    /// agent itself denies (plan stays read-only in every mode); the approvals the plugin asserts sit between the two.
     public static func rules(for mode: PermissionMode, agentRules: [PermissionRule]) -> [PermissionRule] {
-        rules(for: mode) + restrictions(of: agentRules) + pluginApprovals(for: mode)
+        rules(for: mode) + pluginApprovals(for: mode) + restrictions(of: agentRules)
     }
 
     /// The plugin's own approvals (`bellocode_other_project`, `bellocode_broader_thread`) ask in Ask and Auto-edit:

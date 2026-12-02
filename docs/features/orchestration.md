@@ -48,7 +48,7 @@ Agents panel; the app mounts it as the "Agents" right-panel tab and adds the hea
   every location a thread can run in (1.0.3, F01): each project folder and the folder of every unarchived thread,
   worktrees included, ranked running first, then by latest activity, up to 32 locations (above that the least recently
   active go; a thread that starts running in one gets it back at once). Hosting passes run on connect, on project-list
-  changes and when a thread appears in, moves to or starts in a location without the tools; folders that no longer
+  changes and when a thread appears in, moves to or starts in a location without the tools; thread folders that no longer
   exist are skipped. Hosts are replaced when the server connection changes (a supervised restart has a new port and
   password); v1.0.1 NF01, `AppToolHostingTests`, `AppToolHostingRealBinaryTests` (a git worktree thread and a ninth
   project each see all 39 app tools on 2.3.2), `OrchestrationRealBinaryTests`. A thread's very first step in a brand-new
