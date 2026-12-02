@@ -980,7 +980,8 @@ extension ExtrasHub: MergeRequestHost {
         return (box.value, unlinkedBox.value)
     }
 
-    public func wake(_ sessionID: SessionID, text: String, url: String) async throws {
+    @discardableResult
+    public func wake(_ sessionID: SessionID, text: String, url: String) async throws -> WakeHold? {
         try await core.postSynthetic(
             sessionID, text: text, metadata: .object(["bellocode": .object(["wake": .string("merge_request"), "url": .string(url)])]))
     }

@@ -281,6 +281,38 @@ describe("thread_interrupt", () => {
     await plugin.dispose()
   })
 
+  // FV03: a thread the person stopped stays stopped for other agents' messages, as for the app's wakes; its own parent
+  // may still restart it.
+  test("thread_send to a thread the user stopped is posted without starting it", async () => {
+    const plugin = await makePlugin()
+    plugin.add({ id: "ses_caller" })
+    plugin.add({ id: "ses_target", time: idle, outcome: "interrupted" } as any)
+    const sent = await plugin.run("thread_send", { threadID: "ses_target", message: "hi", delivery: "steer" })
+    expect(plugin.calls.prompts[0].delivery).toBe("queue")
+    expect(plugin.calls.prompts[0].resume).toBe(false)
+    expect(sent.content).toContain("stopped by the user")
+    await plugin.dispose()
+  })
+
+  test("a parent's thread_send restarts its own stopped child", async () => {
+    const plugin = await makePlugin()
+    plugin.add({ id: "ses_caller" })
+    plugin.add({ id: "ses_child", parentID: "ses_caller", time: idle, outcome: "interrupted" } as any)
+    const sent = await plugin.run("thread_send", { threadID: "ses_child", message: "carry on" })
+    expect("resume" in plugin.calls.prompts[0]).toBe(false)
+    expect(sent.content).not.toContain("stopped")
+    await plugin.dispose()
+  })
+
+  test("a stopped thread that ran again since is woken as usual", async () => {
+    const plugin = await makePlugin()
+    plugin.add({ id: "ses_caller" })
+    plugin.add({ id: "ses_target", time: idle, outcome: "succeeded" } as any)
+    await plugin.run("thread_send", { threadID: "ses_target", message: "hi" })
+    expect("resume" in plugin.calls.prompts[0]).toBe(false)
+    await plugin.dispose()
+  })
+
   test("thread_send to a thread that is not held wakes it as usual", async () => {
     const plugin = await makePlugin()
     plugin.add({ id: "ses_caller" })

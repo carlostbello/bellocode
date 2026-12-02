@@ -2489,7 +2489,14 @@ extension EngineCore {
         _ sessionID: SessionID, text: String, metadata: JSONValue? = nil, resume: Bool = true, honoursHold: Bool = true
     ) async throws -> WakeHold? {
         let hold = resume && honoursHold ? await wakeHold(sessionID) : nil
-        try await call { try await $0.postSynthetic(sessionID: sessionID.rawValue, text: text, metadata: metadata, resume: resume && hold == nil) }
+        // A held wake says so in the transcript (its note shows the description), never as if it had woken the thread.
+        let description = hold.map { hold in
+            "Held, not started (\(hold.reason)): " + String((text.split(separator: "\n").first.map(String.init) ?? text).prefix(140))
+        }
+        try await call {
+            try await $0.postSynthetic(
+                sessionID: sessionID.rawValue, text: text, description: description, metadata: metadata, resume: resume && hold == nil)
+        }
         if hold != nil { EngineSignposts.log.info("a wake was posted without starting a run: the thread is held") }
         return hold
     }

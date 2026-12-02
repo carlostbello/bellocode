@@ -286,7 +286,7 @@ final class RecordingHost: MergeRequestHost {
         links[sessionID] = updated
         return updated
     }
-    func wake(_ sessionID: SessionID, text: String, url: String) async throws {
+    func wake(_ sessionID: SessionID, text: String, url: String) async throws -> WakeHold? {
         if failNextWake {
             failNextWake = false
             throw ExtrasError("refused")
@@ -296,6 +296,7 @@ final class RecordingHost: MergeRequestHost {
             loseNextAnswer = false
             throw ExtrasError("connection lost")
         }
+        return nil
     }
     func pause(_ sessionID: SessionID) -> MergeRequestPause { pauses[sessionID] ?? .none }
     func checkout(of sessionID: SessionID) async -> (remote: String, branch: String)? { ("git@code.corp.test:platform/rocket.git", "feat/checklist") }

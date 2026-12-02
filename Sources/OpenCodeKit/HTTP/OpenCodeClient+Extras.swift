@@ -5,6 +5,8 @@ import Foundation
 
 struct SyntheticBody: Encodable, Sendable {
     var text: String
+    /// Shown instead of the text's first line in clients' transcripts.
+    var description: String?
     var metadata: JSONValue?
     var resume: Bool
 }
@@ -12,9 +14,12 @@ struct SyntheticBody: Encodable, Sendable {
 extension OpenCodeClient {
     /// `POST /api/session/{id}/synthetic` (session.synthetic): durably admits input that is not the person's message
     /// (shown as a system note) and starts a run unless `resume` is false. Used for PR-watch and secret wakes.
-    public func postSynthetic(sessionID: String, text: String, metadata: JSONValue? = nil, resume: Bool = true) async throws {
+    public func postSynthetic(
+        sessionID: String, text: String, description: String? = nil, metadata: JSONValue? = nil, resume: Bool = true
+    ) async throws {
         let request = try makeRequest(
-            .post, ["api", "session", sessionID, "synthetic"], body: SyntheticBody(text: text, metadata: metadata, resume: resume))
+            .post, ["api", "session", sessionID, "synthetic"],
+            body: SyntheticBody(text: text, description: description, metadata: metadata, resume: resume))
         try await sendIgnoringBody("session.synthetic", request)
     }
 }

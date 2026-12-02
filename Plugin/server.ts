@@ -1018,20 +1018,31 @@ export default {
           // that run would clear the hold). The hold is read fresh, and an interrupt still in flight (its hold is
           // written only once the stop is confirmed) is waited for; when it stopped the thread the message is held even
           // if its record could not be written. No await separates the last check from the prompt below (GV08).
-          let held = Boolean(((await get(target.id)).metadata as any)?.bellocode_interrupt?.held)
+          // A thread whose last run was stopped (the person's Stop, or a cascade) is held the same way for anyone but
+          // its own parent, as the app's wakes are (FV03): a parent may still restart its own child.
+          let fresh = await get(target.id)
+          let held = Boolean((fresh.metadata as any)?.bellocode_interrupt?.held)
           for (let inflight = interrupting.get(target.id); inflight; inflight = interrupting.get(target.id)) {
             const outcome = await inflight.catch(() => undefined)
-            held = outcome?.metadata?.interrupt?.held === true || Boolean(((await get(target.id)).metadata as any)?.bellocode_interrupt?.held)
+            fresh = await get(target.id)
+            held = outcome?.metadata?.interrupt?.held === true || Boolean((fresh.metadata as any)?.bellocode_interrupt?.held)
           }
-          const delivery = input.delivery === "steer" && !held ? "steer" : "queue"
+          const stopped = !held && scope !== "descendant" && L.isStopped(fresh)
+          const waits = held || stopped
+          const delivery = input.delivery === "steer" && !waits ? "steer" : "queue"
           await ctx.session.prompt({
             sessionID: target.id,
             text: `[Message from ${from}]\n${String(input.message)}`,
             delivery,
-            ...(held ? { resume: false } : {}),
+            ...(waits ? { resume: false } : {}),
           })
+          const note = held
+            ? " That thread was stopped by an interrupt; your message waits until the user resumes it."
+            : stopped
+              ? " That thread was stopped by the user; your message is posted without starting it and waits until the user resumes it or sends a message."
+              : ""
           return {
-            content: `Sent to ${target.id} (${delivery}).${held ? " That thread was stopped by an interrupt; your message waits until the user resumes it." : ""}`,
+            content: `Sent to ${target.id} (${delivery}).${note}`,
             metadata: { threadID: target.id },
           }
         },

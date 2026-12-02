@@ -185,7 +185,10 @@ Models ▸ Auto reviewer), which sees the action but never your files or history
 The **Auto** tab (Thread ▸ Show Auto Audit Log, ⌃⌘J) lists every decision and its reason. In Full Access, Thread ▸ Mark Risk Notices Reviewed clears the notices.
 
 **Interrupts.** Agents may stop other threads. A stopped thread shows who stopped it, and its queued work is held until
-you choose Thread ▸ Resume Interrupted Thread (⌃⌥⌘P); a message another agent sends to a held thread waits too. MCP
+you choose Thread ▸ Resume Interrupted Thread (⌃⌥⌘P); a message another agent sends to a held thread waits too. A
+thread you stopped yourself stays stopped the same way: another agent's message, a merge-request update or a tool
+result is added to it marked "Held, not started" and waits until you send a message or resume it (its own parent
+thread may still restart a child it started). MCP
 servers always need your approval. Details: [features/auto-mode.md](features/auto-mode.md),
 [features/agent-ui.md](features/agent-ui.md).
 

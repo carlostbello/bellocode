@@ -104,6 +104,11 @@ export function belloMeta(session: SessionLike): BelloMeta {
   return raw && typeof raw === "object" ? (raw as BelloMeta) : {}
 }
 
+/** The thread's last run was stopped and nothing has run since (`WakeHold.stopped` in Swift, FV03). */
+export function isStopped(session: SessionLike): boolean {
+  return !isRunning(session) && session.outcome === "interrupted"
+}
+
 export function isRunning(session: SessionLike): boolean {
   const busy = session.time?.busy
   if (busy == null) return false

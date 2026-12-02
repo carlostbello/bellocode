@@ -139,7 +139,12 @@ could not be written (GV08). **The app's own wakes respect the hold and the pers
 event, a push, secret, service or Chrome result posted to a thread whose last run was stopped, or that an interrupt
 holds, is admitted without starting a run (`EngineCore.postSynthetic`, `WakeHold`): the text waits in the transcript
 and the model reads it when the person resumes the thread or sends a message; a scheduled message into such a thread
-is not sent and its run says why. Only Resume bypasses the gate. The plugin's metadata writes (the hold, the settled
+is not sent and its run says why. Only Resume bypasses the gate. A held wake is shown as held, never as delivered
+(1.0.3 W7, FV03): its transcript note reads "Held, not started (it was stopped…): …" (the synthetic message's
+`description`), a merge-request wake is logged "Held" (not "Woke"), does not count toward the watch's budget, and the
+Babysit section says it is waiting for the person. Another agent's `thread_send` to a thread the person stopped is
+posted the same way (queued, `resume: false`, its result says so); only the thread's own parent (or an ancestor) may
+still restart it with a message. The plugin's metadata writes (the hold, the settled
 summary, clearing the hold at a run start) run one at a time per session, and a run start clears only the hold it
 read, never a newer one (F08).
 

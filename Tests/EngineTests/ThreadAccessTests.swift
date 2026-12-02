@@ -59,6 +59,9 @@ struct ThreadAccessTests {
         let deliveries = await fixture.harness.server.syntheticDeliveries
         #expect(deliveries.first { $0.text.contains("wake-held") }?.held == true, "held: the text waits in the transcript, no run")
         #expect(deliveries.first { $0.text.contains("wake-free") }?.held == false, "not held: the wake starts a run")
+        // FV03: the held wake's transcript note says it was held, not delivered; the other has no such label.
+        #expect(await fixture.harness.server.syntheticDescription(containing: "wake-held")?.hasPrefix("Held, not started (it was stopped by") == true)
+        #expect(await fixture.harness.server.syntheticDescription(containing: "wake-free") == nil)
     }
 
     /// The person's Stop holds the app's wakes too: a push result after a stopped run does not restart the thread.
