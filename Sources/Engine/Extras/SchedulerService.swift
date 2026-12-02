@@ -56,8 +56,9 @@ public final class SchedulerService {
     /// When a task may be tried again: a deferred run, or a claim that could not be saved. One entry per task at most.
     @ObservationIgnored private var deferredUntil: [String: Date] = [:]
     /// The thread a deferred new-thread run already created, by task and the occurrence it belongs to (F12): its retry
-    /// sends there instead of creating another. One entry per task at most.
-    @ObservationIgnored private var deferredThreads: [String: (due: Date, thread: SessionID)] = [:]
+    /// sends there instead of creating another, provided the thread was made with what the task asks for now (V05).
+    /// One entry per task at most.
+    @ObservationIgnored private var deferredThreads: [String: (due: Date, launch: ThreadLaunch, thread: SessionID)] = [:]
 
     @ObservationIgnored public let clock: any WallClock
     @ObservationIgnored private let store: ProjectionStore
@@ -102,11 +103,38 @@ public final class SchedulerService {
                 if task.createdBy == nil { task.approved = task.definition } else { task.approval = .pending }
                 try? await persist(task)
             }
+            await reconcileInterruptedDispatches()
         } catch {
             lastError = "Scheduled tasks could not be read: \(error.localizedDescription)"
         }
         await tick()
         startLoop()
+    }
+
+    /// Settles every claim a crash interrupted (V04): the claim was saved, so the occurrence is spent, but its outcome
+    /// was not recorded. A recorded run with the claim's ID means only the task's own save was lost. Otherwise it is
+    /// recorded as failed with the reason, never sent again: the prompt may already have reached opencode, and a run
+    /// must not happen twice (A02). A record that cannot be saved keeps the claim for the next launch.
+    private func reconcileInterruptedDispatches() async {
+        for var task in tasks {
+            guard let pending = task.pendingDispatch else { continue }
+            let history = (try? await store.scheduleRuns(task.id)) ?? []
+            if let recorded = history.first(where: { $0.id == pending.runID }) {
+                task.lastRun = recorded
+            } else {
+                var run = ScheduleRun(
+                    scheduleID: task.id, started: pending.started, due: pending.due, trigger: pending.trigger,
+                    outcome: pending.skipped.map { .skipped($0) }
+                        ?? .failed("BelloCode quit while this run was starting; it was not run again, so it cannot run twice"),
+                    missed: pending.missed)
+                run.id = pending.runID
+                guard (try? await store.recordScheduleRun(run)) != nil else { continue }
+                log.notice("scheduled run \(task.id, privacy: .public) was interrupted by a quit; recorded as failed")
+                task.lastRun = run
+            }
+            task.pendingDispatch = nil
+            try? await persist(task)
+        }
     }
 
     /// Arms or disarms dispatch. Arming retries deferred runs at once (their original occurrence) and applies catch-up;
@@ -216,7 +244,8 @@ public final class SchedulerService {
                     scheduleID: id, started: now, due: due, trigger: .catchUp,
                     outcome: .skipped(missed == 1 ? "missed while BelloCode was not running" : "\(missed) runs missed while BelloCode was not running"),
                     missed: missed)
-                guard await claim(id, due: due, from: now) != nil else { continue }
+                let pending = PendingDispatch(runID: run.id, due: due, started: now, trigger: .catchUp, missed: missed, skipped: ScheduleRun.skippedReason(run))
+                guard await claim(id, due: due, from: now, pending: pending) != nil else { continue }
                 await finish(id, run: run)
             }
         }
@@ -281,6 +310,7 @@ public final class SchedulerService {
         task.created = old.created
         task.approved = old.approved
         task.approval = old.approval
+        task.pendingDispatch = old.pendingDispatch
         if consent {
             if task.approval == .approved { task.approved = task.definition }
         } else if task.definition != old.approved || (task.enabled && !old.enabled) {
@@ -321,6 +351,7 @@ public final class SchedulerService {
     /// Undo of `delete`: the same task, next run recomputed from now (run history is not restored).
     public func restore(_ task: ScheduledTask) async throws {
         var restored = task
+        restored.pendingDispatch = nil
         let now = clock.now()
         if let next = restored.nextRun, next <= now {
             restored.nextRun = ScheduleCalendar.next(after: now, rule: restored.rule, timeZone: restored.timeZone, anchor: restored.anchor)
@@ -407,11 +438,14 @@ public final class SchedulerService {
             reschedule()
         }
         let started = clock.now()
+        let runID = ScheduleRun.makeID()
         // A timed run claims its occurrence durably before anything is sent (A02): if that cannot be saved nothing is
-        // sent, and once it is saved no later failure can make the same occurrence due again.
+        // sent, and once it is saved no later failure can make the same occurrence due again. The claim records the
+        // run as pending in the same write, so a crash before its outcome is recorded is found at launch (V04).
         var claimed: ScheduledTask?
         if trigger != .manual {
-            guard let advanced = await claim(id, due: due, from: started) else { return }
+            let pending = PendingDispatch(runID: runID, due: due, started: started, trigger: trigger, missed: missed)
+            guard let advanced = await claim(id, due: due, from: started, pending: pending) else { return }
             claimed = advanced
             task = advanced
         }
@@ -424,8 +458,11 @@ public final class SchedulerService {
                 switch task.destination {
                 case .newThread:
                     // A retry of an occurrence whose thread was created before opencode became unreachable sends there (F12).
+                    // Only a thread made for this task as it is now: an edit since (project, agent, model, mode)
+                    // gets a new thread, and the stale one receives nothing (V05).
                     let thread: SessionID
-                    if trigger != .manual, let reuse = deferredThreads[id], reuse.due == due {
+                    let launch = ThreadLaunch(task)
+                    if trigger != .manual, let reuse = deferredThreads[id], reuse.due == due, reuse.launch == launch, runner.threadExists(reuse.thread) {
                         thread = reuse.thread
                     } else {
                         let title = "\(task.name) · \(Self.runTitle(started, timeZone: task.timeZone))"
@@ -457,7 +494,7 @@ public final class SchedulerService {
         if unreachable, let claimed {
             log.info("scheduled run \(task.id, privacy: .public) deferred: opencode unreachable")
             deferredUntil[id] = clock.now().addingTimeInterval(deferralRetry)
-            if let createdThread { deferredThreads[id] = (due, createdThread) }
+            if let createdThread { deferredThreads[id] = (due, ThreadLaunch(task), createdThread) }
             if await giveBack(id, due: due, claimed: claimed) {
                 deferred.insert(id)
                 return
@@ -465,9 +502,10 @@ public final class SchedulerService {
             // The occurrence could not be given back (storage): it is spent; record why rather than keep it pending.
             deferredUntil[id] = nil
             deferredThreads[id] = nil
-            let run = ScheduleRun(
+            var run = ScheduleRun(
                 scheduleID: id, started: started, due: due, trigger: trigger,
                 outcome: .failed("opencode was unreachable and the retry could not be saved"), missed: missed)
+            run.id = runID
             await finish(id, run: run)
             return
         }
@@ -477,18 +515,20 @@ public final class SchedulerService {
             deferredThreads[id] = nil
         }
         log.info("scheduled run \(task.id, privacy: .public): \(trigger.rawValue, privacy: .public)")
-        let run = ScheduleRun(scheduleID: task.id, started: started, due: due, trigger: trigger, outcome: outcome, missed: missed)
+        var run = ScheduleRun(scheduleID: task.id, started: started, due: due, trigger: trigger, outcome: outcome, missed: missed)
+        run.id = runID
         await finish(task.id, run: run)
     }
 
     /// Moves the task past `due` (a past one-off is disabled) and saves it, provided `due` is still its active
     /// occurrence. Returns the saved task, or nil: no longer due, or the save failed, in which case the task backs off
     /// for `deferralRetry` instead of being retried at once (A09) and `lastError` says why.
-    private func claim(_ id: String, due: Date, from now: Date) async -> ScheduledTask? {
+    private func claim(_ id: String, due: Date, from now: Date, pending: PendingDispatch) async -> ScheduledTask? {
         await mutating {
             guard var task = self.task(id), task.isActive, task.nextRun == due else { return nil }
             task.nextRun = ScheduleCalendar.next(after: now, rule: task.rule, timeZone: task.timeZone, anchor: task.anchor)
             if task.nextRun == nil { task.enabled = false }
+            task.pendingDispatch = pending
             do {
                 try await persist(task)
                 return task
@@ -507,6 +547,7 @@ public final class SchedulerService {
             guard var task = self.task(id), task.nextRun == claimed.nextRun, task.enabled == claimed.enabled else { return false }
             task.nextRun = due
             task.enabled = true
+            task.pendingDispatch = nil
             do {
                 try await persist(task)
                 return true
@@ -523,6 +564,7 @@ public final class SchedulerService {
             try? await store.recordScheduleRun(run)
             guard var task = self.task(id) else { return }
             task.lastRun = run
+            if task.pendingDispatch?.runID == run.id { task.pendingDispatch = nil }
             if case .failed(let reason) = run.outcome, reason == "its thread no longer exists" { task.enabled = false }
             try? await persist(task)
         }
@@ -584,4 +626,25 @@ public final class SchedulerService {
         formatter.dateFormat = "d MMM HH:mm"
         return formatter.string(from: date)
     }
+}
+
+/// What a scheduled run's new thread was created with (V05): a deferred retry reuses that thread only while the task
+/// still asks for the same.
+struct ThreadLaunch: Equatable {
+    var directory: String
+    var agent: String?
+    var model: ModelSelection?
+    var permissionMode: PermissionMode?
+
+    init(_ task: ScheduledTask) {
+        directory = task.directory
+        agent = task.agent
+        model = task.model
+        permissionMode = task.permissionMode
+    }
+}
+
+extension ScheduleRun {
+    /// The reason of a skipped run (nil for any other outcome).
+    static func skippedReason(_ run: ScheduleRun) -> String? { if case .skipped(let reason) = run.outcome { reason } else { nil } }
 }

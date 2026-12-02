@@ -32,14 +32,19 @@ burst. Ticks on launch, timer (injected `WallClock`), and `NSWorkspace.didWake`.
 first successful reconcile** (deep review 1, C7): definitions show at once, but nothing runs while the connection is not
 live (launch before the server is ready, a reconnect). A run that cannot reach opencode (no endpoint, connection
 refused, 503) keeps its due occurrence (no record, a one-off stays enabled; `SchedulerService.deferred`) and is retried
-30 s later or on the next arm, sending into the thread it already created if it got that far (F12); a rejection, timeout
+30 s later or on the next arm, sending into the thread it already created if it got that far (F12), but only while the task still asks for the same
+project, agent, model and mode and the thread exists; after such an edit the retry creates a new thread and the old one
+receives nothing (1.0.3 V05); a rejection, timeout
 or unknown delivery is recorded as before. **Dispatch (1.0.3: A02, A06, A09, F02, F03, F07):** ticks are single-flight
 (a wake, arm or launch tick during a pass joins it and asks for one more pass); each pass runs in its own task, so a
 reschedule never cancels a run, and tasks due at the same minute all run in that pass as on time. Each task is re-read
 and re-decided (enabled, approved as defined, still due) just before it runs, so one disabled, edited or deleted during
 the pass is left alone. A timed run first saves its task moved past the occurrence (a one-off disabled), then sends:
 if that save fails nothing is sent, the task backs off 30 s and Settings shows the save error; a failed save after the
-send cannot make the occurrence due again (at most once). Task edits, claims and run records are serialised, and an edit
+send cannot make the occurrence due again (at most once). The same save marks the run as pending
+(`ScheduledTask.pendingDispatch`, with the run's ID); the recorded run clears it. A launch that finds a pending run
+whose outcome was never recorded (the app died in between) records it as failed with the reason and does not send it
+again, since it may already have reached opencode (1.0.3 V04). Task edits, claims and run records are serialised, and an edit
 never carries back the scheduler's own next run, last run or anchor. The timer parks while dispatch is disarmed and only
 wakes for a task a pass can run (not running, not backing off). Destination: a new thread per run in
 the project, or a message into a thread (queued if running; a deleted thread disables the task; a thread whose last
