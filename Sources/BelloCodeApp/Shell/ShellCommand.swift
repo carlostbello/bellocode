@@ -29,6 +29,9 @@ import Engine
     func steerPrompt(_ sender: Any?)
     func stopAgent(_ sender: Any?)
     func retryUnconfirmedSend(_ sender: Any?)
+    func attachFiles(_ sender: Any?)
+    func steerOldestQueuedPrompt(_ sender: Any?)
+    func removeLatestQueuedPrompt(_ sender: Any?)
     func chooseModel(_ sender: Any?)
     func choosePermissionMode(_ sender: Any?)
     func togglePlanMode(_ sender: Any?)
@@ -79,6 +82,8 @@ enum ShellCommand: String, CaseIterable, Sendable {
     case togglePinProject, removeProject, revealInFinder, copyPath
     case nextNeedsAttention, focusComposer, focusNextRegion, focusPreviousRegion, toggleTerminal
     case sendMessage, queueFollowUp, steerFollowUp, stopRun, retryUnconfirmed
+    // NEON-12: menu and keyboard access for the composer's paperclip and the queued follow-ups' row buttons.
+    case attachFiles, steerQueuedPrompt, removeQueuedPrompt
     case chooseModel, permissionMode, togglePlan
     case allowOnce, allowAlways, denyRequest, submitAnswer, previousRequest, nextRequest
     case findInThread, findNext, findPrevious, useSelectionForFind
@@ -146,6 +151,10 @@ enum ShellCommand: String, CaseIterable, Sendable {
         case .steerFollowUp: #selector(MainWindowController.steerPrompt(_:))
         case .stopRun: #selector(MainWindowController.stopAgent(_:))
         case .retryUnconfirmed: #selector(MainWindowController.retryUnconfirmedSend(_:))
+        // The composer answers attachFiles: itself when focused; the window forwards it otherwise.
+        case .attachFiles: #selector(MainWindowController.attachFiles(_:))
+        case .steerQueuedPrompt: #selector(MainWindowController.steerOldestQueuedPrompt(_:))
+        case .removeQueuedPrompt: #selector(MainWindowController.removeLatestQueuedPrompt(_:))
         case .chooseModel: #selector(MainWindowController.chooseModel(_:))
         case .permissionMode: #selector(MainWindowController.choosePermissionMode(_:))
         case .togglePlan: #selector(MainWindowController.togglePlanMode(_:))
@@ -323,6 +332,9 @@ enum ShellCommand: String, CaseIterable, Sendable {
         case .steerFollowUp: "Steer at Next Step"
         case .stopRun: "Stop Agent"
         case .retryUnconfirmed: "Retry Unconfirmed Message"
+        case .attachFiles: "Attach Files…"
+        case .steerQueuedPrompt: "Steer Oldest Queued Message Now"
+        case .removeQueuedPrompt: "Remove Latest Queued Message"
         case .chooseModel: "Choose Model…"
         case .permissionMode: "Permission Mode…"
         case .togglePlan: "Plan Mode"
@@ -520,7 +532,9 @@ enum ShellCommand: String, CaseIterable, Sendable {
         case .nextTurn: (down, [.command, .option])
         case .lastFailure: ("l", [.command, .option])
         case .showSettings: (",", .command)
-        case .connectProvider, .showWelcome, .retryUnconfirmed: ("", [])
+        case .connectProvider, .showWelcome, .retryUnconfirmed, .attachFiles, .removeQueuedPrompt: ("", [])
+        // T3 Code's key for steering the oldest queued message.
+        case .steerQueuedPrompt: ("\r", [.command, .shift])
         // Terminal.app's keys where they exist; all use ⌘ so a focused terminal keeps its control sequences.
         case .newTerminal: ("t", .command)
         case .closeTerminal: ("w", [.command, .shift])
@@ -688,6 +702,9 @@ struct CommandContext: Equatable, Sendable {
     var isTerminalVisible = false
     /// The displayed thread has a send whose delivery is unknown (Retry checks and resends under the same ID).
     var hasUnconfirmedSend = false
+    /// A queued follow-up of the displayed thread can be steered now / removed (NEON-12).
+    var queuedSteerable = false
+    var queuedRemovable = false
     /// Request commands the displayed thread's front request accepts now.
     var availableRequestCommands: Set<RequestCommand> = []
     /// A thread or draft is displayed and the terminals are bound (New Terminal can act).
@@ -751,6 +768,9 @@ struct CommandContext: Equatable, Sendable {
             if case .thread(_, _, true) = target { return true }
             return false
         case .retryUnconfirmed: return hasUnconfirmedSend
+        case .attachFiles: return composerVisible
+        case .steerQueuedPrompt: return queuedSteerable
+        case .removeQueuedPrompt: return queuedRemovable
         case .chooseModel, .permissionMode, .togglePlan: return composerVisible
         case .allowOnce, .allowAlways, .denyRequest, .submitAnswer, .previousRequest, .nextRequest:
             return command.requestCommand.map(availableRequestCommands.contains) ?? false
@@ -867,6 +887,9 @@ struct CommandContext: Equatable, Sendable {
         case .queueFollowUp, .steerFollowUp: return composerRunning ? "The composer is empty" : "The agent is not running"
         case .stopRun: return "The agent is not running"
         case .retryUnconfirmed: return "No message is waiting for confirmation"
+        case .attachFiles: return "Open a thread"
+        case .steerQueuedPrompt: return "No queued message waits for the end of the turn"
+        case .removeQueuedPrompt: return "No message is queued"
         case .allowOnce, .allowAlways, .denyRequest, .submitAnswer, .previousRequest, .nextRequest:
             return "No approval or question is pending"
         case .findInThread, .findNext, .findPrevious, .useSelectionForFind, .copyMessage, .copyAsMarkdown, .copyCode,

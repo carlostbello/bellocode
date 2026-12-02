@@ -374,6 +374,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             composerRunning: container.composerController.map { $0.runState != .idle } ?? false,
             isTerminalVisible: !split.contentSplit.drawerItem.isCollapsed,
             hasUnconfirmedSend: container.context?.thread?.unconfirmedSends.contains { $0.state == .unknown } ?? false,
+            queuedSteerable: container.queuedPrompts?.steerableID != nil,
+            queuedRemovable: container.queuedPrompts?.removableID != nil,
             availableRequestCommands: Set(RequestCommand.allCases.filter { container.requestStackController?.model?.canPerform($0) ?? false }),
             terminalAvailable: terminals?.hasContext ?? false, terminalSelected: terminals?.activeHasTerminal ?? false,
             terminalHasSelectedText: terminals?.activeHasSelection ?? false,
@@ -560,6 +562,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
             } else {
                 Task { await workspace.threadModel(id).stop() }
             }
+        case .attachFiles:
+            container.composerController?.composer.attachFiles(nil)
+        case .steerQueuedPrompt:
+            container.queuedPrompts?.steerOldest()
+        case .removeQueuedPrompt:
+            container.queuedPrompts?.removeLatest()
         case .retryUnconfirmed:
             guard let thread = container.context?.thread,
                   let send = thread.unconfirmedSends.first(where: { $0.state == .unknown }) else { return }
@@ -630,6 +638,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
     @objc func steerPrompt(_ sender: Any?) { perform(.steerFollowUp) }
     @objc func stopAgent(_ sender: Any?) { perform(.stopRun) }
     @objc func retryUnconfirmedSend(_ sender: Any?) { perform(.retryUnconfirmed) }
+    @objc func attachFiles(_ sender: Any?) { perform(.attachFiles) }
+    @objc func steerOldestQueuedPrompt(_ sender: Any?) { perform(.steerQueuedPrompt) }
+    @objc func removeLatestQueuedPrompt(_ sender: Any?) { perform(.removeQueuedPrompt) }
     @objc func chooseModel(_ sender: Any?) { perform(.chooseModel) }
     @objc func choosePermissionMode(_ sender: Any?) { perform(.permissionMode) }
     @objc func togglePlanMode(_ sender: Any?) { perform(.togglePlan) }
