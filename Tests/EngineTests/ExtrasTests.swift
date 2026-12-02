@@ -551,21 +551,24 @@ struct MergeRequestServiceTests {
         #expect(host.links[other]?.first?.source == .branch)
     }
 
-    /// F13: the bounded record of push outputs already looked at forgets the oldest part, not all of them at once, so
-    /// an unlinked merge request is not linked again from a push the thread already showed.
+    /// F13: the bounded record of push outputs already looked at forgets the oldest part, not all of them at once. Seen
+    /// through its only effect: a push part still remembered is not looked at again (so it links nothing), a forgotten
+    /// one is. Neither thread has the merge request linked or unlinked, so W2's unlinked record (F10) plays no part.
     @Test func seenPushOutputsForgetTheOldestFirst() async throws {
         let (service, _, host, transport) = try await make()
         GitLabFixtures.install(transport, mr: GitLabFixtures.mr())
         let push = "remote: View merge request for feat/checklist:\nremote:   \(GitLabFixtures.ref.url)\n"
-        await service.noticeCommand(partID: "p1", sessionID: thread, command: "git status", output: "")
-        await service.noticeCommand(partID: "p2", sessionID: thread, command: "git push -u origin feat/checklist", output: push)
-        #expect(host.links[thread]?.map(\.ref) == [GitLabFixtures.ref])
-        try await service.unlink([GitLabFixtures.ref], from: thread)
-        #expect(host.links[thread]?.isEmpty ?? true)
+        let other = SessionID("ses_other")
+        // Two pushes seen before their output carried the link (nothing to link yet).
+        await service.noticeCommand(partID: "p1", sessionID: thread, command: "git push -u origin feat/checklist", output: "")
+        await service.noticeCommand(partID: "p2", sessionID: other, command: "git push -u origin feat/checklist", output: "")
         // One past the bound: only "p1", the oldest, is forgotten.
-        for index in 0..<4_095 { await service.noticeCommand(partID: "x\(index)", sessionID: thread, command: "ls", output: "") }
-        await service.noticeCommand(partID: "p2", sessionID: thread, command: "git push -u origin feat/checklist", output: push)
-        #expect(host.links[thread]?.isEmpty ?? true, "the push already seen does not link the merge request again")
+        let filler = MergeRequestService.seenOutputLimit - 1
+        for index in 0..<filler { await service.noticeCommand(partID: "x\(index)", sessionID: thread, command: "ls", output: "") }
+        await service.noticeCommand(partID: "p2", sessionID: other, command: "git push -u origin feat/checklist", output: push)
+        #expect(host.links[other]?.isEmpty ?? true, "p2 is still remembered: not looked at again")
+        await service.noticeCommand(partID: "p1", sessionID: thread, command: "git push -u origin feat/checklist", output: push)
+        #expect(host.links[thread]?.map(\.ref) == [GitLabFixtures.ref], "p1 was forgotten: looked at again, it links")
         service.shutdown()
     }
 
