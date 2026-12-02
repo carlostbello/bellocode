@@ -142,6 +142,11 @@ struct OpenCodeSettingsTests {
 @MainActor @Suite(.serialized) struct SettingsWindowPlacementTests {
     @Test func reopeningKeepsTheMovedFrame() throws {
         _ = NSApplication.shared
+        // Start without a frame saved by an earlier run: one left at a screen edge would put the moved window partly
+        // off screen, and AppKit pulls it back when it is shown again.
+        let savedKey = "NSWindow Frame \(SettingsWindowController.frameName)"
+        UserDefaults.standard.removeObject(forKey: savedKey)
+        defer { UserDefaults.standard.removeObject(forKey: savedKey) }
         let controller = SettingsWindowController(settings: AppSettings(defaults: nil), auth: nil, importSource: nil)
         controller.show(pane: "general")
         let window = try #require(controller.window)
