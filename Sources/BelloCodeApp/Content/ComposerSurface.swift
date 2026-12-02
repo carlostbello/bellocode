@@ -428,11 +428,8 @@ final class DraftComposerHost: ComposerHost {
         if let created { return await created.send(submission) }
         var options = source.options
         // Git parity: a project still cloning opens at once; its first send waits for the files (T3 Code).
-        if let job = context.engine.gitProjects?.job(for: context.projectDirectory), job.state == .cloning {
-            await job.waitUntilDone()
-            if case .failed(let message) = job.state { return .failed("The clone failed, so nothing was sent: \(message)") }
-            if job.state == .cancelled { return .failed("The clone was cancelled, so nothing was sent.") }
-        }
+        // Any clone that did not finish refuses, whether it ended before or during the wait (A13).
+        if let refusal = await context.engine.gitProjects?.sendRefusal(for: context.projectDirectory) { return .failed(refusal) }
         if let prepareDirectory {
             do {
                 options.directory = try await prepareDirectory(submission.text)

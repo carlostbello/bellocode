@@ -119,6 +119,9 @@ public enum WorktreeError: Error, Sendable, Equatable, CustomStringConvertible {
     case notAWorktree(String)
     /// No container runner: setup scripts never run on the host (S1). The script was not run.
     case setupNeedsContainer
+    /// Undo restored the checkout and its files, but the staged versions saved at removal are no longer in the
+    /// repository (its objects were pruned); the index was reset to the branch's commit.
+    case stagedVersionsLost(String)
 
     public var description: String { userMessage }
 
@@ -132,6 +135,8 @@ public enum WorktreeError: Error, Sendable, Equatable, CustomStringConvertible {
         case .baseNotFound(let ref): "The base “\(ref)” was not found."
         case .fetchFailed(let message): "Could not fetch from origin: \(message)"
         case .notAWorktree: "This folder is not a worktree of the project."
+        case .stagedVersionsLost:
+            "The checkout and its files were restored, but what was staged could not be: git no longer has those versions. The index now matches the branch's last commit."
         case .setupNeedsContainer:
             "Setup scripts run only in the project's container, and container execution is not available in this build. The script was not run."
         }
@@ -245,7 +250,10 @@ public struct WorktreeService: Sendable {
         var cloned = 0
         if cloneable {
             do {
-                cloned = try await cloneCheckout(from: request.projectDirectory, to: directory)
+                // From the working-tree root, not the project folder: the project may be a subdirectory of the
+                // repository, and the new worktree's root is the repository's root (A08).
+                let root = try await project.git(["rev-parse", "--show-toplevel"]).text.trimmingCharacters(in: .newlines)
+                cloned = try await cloneCheckout(from: root, to: directory)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -270,7 +278,8 @@ public struct WorktreeService: Sendable {
     }
 
     /// Clones every clean tracked file of `source` into `destination` with `clonefile(2)`. Throws on the first clone
-    /// failure (for example `ENOTSUP` off APFS); the caller then checks out what is missing.
+    /// failure (for example `ENOTSUP` off APFS); the caller then checks out what is missing. `source` must be a
+    /// working-tree root: listed paths are taken relative to it and placed at the same paths under `destination`.
     @concurrent
     func cloneCheckout(from source: String, to destination: String) async throws -> Int {
         let repository = GitRepository(directory: source, runner: runner)
@@ -340,7 +349,8 @@ public struct WorktreeService: Sendable {
             let contents = try await contents(of: entry.path)
             if !contents.isEmpty {
                 guard force else { throw WorktreeError.filesAtRisk(contents) }
-                held = try holdContents(of: entry.path)
+                let index = try await indexPath(of: entry.path)
+                held = try holdContents(of: entry.path, index: FileManager.default.fileExists(atPath: index) ? index : nil)
             }
         }
         let head = entry.head ?? ""
@@ -363,8 +373,11 @@ public struct WorktreeService: Sendable {
     }
 
     /// Moves everything in the worktree except its `.git` link into a sibling folder (a rename on the same volume),
-    /// then recycles that folder. Any failure puts the files back and throws.
-    private func holdContents(of directory: String) throws -> URL {
+    /// then recycles that folder. The worktree's index (what was staged) is copied in beside the files as
+    /// `.git/index`: the name is free there, because the worktree's own `.git` link is never moved. Because the whole
+    /// tree moves, the held folder also records what was absent (a tracked file the person deleted). Any failure puts
+    /// the files back and throws.
+    private func holdContents(of directory: String, index: String?) throws -> URL {
         let fileManager = FileManager.default
         let root = URL(filePath: directory, directoryHint: .isDirectory)
         // Named after the worktree, so it is recognisable in the Trash.
@@ -372,6 +385,11 @@ public struct WorktreeService: Sendable {
             path: "\(root.lastPathComponent) (removed worktree \(UUID().uuidString.prefix(8)))", directoryHint: .isDirectory)
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: false)
         do {
+            if let index {
+                let saved = staging.appending(path: Self.heldIndex)
+                try fileManager.createDirectory(at: saved.deletingLastPathComponent(), withIntermediateDirectories: false)
+                try fileManager.copyItem(atPath: index, toPath: saved.path)
+            }
             for name in try fileManager.contentsOfDirectory(atPath: directory) where name != ".git" {
                 try fileManager.moveItem(at: root.appending(path: name), to: staging.appending(path: name))
             }
@@ -380,6 +398,33 @@ public struct WorktreeService: Sendable {
             try? putBack(staging, into: directory)
             throw error
         }
+    }
+
+    /// Where a held folder keeps the worktree's index (beside the files; `putBack` never moves `.git`).
+    static let heldIndex = ".git/index"
+
+    /// The worktree's own index file (`.git/worktrees/<name>/index`; it may not exist yet).
+    private func indexPath(of directory: String) async throws -> String {
+        let output = try await GitRepository(directory: directory, runner: runner).git(["rev-parse", "--git-path", "index"]).text
+        let path = output.trimmingCharacters(in: .newlines)
+        return path.hasPrefix("/") ? path : (directory as NSString).appendingPathComponent(path)
+    }
+
+    /// Whether every object the index names (staged blobs) is still in the repository.
+    private func indexObjectsPresent(_ worktree: GitRepository) async throws -> Bool {
+        let listing = try await worktree.git(["ls-files", "-z", "--stage"], timeout: .seconds(300))
+        guard listing.status == 0 else { return false }
+        var objects = Set<String>()
+        for entry in GitStatusParser.split(listing.stdout) {
+            // "<mode> <object> <stage>\t<path>"; gitlinks (160000) name commits of another repository.
+            let fields = entry.split(separator: " ", maxSplits: 2)
+            guard fields.count == 3, fields[0] != "160000" else { continue }
+            objects.insert(String(fields[1]))
+        }
+        guard !objects.isEmpty else { return true }
+        let input = Data(objects.sorted().map { $0 + "\n" }.joined().utf8)
+        let check = try await worktree.git(["cat-file", "--batch-check=%(objectname)"], input: input, timeout: .seconds(300), allowFailure: true)
+        return check.status == 0 && !check.text.contains(" missing")
     }
 
     /// Moves every item of `held` into `directory`, replacing what is there, then removes the emptied `held`.
@@ -395,10 +440,12 @@ public struct WorktreeService: Sendable {
         try? fileManager.removeItem(at: held)
     }
 
-    /// Undo of `remove`: recreates the branch at its old commit if it was deleted, checks it out again in the same
-    /// folder, then moves the files held at removal (uncommitted, untracked, ignored) back over the checkout. Their
-    /// bytes come back exactly; what was staged in the index comes back as unstaged changes. Throws
-    /// `heldContentsMissing` (after restoring the checkout) when those files were deleted from the Trash.
+    /// Undo of `remove`: recreates the branch at its old commit if it was deleted, registers the worktree again in
+    /// the same folder, then puts back exactly what was held (A03): the index as it was (staged versions distinct from
+    /// the working files) and the working tree as it was, including the absence of files the person deleted. The
+    /// held tree is complete, so nothing is checked out under it. Throws `heldContentsMissing` (after a normal
+    /// checkout) when those files were deleted from the Trash, and `stagedVersionsLost` (after restoring the working
+    /// files) when the saved index names objects the repository no longer has.
     public func restore(_ removed: RemovedWorktree) async throws {
         let project = GitRepository(
             directory: removed.projectDirectory, runner: runner, writableRoots: [(removed.directory as NSString).deletingLastPathComponent])
@@ -406,14 +453,35 @@ public struct WorktreeService: Sendable {
             _ = try await project.git(["branch", branch, removed.head])
         }
         _ = try await project.git(["worktree", "prune"], allowFailure: true)
+        let held = removed.heldContents.map { URL(filePath: $0, directoryHint: .isDirectory) }
+        let heldExists = held.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        var arguments = ["worktree", "add", "--quiet"]
+        if heldExists { arguments.append("--no-checkout") }
         if let branch = removed.branch {
-            _ = try await project.git(["worktree", "add", "--quiet", removed.directory, branch], timeout: .seconds(300))
+            arguments += [removed.directory, branch]
         } else {
-            _ = try await project.git(["worktree", "add", "--quiet", "--detach", removed.directory, removed.head], timeout: .seconds(300))
+            arguments += ["--detach", removed.directory, removed.head]
         }
-        guard let held = removed.heldContents else { return }
-        guard FileManager.default.fileExists(atPath: held) else { throw WorktreeError.heldContentsMissing(held) }
-        try putBack(URL(filePath: held, directoryHint: .isDirectory), into: removed.directory)
+        _ = try await project.git(arguments, timeout: .seconds(300))
+        guard let held else { return }
+        guard heldExists else { throw WorktreeError.heldContentsMissing(held.path) }
+        let worktree = GitRepository(directory: removed.directory, runner: runner)
+        let savedIndex = held.appending(path: Self.heldIndex)
+        let hadSavedIndex = FileManager.default.fileExists(atPath: savedIndex.path)
+        var indexRestored = false
+        if hadSavedIndex {
+            let target = try await indexPath(of: removed.directory)
+            if FileManager.default.fileExists(atPath: target) { try FileManager.default.removeItem(atPath: target) }
+            try FileManager.default.copyItem(atPath: savedIndex.path, toPath: target)
+            indexRestored = try await indexObjectsPresent(worktree)
+        }
+        // Without a usable saved index, the index matches HEAD (what a normal checkout gives); the files still come
+        // back exactly.
+        if !indexRestored { _ = try await worktree.git(["read-tree", "HEAD"], timeout: .seconds(300)) }
+        try putBack(held, into: removed.directory)
+        // The moved files keep their bytes but not their change times: refresh the index's stat data.
+        _ = try await worktree.git(["update-index", "-q", "--refresh"], timeout: .seconds(300), allowFailure: true)
+        if hadSavedIndex, !indexRestored { throw WorktreeError.stagedVersionsLost(removed.directory) }
     }
 
     private func realPath(_ path: String) -> String {

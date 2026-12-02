@@ -55,7 +55,7 @@ public enum GitLabFeature: String, CaseIterable, Sendable, Codable {
     case approvalRules
     /// Byte ranges on job logs (`Range: bytes=-N` answered 206): never documented, probed per instance.
     case jobLogRange
-    /// Draft notes on merge requests (`M/draft_notes`, `bulk_publish`): a review sent as one. Probed (GitLab 2).
+    /// Draft notes on merge requests (`M/draft_notes`, each published by ID): a review staged then sent. Probed (GitLab 2).
     case draftNotes
     /// Merge request dependencies (`M/blocks`): Premium/Ultimate. Probed; CE is unavailable.
     case mergeRequestDependencies

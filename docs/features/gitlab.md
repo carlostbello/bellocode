@@ -38,7 +38,7 @@ controller). OrchestrationUI: `GitLabWorkViews`. App: `MainWindowController+GitL
 | Writes | `POST /projects/:P/merge_requests`, `PUT M`, `POST M/discussions/:d/notes`, `PUT M/discussions/:d`, `POST /jobs/:id/retry`, `POST /jobs/:id/play` | sent once, never auto-retried |
 | Person only | `POST M/approve {sha}`, `PUT M/merge {sha}` | off by default |
 | Review (2) | `GET M/versions`, `M/versions/:id` (diffs; ≤ 300 files, 4 MB, 512 KB/file, cut at a line), `diff_refs` of `GET M`, `GET M/discussions` (positions, `original_position`) | empty versions → `diff_refs`, else "preparing" |
-| Review writes (2) | `GET/POST M/draft_notes`, `DELETE M/draft_notes/:id`, `POST M/draft_notes/bulk_publish`; fallback `POST M/discussions {body, position}`, `…/notes`, `PUT …?resolved=` | draft notes probed (404 → single notes) |
+| Review writes (2) | `GET/POST M/draft_notes`, `DELETE M/draft_notes/:id`, `PUT M/draft_notes/:id/publish` (never `bulk_publish`); fallback `POST M/discussions {body, position}`, `…/notes`, `PUT …?resolved=` | draft notes probed (404 → single notes) |
 | Issues (2) | `GET /projects/:P/issues?state=opened&scope=assigned_to_me&search&page` (20 × ≤ 5), `GET …/issues/:iid`, `…/related_merge_requests`; "Mentioned" = `GET /todos?type=Issue&action=mentioned|directly_addressed&project_id` | related MRs probed |
 | To-dos (2) | `GET /todos?state=pending` (2 × 50), `POST /todos/:id/mark_as_done` | write switch |
 | Approvals (2) | `GET M/approvals` (all tiers: user_can_approve, suggested), `M/approval_state` (eligible, hidden groups), `GET /projects/:P/approvals` (reset on push) | Premium probed; CE never asked |
@@ -101,10 +101,12 @@ Resolved, Comment, Draft, Outdated), author, relative time, note count; click/`o
 per note, "longer on GitLab"). Keys in the diff: `N`/`P` threads, `o` expand, `r` reply, `c` comment on the selection.
 Menu/context/VoiceOver actions: Reply…, Resolve/Reopen, Add to Agent Context (composer, quoted untrusted), Open in
 GitLab; drafts: Edit, Send Now, Discard (Undo). **Drafts**: replies and line/range comments (with GitLab line codes
-`sha1(path)_old_new`) are saved locally and sent only by Submit Review (⌃⌥⌘↩, confirms; says whether it is one review or
-one by one, and counts the person's *other* GitLab draft notes that bulk publish would also send). With draft notes:
-staged then one `bulk_publish` (a failure deletes the staged ones; local drafts stay); without: single notes, each
-removed locally once accepted. **Moved MR**: every send and resolve re-reads the versions first; if the head moved,
+`sha1(path)_old_new`) are saved locally and sent only by Submit Review (⌃⌥⌘↩, confirms; says how they go, and that the
+person's *other* GitLab draft notes stay unpublished). Submit sends exactly the drafts the confirmation listed (1.0.3,
+A04). With draft notes, each is staged and then published by its own ID. `bulk_publish` is never used, because it
+would also publish draft notes written elsewhere, including ones added after the confirmation. A refusal part-way
+deletes the staged notes not yet published (their local drafts stay; the published ones leave the list). Without
+draft notes: single notes, each removed locally once accepted. **Moved MR**: every send and resolve re-reads the versions first; if the head moved,
 nothing is sent, the new version loads and drafts move only where the same line shows the same text (others stay
 Outdated, not sendable). Resolve/unresolve is immediate (explicit) after the same check. All writes need the switch.
 
@@ -228,7 +230,7 @@ the transcript and opencode's files. Snapshots: `.build/debug/BelloCode --snapsh
 TLS with the enterprise CA and proxies; real version/edition answers and token introspection for the token type in use;
 whether job logs honour byte ranges through the proxy; ETag behaviour; rate-limit headers; approval rules on the
 actual tier; `session.generate` cost on the configured model; fork MRs (source ≠ target project); Keychain prompts on a
-signed build. GitLab 2: draft-notes REST and `bulk_publish` on the deployed version; `line_range`/line-code acceptance
+signed build. GitLab 2: draft-notes REST and `PUT …/draft_notes/:id/publish` on the deployed version; `line_range`/line-code acceptance
 for ranges and renamed files; `blocks`/`blockees` availability; `approval_state` eligibility and hidden groups;
 `scope=assigned_to_me` on project issues; to-do targets for epics/designs; real CODEOWNERS files. VoiceOver not run.
 

@@ -78,8 +78,13 @@ public final class GitProjectService {
     }
 
     /// Starts cloning `url` into `destination` (which must not exist or be empty) and returns at once. The project is
-    /// added to the sidebar at once (T3 Code: it opens right away); `job(for:)` lets the composer's send wait for the
-    /// files. A failed clone leaves the project listed with the job's error and Retry.
+    /// added to the sidebar at once (T3 Code: it opens right away); `sendRefusal(for:)` lets the composer's send wait
+    /// for the files. A failed clone leaves the project listed with the job's error and Retry.
+    ///
+    /// git clones into a private staging folder beside the destination, never into the destination itself (A01). Only
+    /// a complete clone is moved into place, with one `rename(2)`, which succeeds only while the destination is still
+    /// empty. Anything the person (or an editor) put there meanwhile is never touched: the clone then fails with a
+    /// conflict. Cleanup after any failure removes the staging folder and nothing else.
     @discardableResult
     public func clone(url: String, into destination: String) throws -> GitCloneJob {
         let manager = FileManager.default
@@ -93,30 +98,69 @@ public final class GitProjectService {
         if clones.count > 16 { clones.removeFirst(clones.count - 16) }
         let runner = git.runner
         try manager.createDirectory(atPath: destination, withIntermediateDirectories: true)
+        let staging = Self.stagingPath(for: destination)
         let add = addProject
         Task { await add(destination) }
         job.task = Task { [weak self, weak job] in
             let result: GitCloneJob.State
             do {
-                _ = try await runner.run(["clone", "--quiet", "--", url, destination], in: parent, timeout: .seconds(1_800), writableRoots: [parent])
+                _ = try await runner.run(["clone", "--quiet", "--", url, staging], in: parent, timeout: .seconds(1_800), writableRoots: [parent])
+                try Task.checkCancellation()
+                try Self.moveIntoPlace(staging, destination)
                 result = .finished
             } catch is CancellationError {
-                Self.empty(destination)
                 result = .cancelled
+            } catch let conflict as CloneConflict {
+                result = .failed(conflict.message)
             } catch {
-                Self.empty(destination)
                 result = .failed((error as? GitError)?.userMessage ?? "The clone failed.")
             }
+            if result != .finished { Self.discardStaging(staging) }
             if result == .finished { self?.git.refreshAll(under: destination) }
             job?.finish(result)
         }
         return job
     }
 
-    /// Removes what a failed clone left inside `destination`, keeping the (listed) folder itself.
-    nonisolated static func empty(_ destination: String) {
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: destination)) ?? [] {
-            try? FileManager.default.removeItem(atPath: (destination as NSString).appendingPathComponent(name))
+    /// A folder only this clone uses: hidden, beside the destination (same volume, so the final move is a rename).
+    nonisolated static func stagingPath(for destination: String) -> String {
+        let parent = (destination as NSString).deletingLastPathComponent
+        let name = (destination as NSString).lastPathComponent
+        return (parent as NSString).appendingPathComponent(".\(name).bellocode-clone-\(UUID().uuidString.prefix(8).lowercased())")
+    }
+
+    struct CloneConflict: Error {
+        let message: String
+    }
+
+    /// Replaces the (empty) destination folder with the finished clone in one `rename(2)`. POSIX allows that only
+    /// while the destination is an empty directory (or absent), so content added there is never replaced.
+    nonisolated static func moveIntoPlace(_ staging: String, _ destination: String) throws {
+        guard rename(staging, destination) != 0 else { return }
+        let code = errno
+        if code == ENOTEMPTY || code == EEXIST {
+            throw CloneConflict(message: "Files were added to \((destination as NSString).abbreviatingWithTildeInPath) while it was cloning, so the clone was not put there and nothing in the folder was changed. Move those files elsewhere, then choose Retry.")
+        }
+        throw CloneConflict(message: "The clone finished but could not be moved into \((destination as NSString).abbreviatingWithTildeInPath) (\(String(cString: strerror(code)))). Nothing in the folder was changed.")
+    }
+
+    /// Removes a clone's private staging folder (only ever a path made by `stagingPath(for:)`).
+    nonisolated static func discardStaging(_ staging: String) {
+        guard (staging as NSString).lastPathComponent.contains(".bellocode-clone-") else { return }
+        try? FileManager.default.removeItem(atPath: staging)
+    }
+
+    /// Why a send must not start work in `directory`, or nil when it may. A clone still running there is waited for
+    /// first; afterwards only a finished clone (or no clone at all) lets the send go ahead. A clone that had already
+    /// failed or been cancelled before the send refuses too (A13): its folder is empty, not the project.
+    public func sendRefusal(for directory: String) async -> String? {
+        guard let job = job(for: directory) else { return nil }
+        await job.waitUntilDone()
+        switch job.state {
+        case .finished: return nil
+        case .failed(let message): return "The clone failed, so nothing was sent: \(message) Choose Retry on the project, then send again."
+        case .cancelled: return "The clone was cancelled, so nothing was sent. Choose Retry on the project, then send again."
+        case .cloning: return "The clone has not finished, so nothing was sent."
         }
     }
 

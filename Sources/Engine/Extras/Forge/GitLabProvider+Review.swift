@@ -127,10 +127,12 @@ extension GitLabProvider {
         _ = try await write("DELETE", Self.mrPath(ref) + "/draft_notes/\(id)", try Self.instance(ref), body: nil)
     }
 
-    /// `POST M/draft_notes/bulk_publish`: publishes all of the user's draft notes on the MR as one review.
+    /// `PUT M/draft_notes/:id/publish`: publishes that one draft note. BelloCode never calls `bulk_publish`, which
+    /// publishes every draft note the user has on the MR, including ones written elsewhere and never confirmed here
+    /// (A04).
     @concurrent
-    public func bulkPublishDraftNotes(_ ref: MergeRequestRef) async throws {
-        _ = try await write("POST", Self.mrPath(ref) + "/draft_notes/bulk_publish", try Self.instance(ref), body: nil)
+    public func publishDraftNote(_ ref: MergeRequestRef, id: Int) async throws {
+        _ = try await write("PUT", Self.mrPath(ref) + "/draft_notes/\(id)/publish", try Self.instance(ref), body: nil)
     }
 
     /// The payload of a new thread (`POST M/discussions`).

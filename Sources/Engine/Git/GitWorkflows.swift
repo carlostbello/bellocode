@@ -238,15 +238,20 @@ extension GitRepository {
         }
     }
 
-    /// The remote's default branch (`refs/remotes/<remote>/HEAD`), else `main`/`master` if present.
+    /// The remote's default branch (`refs/remotes/<remote>/HEAD`), else `main`/`master` if present (a guess).
     public func defaultRemoteBranch(remote: String = "origin") async throws -> String? {
-        let head = try await git(["symbolic-ref", "--quiet", "--short", "refs/remotes/\(remote)/HEAD"], allowFailure: true)
-        if head.status == 0 {
-            let name = head.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if name.hasPrefix(remote + "/") { return String(name.dropFirst(remote.count + 1)) }
-        }
+        if let recorded = try await recordedRemoteHead(remote: remote) { return recorded }
         for candidate in ["main", "master"] where try await resolves("refs/remotes/\(remote)/\(candidate)") { return candidate }
         return nil
+    }
+
+    /// The default branch the remote reported (`refs/remotes/<remote>/HEAD`, set by clone or `remote set-head`), or
+    /// nil when none was recorded. Never a guess.
+    public func recordedRemoteHead(remote: String = "origin") async throws -> String? {
+        let head = try await git(["symbolic-ref", "--quiet", "--short", "refs/remotes/\(remote)/HEAD"], allowFailure: true)
+        guard head.status == 0 else { return nil }
+        let name = head.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.hasPrefix(remote + "/") ? String(name.dropFirst(remote.count + 1)) : nil
     }
 
     /// Commits on HEAD not on `base` (for "commits ahead of the default branch").

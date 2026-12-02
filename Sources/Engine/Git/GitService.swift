@@ -128,7 +128,13 @@ public final class GitService {
     let store: ProjectionStore?
     private var models: [String: GitRepositoryModel] = [:]
     private var recency: [String] = []
+    /// Saved non-default preferences, one per project the person configured: the in-memory copy of those store rows,
+    /// kept so the synchronous `cachedPreferences` (container mounts) never answers defaults for a configured project.
     private var preferenceCache: [String: WorkspacePreferences] = [:]
+    /// Projects whose stored preferences were read and are the defaults, least recently used first. Bounded (A22):
+    /// dropping one is invisible, because a miss answers the same defaults and `preferences` re-reads the store.
+    private var defaultPreferenceDirectories: [String] = []
+    static let defaultPreferenceLimit = 64
     static let log = Logger(subsystem: "dev.bellocode.engine", category: "git")
 
     public init(client: @escaping @Sendable () async throws -> OpenCodeClient, store: ProjectionStore?, runner: GitRunner = GitRunner()) {
@@ -194,16 +200,44 @@ public final class GitService {
 
     public func preferences(projectDirectory: String) async -> WorkspacePreferences {
         if let cached = preferenceCache[projectDirectory] { return cached }
+        if defaultPreferenceDirectories.contains(projectDirectory) {
+            rememberDefaults(projectDirectory)
+            return WorkspacePreferences()
+        }
         let loaded = (try? await store?.preference("workspace.\(projectDirectory)", as: WorkspacePreferences.self)) ?? nil
+        // A save during the read wins.
+        if let cached = preferenceCache[projectDirectory] { return cached }
         let value = loaded ?? WorkspacePreferences()
-        preferenceCache[projectDirectory] = value
+        remember(value, for: projectDirectory)
         return value
     }
 
     public func setPreferences(_ value: WorkspacePreferences, projectDirectory: String) async {
-        preferenceCache[projectDirectory] = value
+        remember(value, for: projectDirectory)
         try? await store?.setPreference("workspace.\(projectDirectory)", value)
     }
+
+    /// Keeps a non-default value for good (it mirrors a store row) and a default one in the bounded recency list.
+    private func remember(_ value: WorkspacePreferences, for directory: String) {
+        if value == WorkspacePreferences() {
+            preferenceCache[directory] = nil
+            rememberDefaults(directory)
+        } else {
+            defaultPreferenceDirectories.removeAll { $0 == directory }
+            preferenceCache[directory] = value
+        }
+    }
+
+    private func rememberDefaults(_ directory: String) {
+        defaultPreferenceDirectories.removeAll { $0 == directory }
+        defaultPreferenceDirectories.append(directory)
+        if defaultPreferenceDirectories.count > Self.defaultPreferenceLimit {
+            defaultPreferenceDirectories.removeFirst(defaultPreferenceDirectories.count - Self.defaultPreferenceLimit)
+        }
+    }
+
+    /// Tests: how many directories the preference cache holds (non-default values plus remembered defaults).
+    var preferenceCacheCount: Int { preferenceCache.count + defaultPreferenceDirectories.count }
 
     // MARK: opencode-backed reads
 

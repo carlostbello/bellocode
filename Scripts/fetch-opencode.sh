@@ -9,7 +9,9 @@
 # without changing the pin (the regression gate, `make opencode-verify`).
 # If the download fails, the script falls back to the local `opencode` when, and only when, its version equals the
 # pin and its binary SHA-256 matches the recorded one. Verified archives are cached in
-# ~/Library/Caches/BelloCode/downloads so parallel checkouts download once. Safe to run repeatedly.
+# ~/Library/Caches/BelloCode/downloads so parallel checkouts download once. Each run downloads into a file of its own
+# there and renames it to the shared name only once verified, so concurrent cold checkouts never share a partial
+# download. Safe to run repeatedly.
 
 set -euo pipefail
 
@@ -68,15 +70,18 @@ fetch_release() {
     say "using cached archive $archive"
   else
     say "downloading $url"
-    curl -fL --retry 3 --connect-timeout 20 --progress-bar -o "$archive.partial" "$url" || return 1
-    local got
-    got="$(sha256 "$archive.partial")"
+    # A download file of this run's own in the cache folder (other checkouts may be fetching at the same time):
+    # verified, then renamed into place in one step, so the shared name only ever holds a complete, verified archive.
+    local partial got
+    partial="$(mktemp "$CACHE/.opencode-$VERSION-$PLATFORM.XXXXXX")" || return 1
+    curl -fL --retry 3 --connect-timeout 20 --progress-bar -o "$partial" "$url" || { rm -f "$partial"; return 1; }
+    got="$(sha256 "$partial")"
     if [[ "$got" != "$ARCHIVE_SHA" ]]; then
-      rm -f "$archive.partial"
+      rm -f "$partial"
       warn "archive SHA-256 mismatch: expected $ARCHIVE_SHA, got $got"
       return 1
     fi
-    mv -f "$archive.partial" "$archive"
+    mv -f "$partial" "$archive"
   fi
   local extract="$WORK/extract"
   rm -rf "$extract" && mkdir -p "$extract"
@@ -135,15 +140,18 @@ fetch_ripgrep() {
   local archive="$CACHE/$name.tar.gz"
   mkdir -p "$CACHE"
   if [[ ! -f "$archive" || "$(sha256 "$archive")" != "$RG_SHA" ]]; then
-    curl -fsSL --retry 2 -o "$archive.partial" "https://github.com/BurntSushi/ripgrep/releases/download/$RG_VERSION/$name.tar.gz" || return 1
-    mv -f "$archive.partial" "$archive"
-  fi
-  local got
-  got="$(sha256 "$archive")"
-  if [[ "$got" != "$RG_SHA" ]]; then
-    warn "ripgrep archive SHA-256 mismatch: expected $RG_SHA, got $got"
-    rm -f "$archive"
-    return 1
+    # Same as the opencode archive: a private download file, verified before it takes the shared name.
+    local partial got
+    partial="$(mktemp "$CACHE/.$name.XXXXXX")" || return 1
+    curl -fsSL --retry 2 -o "$partial" "https://github.com/BurntSushi/ripgrep/releases/download/$RG_VERSION/$name.tar.gz" \
+      || { rm -f "$partial"; return 1; }
+    got="$(sha256 "$partial")"
+    if [[ "$got" != "$RG_SHA" ]]; then
+      warn "ripgrep archive SHA-256 mismatch: expected $RG_SHA, got $got"
+      rm -f "$partial"
+      return 1
+    fi
+    mv -f "$partial" "$archive"
   fi
   local work
   work="$(mktemp -d)"
