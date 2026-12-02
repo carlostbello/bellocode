@@ -2,6 +2,7 @@ import { describe, expect, setSystemTime, test } from "bun:test"
 import * as A from "../src/auto.ts"
 import * as L from "../src/logic.ts"
 import { makePlugin, running } from "./fake-context.ts"
+import vectors from "./permission-mode-vectors.json"
 
 // 1.0.3 fix round, workstream W1: thread-to-thread permissions (F05, F11), metadata races (F08), concurrent delegation
 // (A17) and the polling sleep (NEON-17).
@@ -29,6 +30,19 @@ const rejects = (promise: Promise<unknown>) =>
     (error: Error) => error,
   )
 
+describe("permission-mode classification shared with Swift (R10)", () => {
+  // The same vectors run in Swift (PermissionModeVectorTests): a mode is read from all of its rules, never from the
+  // first rule or the Auto marker alone, and unknown rules rank narrowest as a caller and broadest as a target.
+  for (const vector of vectors.vectors) {
+    test(vector.name, () => {
+      const rules = vector.rules as A.Rule[] | null
+      expect(A.recognisedMode(rules) ?? null).toBe(vector.mode as A.PermissionMode | null)
+      expect(A.ceilingMode(rules, "caller")).toBe(vector.caller as A.PermissionMode)
+      expect(A.ceilingMode(rules, "target")).toBe(vector.target as A.PermissionMode)
+    })
+  }
+})
+
 describe("permission-mode ceiling (F05)", () => {
   test("modes are read from the rules and ordered ask < autoEdit < auto < fullAccess", () => {
     expect(A.recognisedMode(ASK)).toBe("ask")
@@ -52,6 +66,18 @@ describe("permission-mode ceiling (F05)", () => {
     expect(A.ceilingMode(CUSTOM, "caller")).toBe("ask")
     expect(A.ceilingMode(AUTO_EDIT, "target")).toBe("autoEdit")
     expect(A.modeLabel(undefined)).toContain("no permission mode")
+  })
+
+  // R10: a target whose rules begin like Ask's but are not all of them is custom (broadest), so an Ask caller asks.
+  test("thread_send to a thread with a single edit-asks rule asks an Ask caller", async () => {
+    const plugin = await makePlugin()
+    plugin.add({ id: "ses_caller", permissions: ASK })
+    plugin.add({ id: "ses_custom", title: "Custom", time: running, permissions: [{ action: "edit", resource: "*", effect: "ask" }] })
+    await plugin.run("thread_send", { threadID: "ses_custom", message: "hi", delivery: "steer" })
+    const asked = asserts(plugin)
+    expect(asked.map((item) => item.action)).toEqual([A.BROADER_THREAD_ACTION])
+    expect(asked[0].resources[0]).toContain("custom rules")
+    expect(asked[0].metadata).toMatchObject({ callerMode: "ask", targetMode: "custom rules" })
   })
 
   test("thread_send and thread_interrupt to a thread without a mode ask a narrower caller", async () => {
