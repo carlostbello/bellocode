@@ -64,9 +64,18 @@ public final class GitProjectService {
     /// (`git.unfinishedClones`) so it survives relaunch, Retry and the 16-job display cap. A finished clone removes
     /// its record; a failed or cancelled one keeps it (with the reason) until a retry finishes.
     @ObservationIgnored private(set) var unfinished: [String: CloneRecord] = [:]
-    /// Identifies this process's clones in the ledger: a record of another owner was left by an earlier launch (one
-    /// engine owns a data root at a time).
+    /// Identifies this service's clones in the ledger. A record of another owner was left by an earlier launch: only
+    /// the holder of the ledger's lease (`claimLedger`) settles records, and no other service runs clones, so another
+    /// owner's clone cannot still be running (R1).
     @ObservationIgnored let owner = UUID().uuidString
+    /// Sole ownership of the ledger and of launch cleanup for this data (R1): nil until claimed, or when another
+    /// launch on the same database holds it (then this service never settles, removes, writes or clones).
+    @ObservationIgnored private var lease: CloneLedgerLease?
+    /// Whether this service owns the ledger; nil until first asked.
+    @ObservationIgnored private var ownsLedger: Bool?
+    /// The stored ledger could not be read at launch (R2): which folders are unfinished clones is unknown, so a send to
+    /// a folder that is not a repository refuses, and no clone starts (its save would overwrite the unread records).
+    @ObservationIgnored private(set) var ledgerUnreadable = false
     @ObservationIgnored private var loading: Task<[String], Never>?
     @ObservationIgnored private var saving: Task<Bool, Never>?
     static let ledgerKey = "git.unfinishedClones"
@@ -144,6 +153,7 @@ public final class GitProjectService {
         if let current = unfinished[key], current.failure == nil {
             throw GitError.failed(command: "clone", status: 1, message: "\((destination as NSString).abbreviatingWithTildeInPath) is already being cloned.")
         }
+        if let refusal = ledgerRefusal() { throw GitError.failed(command: "clone", status: 1, message: refusal) }
         if unfinished[key] == nil, unfinished.count >= Self.ledgerLimit {
             pruneRecordsWithoutFolders()
             if unfinished.count >= Self.ledgerLimit {
@@ -153,6 +163,7 @@ public final class GitProjectService {
             }
         }
         let parent = (destination as NSString).deletingLastPathComponent
+        let createdDestination = !manager.fileExists(atPath: destination)
         try manager.createDirectory(atPath: parent, withIntermediateDirectories: true)
         try manager.createDirectory(atPath: destination, withIntermediateDirectories: true)
         let job = GitCloneJob(url: url, destination: destination, name: GitRemoteURL(url)?.projectPath ?? (destination as NSString).lastPathComponent)
@@ -163,12 +174,18 @@ public final class GitProjectService {
         let token = UUID().uuidString
         unfinished[key] = CloneRecord(url: url, destination: destination, staging: staging, token: token, owner: owner, started: .now, failure: nil)
         let add = addProject
-        Task { await add(destination) }
         job.task = Task { [weak self, weak job] in
             let result: GitCloneJob.State
             do {
                 // Recorded before the staging folder exists: launch cleanup can always tell it is the app's.
-                guard await self?.save() == true else { throw CloneConflict(message: "The clone could not be recorded, so it was not started. Choose Git ▸ Retry Clone.") }
+                guard await self?.save() == true else {
+                    // Never listed (R2): without its durable record a relaunch would take the empty folder for the
+                    // project. The folder is removed only if the app made it and it is still empty.
+                    if createdDestination { rmdir(destination) }
+                    throw CloneConflict(message: "The clone could not be recorded, so it was not started and the folder was not added. Choose Git ▸ Retry Clone.")
+                }
+                // Listed only now that its record (the first-send guard) is durable (R2); it still opens at once.
+                Task { await add(destination) }
                 try Task.checkCancellation()
                 try Self.createStaging(staging, token: token)
                 _ = try await runner.run(["clone", "--quiet", "--", url, Self.stagedRepository(staging)], in: parent, timeout: .seconds(1_800), writableRoots: [parent])
@@ -226,13 +243,25 @@ public final class GitProjectService {
     @discardableResult
     public func beginLoading() -> Task<[String], Never> {
         if let loading { return loading }
+        let owns = claimLedger()
         let task = Task<[String], Never> { [weak self] in
             guard let self, let store = self.git.store else { return [] }
             let stored: [CloneRecord]
             do {
                 stored = try await store.preference(Self.ledgerKey, as: [CloneRecord].self) ?? []
             } catch {
+                // Unknown is not empty (R2): sends to folders that are not repositories refuse, and no clone starts.
                 Self.log.error("the unfinished clone records are unreadable; none were settled")
+                self.ledgerUnreadable = true
+                return []
+            }
+            guard owns else {
+                // Another launch owns these records and may be running their clones (R1): they are read, so their
+                // folders refuse a send here, but nothing is settled, removed or written.
+                Self.log.error("another launch owns the clone records; none were settled")
+                for record in stored where self.unfinished[Self.key(record.destination)] == nil {
+                    self.unfinished[Self.key(record.destination)] = record
+                }
                 return []
             }
             let settled = await Self.settle(stored, owner: self.owner)
@@ -287,7 +316,8 @@ public final class GitProjectService {
         let task = Task<Bool, Never> { [weak self] in
             _ = await previous?.value
             _ = await loading?.value
-            guard let self else { return false }
+            // Never over records this service does not own or could not read (R1, R2).
+            guard let self, self.ledgerRefusal(claiming: false) == nil else { return false }
             let snapshot = self.unfinished.values.sorted { $0.destination < $1.destination }
             do {
                 try await store.setPreference(Self.ledgerKey, snapshot)
@@ -299,6 +329,42 @@ public final class GitProjectService {
         }
         saving = task
         return await task.value
+    }
+
+    /// Claims sole ownership of the ledger for this database (R1), once: true with no store or an in-memory one (no
+    /// other launch can open it), else whether this service holds the lease beside the database file. Launch cleanup
+    /// starts before the server's data lock, so it cannot rely on that one.
+    private func claimLedger() -> Bool {
+        if let ownsLedger { return ownsLedger }
+        var owns = true
+        if case .file(let url) = git.store?.location {
+            lease = CloneLedgerLease.acquire(url.deletingLastPathComponent().appending(path: url.lastPathComponent + ".clones.lock").path)
+            owns = lease != nil
+        }
+        ownsLedger = owns
+        return owns
+    }
+
+    /// Why no clone may start or be recorded now (R1, R2), or nil. Without `claiming`, an unclaimed ledger (after
+    /// `stop`) refuses too: a clone cancelled by the stop never writes over the next launch's records.
+    private func ledgerRefusal(claiming: Bool = true) -> String? {
+        if ledgerUnreadable {
+            return "BelloCode could not read its record of unfinished clones, so no clone was started (it would overwrite that record). Quit and reopen BelloCode, then try again."
+        }
+        if !(claiming ? claimLedger() : ownsLedger == true) {
+            return "Another BelloCode is using the same local data, so the clone was not started there. Quit the other one, then try again."
+        }
+        return nil
+    }
+
+    /// The engine stopped: running clones are cancelled and the ledger's lease is released, so a later launch on the
+    /// same data owns it and settles what is left (no clone of this service runs on after that).
+    func stop() {
+        for job in clones where job.state == .cloning { job.cancel() }
+        lease = nil
+        ownsLedger = nil
+        loading = nil
+        ledgerUnreadable = false
     }
 
     /// A folder only this clone uses: hidden, beside the destination (same volume, so the final move is a rename).
@@ -402,7 +468,14 @@ public final class GitProjectService {
     public func sendRefusal(for directory: String) async -> String? {
         _ = await loading?.value
         if let job = job(for: directory) { await job.waitUntilDone() }
-        guard let record = unfinished[Self.key(directory)] else { return nil }
+        let isRepository = FileManager.default.fileExists(atPath: (directory as NSString).appendingPathComponent(".git"))
+        guard let record = unfinished[Self.key(directory)] else {
+            // The records could not be read (R2): an empty folder may be a clone that did not finish. Fail closed.
+            if ledgerUnreadable, !isRepository {
+                return "BelloCode could not read its record of unfinished clones, so it cannot tell whether this folder is a clone that did not finish. Nothing was sent. Quit and reopen BelloCode, then send again."
+            }
+            return nil
+        }
         guard let message = record.failure else { return "The clone has not finished, so nothing was sent." }
         if FileManager.default.fileExists(atPath: (record.destination as NSString).appendingPathComponent(".git")) { return nil }
         if message == Self.cancelledReason { return "The clone was cancelled, so nothing was sent. Choose Git ▸ Retry Clone, then send again." }
@@ -467,4 +540,27 @@ struct CloneRecord: Codable, Sendable, Equatable {
     var started: Date
     /// Why it did not finish; nil while it runs.
     var failure: String?
+}
+
+/// Sole ownership of one database's clone ledger and launch cleanup (R1): `flock` on a private file beside the database,
+/// held for the engine's life. A second launch on the same data does not get it, so it never removes a live clone's
+/// staging folder or rewrites its record. The kernel releases it when the process exits, so a crash never leaves it held.
+final class CloneLedgerLease {
+    private let fd: Int32
+
+    private init(fd: Int32) { self.fd = fd }
+
+    /// The lease, or nil when another holder has it or the file cannot be opened as a private regular file.
+    static func acquire(_ path: String) -> CloneLedgerLease? {
+        let fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(), flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            return nil
+        }
+        return CloneLedgerLease(fd: fd)
+    }
+
+    deinit { close(fd) }
 }
