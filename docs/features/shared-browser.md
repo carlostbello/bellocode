@@ -102,7 +102,11 @@ waiting across threads, 4 per thread, round-robin; overflow, takeover or another
 **Approval:** MCP servers always need a person: until the project is approved the only tool is
 `chrome_request_access`, which raises a card (Allow Once = this thread; Always = the project; revocable in Settings).
 If the thread cannot be told (opencode offline), the card stays and can be answered again; a different answer reverses
-what the earlier one applied first, so Deny leaves no grant from that card, even after a relaunch (1.0.3 A05).
+what the earlier one applied first, so Deny leaves no grant from that card, even after a relaunch (1.0.3 A05). Each
+card's applied answer is recorded under its own ID until the card is removed, and answers apply one at a time: a grant
+is reversed only when no other pinned card's answer still holds it, and a grant already in force (from Settings or a
+card already resolved) is never reversed by a Deny on a card that added nothing. Allow Once from a card still pinned
+stays in force across a relaunch, like Always (V06).
 Access is checked again when a call gets its tab (right before dispatch) and before its result is returned: revoking
 a project cancels its calls already waiting or running, none is sent afterwards, and a running call's result is
 withheld (AV05). Each admitted call carries an authorization that the pooled MCP client checks in the same step that

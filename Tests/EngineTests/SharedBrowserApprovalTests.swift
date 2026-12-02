@@ -75,7 +75,7 @@ struct SharedBrowserApprovalTests {
         // Allow Once after a relaunch: the thread from the durable request.
         let other = Self.card("/p/beta")
         try await relaunched.answerApproval(other, session: SessionID("ses_b"), approved: true, always: false)
-        #expect(relaunched.approvedSessions["ses_b"] == "/p/beta")
+        #expect(relaunched.approvedSessions["ses_b"] == ["/p/beta"])
     }
 
     @Test func anAlwaysThatCannotBeStoredKeepsTheCard() async throws {
@@ -112,7 +112,7 @@ struct SharedBrowserApprovalTests {
         service.wake = { session, _, _ in woken.withLock { $0.append(session.rawValue) } }
         try await service.answerApproval(Self.card(), session: SessionID("ses_a"), approved: true, always: false)
         #expect(woken.withLock { $0 } == ["ses_a"])
-        #expect(service.approvedSessions["ses_a"] == Self.directory)
+        #expect(service.approvedSessions["ses_a"] == [Self.directory])
     }
 
     /// A05: Allow Once is applied, the wake fails so the card stays, and the person then answers Deny: the session
@@ -178,6 +178,114 @@ struct SharedBrowserApprovalTests {
         try await service.answerApproval(card, session: SessionID("ses_a"), approved: true, always: false)
         #expect(service.access(session: "ses_a", directory: Self.directory) == .allowed)
         #expect(service.access(session: "ses_x", directory: Self.directory) == .needsApproval)
+        #expect(try await !fixture.store.grants(.browserMCP).contains(Self.directory))
+    }
+
+    /// V06: card A's Always is suspended in its store write while card B is answered Allow Once and its wake fails.
+    /// A finishing must not overwrite B's record: B's later Deny removes B's thread grant, and A's grant stays.
+    @Test func concurrentCardsKeepEachCardsRecord() async throws {
+        let fixture = try Fixture.make()
+        defer { fixture.cleanup() }
+        let service = await fixture.service()
+        try #require(service.settings.enabled)
+        struct Offline: Error {}
+        let cardA = Self.card(), cardB = Self.card("/p/beta")
+        service.wake = { session, _, _ in if session.rawValue == "ses_b" { throw Offline() } }
+        let (entered, enteredNow) = AsyncStream.makeStream(of: Void.self)
+        let (release, releaseNow) = AsyncStream.makeStream(of: Void.self)
+        await fixture.store.setWriteHook { _ in
+            enteredNow.yield()
+            var waiting = release.makeAsyncIterator()
+            _ = await waiting.next()
+        }
+        let answerA = Task { try await service.answerApproval(cardA, session: SessionID("ses_a"), approved: true, always: true) }
+        var enteredEvents = entered.makeAsyncIterator()
+        _ = await enteredEvents.next()  // A is inside its store write
+        let bDone = Mutex(false)
+        let answerB = Task {
+            defer { bDone.withLock { $0 = true } }
+            try await service.answerApproval(cardB, session: SessionID("ses_b"), approved: true, always: false)
+        }
+        // B may run to its failed wake now, or wait for A's grant change to finish: both orders must keep B's record.
+        for _ in 0..<10_000 where !bDone.withLock({ $0 }) { await Task.yield() }
+        releaseNow.yield()
+        releaseNow.finish()
+        try await answerA.value
+        await #expect(throws: Offline.self) { try await answerB.value }
+        await fixture.store.setWriteHook(nil)
+        #expect(service.access(session: "ses_b", directory: "/p/beta") == .allowed, "B's Allow Once applied before its wake")
+
+        service.wake = { _, _, _ in }
+        try await service.answerApproval(cardB, session: SessionID("ses_b"), approved: false, always: false)
+        #expect(service.approvedSessions["ses_b"] == nil, "B's Deny reverses what B granted")
+        #expect(service.access(session: "ses_b", directory: "/p/beta") == .needsApproval)
+        #expect(service.approvedProjects.contains(Self.directory), "A's grant is untouched")
+        #expect(try await fixture.store.grants(.browserMCP).contains(Self.directory))
+    }
+
+    /// V06: two pinned cards for one project both answered Always (wakes failed): a Deny on one keeps the project
+    /// grant the other still holds; a Deny on the last reverses it. A grant already in force from a resolved card is
+    /// not reversed by a Deny on a card that added nothing.
+    @Test func aDenyReversesOnlyWhatItsCardGranted() async throws {
+        let fixture = try Fixture.make()
+        defer { fixture.cleanup() }
+        let service = await fixture.service()
+        try #require(service.settings.enabled)
+        struct Offline: Error {}
+        let cardA = Self.card(), cardB = Self.card()
+        service.wake = { _, _, _ in throw Offline() }
+        await #expect(throws: Offline.self) {
+            try await service.answerApproval(cardA, session: SessionID("ses_a"), approved: true, always: true)
+        }
+        await #expect(throws: Offline.self) {
+            try await service.answerApproval(cardB, session: SessionID("ses_b"), approved: true, always: true)
+        }
+        service.wake = { _, _, _ in }
+        try await service.answerApproval(cardA, session: SessionID("ses_a"), approved: false, always: false)
+        #expect(service.approvedProjects.contains(Self.directory), "card B still holds the project grant")
+        #expect(service.access(session: "ses_x", directory: Self.directory) == .allowed)
+        #expect(try await fixture.store.grants(.browserMCP).contains(Self.directory))
+        try await service.answerApproval(cardB, session: SessionID("ses_b"), approved: false, always: false)
+        #expect(!service.approvedProjects.contains(Self.directory), "no card holds it any more")
+        #expect(try await !fixture.store.grants(.browserMCP).contains(Self.directory))
+
+        // C is answered Always and removed (final); D, answered Always while that grant is in force, adds nothing.
+        let cardC = Self.card(), cardD = Self.card()
+        try await service.answerApproval(cardC, session: SessionID("ses_c"), approved: true, always: true)
+        await service.cardResolved(cardC.subjectID)
+        service.wake = { _, _, _ in throw Offline() }
+        await #expect(throws: Offline.self) {
+            try await service.answerApproval(cardD, session: SessionID("ses_d"), approved: true, always: true)
+        }
+        service.wake = { _, _, _ in }
+        try await service.answerApproval(cardD, session: SessionID("ses_d"), approved: false, always: false)
+        #expect(service.approvedProjects.contains(Self.directory), "the resolved card's grant stays")
+        #expect(try await fixture.store.grants(.browserMCP).contains(Self.directory))
+        await service.cardResolved(cardD.subjectID)
+        #expect(service.cardLedger == CardGrantLedger(), "resolved cards leave no records")
+    }
+
+    /// V06: the wake succeeds but BelloCode stops before the card is removed. After relaunch the card is still pinned
+    /// and its record is still there, so Deny reverses both an Allow Once and an Always.
+    @Test func aCardNotYetRemovedAfterItsWakeCanStillBeReversed() async throws {
+        let fixture = try Fixture.make()
+        defer { fixture.cleanup() }
+        let once = Self.card("/p/beta"), always = Self.card()
+        let first = await fixture.service()
+        try #require(first.settings.enabled)
+        first.wake = { _, _, _ in }
+        try await first.answerApproval(once, session: SessionID("ses_a"), approved: true, always: false)
+        try await first.answerApproval(always, session: SessionID("ses_b"), approved: true, always: true)
+        // No `cardResolved`: the process ended between the wake and the card's removal.
+
+        let relaunched = await fixture.service()
+        #expect(relaunched.access(session: "ses_a", directory: "/p/beta") == .allowed, "the pinned card's Allow Once stays in force")
+        #expect(relaunched.access(session: "ses_x", directory: Self.directory) == .allowed)
+        relaunched.wake = { _, _, _ in }
+        try await relaunched.answerApproval(once, session: SessionID("ses_a"), approved: false, always: false)
+        try await relaunched.answerApproval(always, session: SessionID("ses_b"), approved: false, always: false)
+        #expect(relaunched.access(session: "ses_a", directory: "/p/beta") == .needsApproval)
+        #expect(relaunched.access(session: "ses_x", directory: Self.directory) == .needsApproval)
         #expect(try await !fixture.store.grants(.browserMCP).contains(Self.directory))
     }
 
