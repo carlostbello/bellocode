@@ -265,7 +265,11 @@ Details: [features/secrets.md](features/secrets.md).
   git it is refused with a message and nothing is sent.
 - **Worktrees and branches:** Choose Workspace… (⇧⌘E) and Choose Branch… (⇧⌘B) start a thread in a new worktree or on
   another branch; Move Changes to New Worktree… and Remove Worktree… manage them. The Git menu's toggles can remove
-  clean worktrees when a thread is settled or archived, and pull the default branch automatically.
+  clean worktrees when a thread is settled or archived, and pull the default branch automatically. A worktree with
+  submodules initialized in it is never removed by BelloCode: Git keeps those submodules' repositories inside the
+  worktree's own Git folder, so removing it would delete any submodule commits not pushed elsewhere, and Undo could not
+  bring them back. Remove Worktree… says so and names the submodule; save or push its commits, then remove the
+  worktree with Git.
 - **Rewind:** Git ▸ Edit Last Prompt from Here… takes the thread back to before your last prompt so you can edit and
   resend it; reverting the files too is offered only when no other thread works in the same checkout, and has Undo.
 
