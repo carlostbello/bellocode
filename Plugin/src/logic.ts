@@ -423,13 +423,11 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
-/** Runs async work one at a time per key (F08: every read-modify-write of one session's metadata in this server
- *  process). A failed step does not block the next. Keys are dropped once their chain drains, so it stays bounded by
- *  the work in flight. */
 /** Each location instance's view of the app's tools there, by directory (FV04). A thread the plugin starts in another
  *  location (a delegated child moved into a worktree, a created thread in its own worktree) is prompted from the
- *  caller's instance, so that instance asks the target location's instance, through this module-level registry, whether
- *  opencode has the app's tools there yet: its `ctx.tool.list()` is the registry a step's tools come from. */
+ *  caller's instance, so that instance asks the target location's instance, through this process-wide registry
+ *  (`processShared`, R01), whether opencode has the app's tools there yet: its `ctx.tool.list()` is the registry a step's
+ *  tools come from. */
 export class AppToolProbes {
   private probes = new Map<string, () => Promise<number>>()
 
@@ -441,29 +439,65 @@ export class AppToolProbes {
     }
   }
 
-  /** App tools in `directory` (0 when its location is not loaded yet or the probe fails). */
-  async count(directory: string | undefined): Promise<number> {
+  /** The directories whose location instance is registered (diagnostics). */
+  get directories(): string[] {
+    return [...this.probes.keys()]
+  }
+
+  /** App tools in `directory`; undefined when its location is not loaded (no probe) or its probe failed. */
+  async probe(directory: string | undefined): Promise<number | undefined> {
     const probe = directory ? this.probes.get(directory) : undefined
-    if (!probe) return 0
+    if (!probe) return undefined
     try {
       return await probe()
     } catch {
-      return 0
+      return undefined
     }
   }
 
-  /** Waits until `directory` has app tools ("ready"), at most `ms` ("timeout"). */
-  async wait(directory: string, ms: number, poll = 50, signal?: AbortSignal): Promise<"ready" | "timeout"> {
+  /** App tools in `directory` (0 when its location is not loaded yet or the probe fails). */
+  async count(directory: string | undefined): Promise<number> {
+    return (await this.probe(directory)) ?? 0
+  }
+
+  /** Waits until `directory` has app tools ("ready"), at most `ms`. Otherwise "missing" when that location's instance
+   *  answered with none (the plugin saw them missing), "unknown" when no answer came (location not loaded), and
+   *  "aborted" as soon as `signal` aborts. */
+  async wait(directory: string, ms: number, poll = 50, signal?: AbortSignal): Promise<"ready" | "missing" | "unknown" | "aborted"> {
     const deadline = Date.now() + ms
+    let answered = false
     for (;;) {
-      if ((await this.count(directory)) > 0) return "ready"
+      if (signal?.aborted) return "aborted"
+      const count = await this.probe(directory)
+      if (count !== undefined) answered = true
+      if ((count ?? 0) > 0) return "ready"
+      if (signal?.aborted) return "aborted"
       const left = deadline - Date.now()
-      if (left <= 0 || signal?.aborted) return "timeout"
+      if (left <= 0) return answered ? "missing" : "unknown"
       await sleep(Math.min(poll, left), signal)
     }
   }
 }
 
+// MARK: - Process-wide state (R01, R02)
+
+/** The key of the state every location's instance of the plugin shares. opencode (2.3.2) loads this module once per
+ *  location, all in one JavaScript realm: a module-level constant is per location, `globalThis` is per server process.
+ *  Versioned, so a differently shaped copy from another plugin revision is never picked up. */
+export const SHARED_STATE_KEY = Symbol.for(`bellocode.plugin.shared/${CONTRACT_VERSION}/1`)
+
+/** The process-wide value under `SHARED_STATE_KEY` on `root`, created by the first location instance that asks. */
+export function processShared<T extends object>(create: () => T, root: any = globalThis): T {
+  const existing = root[SHARED_STATE_KEY]
+  if (existing && typeof existing === "object") return existing as T
+  const value = create()
+  root[SHARED_STATE_KEY] = value
+  return value
+}
+
+/** Runs async work one at a time per key (F08: every read-modify-write of one session's metadata in this server
+ *  process). A failed step does not block the next. Keys are dropped once their chain drains, so it stays bounded by
+ *  the work in flight. */
 export class KeyedLock {
   private chains = new Map<string, Promise<unknown>>()
 

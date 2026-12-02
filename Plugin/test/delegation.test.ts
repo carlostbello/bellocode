@@ -213,8 +213,8 @@ describe("first prompt in another location waits for the app tools", () => {
     let ready = false
     const parent = await makePlugin({ toolList: () => [appTool] })
     parent.add({ id: "ses_caller" })
-    // The worktree's own instance (the same module), whose tools arrive later.
-    const worktree = await makePlugin({ location: "/worktrees/wt1", toolList: () => (ready ? [appTool] : []) })
+    // The worktree's own instance (another location of the same server), whose tools arrive later.
+    const worktree = await makePlugin({ location: "/worktrees/wt1", toolList: () => (ready ? [appTool] : []), copy: "wt1-later" })
     const call = parent.run("delegate_task", { task: "t", description: "d", workspace: "worktree" })
     await Bun.sleep(150)
     expect(parent.calls.prompts).toEqual([])
@@ -229,9 +229,59 @@ describe("first prompt in another location waits for the app tools", () => {
   test("the wait is bounded and the result says the tools were missing", async () => {
     const parent = await makePlugin({ toolList: () => [appTool] }, { appToolsWaitMs: 200 })
     parent.add({ id: "ses_caller" })
+    // The worktree's instance is loaded and answers: it has none of the app's tools.
+    const worktree = await makePlugin({ location: "/worktrees/wt1", toolList: () => [], copy: "wt1-none" })
     const result = await parent.run("create_threads", { threads: [{ title: "a", prompt: "go" }], workspace: "worktree" })
     expect(parent.calls.prompts.length).toBe(1)
     expect(result.content).toContain("app tools were not available in /worktrees/wt1")
+    await worktree.dispose()
+    await parent.dispose()
+  })
+
+  test("when the other location never answered, the result does not claim the tools are missing", async () => {
+    const parent = await makePlugin({ toolList: () => [appTool] }, { appToolsWaitMs: 200 })
+    parent.add({ id: "ses_caller" })
+    const result = await parent.run("create_threads", { threads: [{ title: "a", prompt: "go" }], workspace: "worktree" })
+    expect(parent.calls.prompts.length).toBe(1)
+    expect(result.content).not.toContain("not available")
+    expect(result.content).toContain("could not confirm its app tools in /worktrees/wt1")
+    await parent.dispose()
+  })
+
+  // R01: opencode 2.3.2 loads the plugin module once per location (one JavaScript realm), so the worktree's instance
+  // is another copy of server.ts. Its view of the tools must still reach the caller's instance.
+  test("a worktree whose instance is another copy of the module is seen as soon as it has the tools", async () => {
+    const parent = await makePlugin({ toolList: () => [appTool] }, { appToolsWaitMs: 5_000 })
+    parent.add({ id: "ses_caller" })
+    const worktree = await makePlugin({ location: "/worktrees/wt1", toolList: () => [appTool], copy: "wt1" })
+    const started = Date.now()
+    const result = await parent.run("delegate_task", { task: "t", description: "d", workspace: "worktree" })
+    expect(Date.now() - started).toBeLessThan(2_000)
+    expect(parent.calls.prompts.map((item) => item.sessionID)).toEqual(["ses_001"])
+    expect(result.content).not.toContain("app tools")
+    expect((await parent.rpc("shared")).id).toBe((await worktree.rpc("shared")).id)
+    expect((await parent.rpc("shared")).locations).toEqual(expect.arrayContaining(["/repo", "/worktrees/wt1"]))
+    await worktree.dispose()
+    await parent.dispose()
+  })
+
+  // R01: a call stopped while it waits (the person stopped the parent) does not go on to start the child.
+  test("a call stopped during the wait fails with what it created and prompts nothing", async () => {
+    const parent = await makePlugin({ toolList: () => [appTool] }, { appToolsWaitMs: 60_000 })
+    parent.add({ id: "ses_caller" })
+    let waiting: () => void = () => undefined
+    const reached = new Promise<void>((resolve) => (waiting = resolve))
+    // The wait has begun once the worktree's instance is asked for its tools; it has none yet.
+    const worktree = await makePlugin({ location: "/worktrees/wt1", toolList: () => (waiting(), []), copy: "wt1-stop" })
+    const stop = new AbortController()
+    const call = parent.run("delegate_task", { task: "t", description: "d", workspace: "worktree" }, "ses_caller", stop.signal)
+    await reached
+    stop.abort()
+    const error = await call.then(() => undefined, (failure: Error) => failure)
+    expect(error?.message).toContain("Stopped before ses_001 was started")
+    expect(error?.message).toContain("Created and left for recovery: thread(s) ses_001; worktree(s) /worktrees/wt1")
+    expect(parent.calls.prompts).toEqual([])
+    await worktree.dispose()
     await parent.dispose()
   })
 

@@ -30,12 +30,34 @@ type Session = L.SessionLike
 
 const GUIDANCE_KEY = "bellocode.orchestration"
 
-// Shared by every location's instance (one module): dedupe of events seen by several instances, cascades in progress.
-const seenEvents = new Set<string>()
-const cascading = new Map<string, number>()
-const guided = new Set<string>()
-/** The repository instruction text last written per session (rewritten only when the files change). */
-const projectInstructionsWritten = new Map<string, string>()
+// State every location's instance must share (R01, R02). opencode loads this module once per location in one JavaScript
+// realm, so a module-level constant would be per location; these live on `globalThis` (`L.processShared`) instead, read
+// by each instance's setup. Every instance receives every session event: `seenEvents` makes one of them handle it.
+// What stays per instance is the location's own: its options, repository configuration, pins, hook trace and RPC.
+const processState = () => L.processShared(() => ({
+  /** Identifies this process's registry (diagnostics: two instances that report the same ID share their state). */
+  id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+  /** Event IDs already handled by some instance (each event is handled once per server process). */
+  seenEvents: new Set<string>(),
+  /** Sessions inside a cascade stop's window, set by the instance that stops and read by the one handling events. */
+  cascading: new Map<string, number>(),
+  /** Sessions that have had their orchestration guidance written. */
+  guided: new Set<string>(),
+  /** The repository instruction text last written per session (rewritten only when the files change). */
+  projectInstructionsWritten: new Map<string, string>(),
+  /** Every read-modify-write of a session's metadata in this server process, one at a time per session (F08): the
+   *  interrupt hold, the settled summary and clearing the hold. The instance that handles an event is not necessarily
+   *  the one running the tool. Writers in other processes (the app) are covered by their own lock. */
+  metadataLock: new L.KeyedLock(),
+  /** Every loaded location's view of the app's tools (FV04), so a first prompt in another location can wait for them. */
+  appToolProbes: new L.AppToolProbes(),
+  /** delegate_task slots taken by calls whose child has not started yet (A17, V10). */
+  reservations: new L.ChildReservations(),
+  /** Agent-initiated interrupts: rate limits per caller and per target, cascade cap (A.InterruptGuard). */
+  interruptGuard: new A.InterruptGuard(),
+  /** Agent-initiated interrupts in flight, by target (de-duplication). */
+  interrupting: new Map<string, Promise<any>>(),
+}))
 const CASCADE_WINDOW_MS = 15_000
 /** Session list page size, pages per parent and sessions per tree walk (beyond these a walk reports incomplete). */
 const PAGE_SIZE = 200
@@ -45,7 +67,7 @@ const TREE_LIMIT = 2_000
 const CONFIRM_MS = 5_000
 const CONFIRM_POLL_MS = 150
 
-function remember(id: string | undefined): boolean {
+function remember(seenEvents: Set<string>, id: string | undefined): boolean {
   if (!id) return true
   if (seenEvents.has(id)) return false
   seenEvents.add(id)
@@ -76,13 +98,6 @@ function list<T>(value: any): T[] {
 
 const sleep = L.sleep
 
-/** Every read-modify-write of a session's metadata in this server process, one at a time per session (F08): the
- *  interrupt hold, the settled summary and clearing the hold. Module-level, because the instance that handles an event
- *  is not necessarily the one running the tool. Writers in other processes (the app) are covered by their own lock. */
-const metadataLock = new L.KeyedLock()
-
-/** Every loaded location's view of the app's tools (FV04), so a first prompt in another location can wait for them. */
-const appToolProbes = new L.AppToolProbes()
 /** How long a first prompt the plugin sends in another location waits for the app's tools there (the app's own wait). */
 const APP_TOOLS_WAIT_MS = 10_000
 
@@ -90,6 +105,11 @@ export default {
   id: "bellocode",
   setup: async (ctx: Ctx) => {
     const limits = L.limitsFrom(ctx.options)
+    const shared = processState()
+    const { seenEvents, cascading, guided, projectInstructionsWritten, metadataLock, appToolProbes, reservations, interruptGuard, interrupting } =
+      shared
+    /** The session events this instance received, and whether it was the one to handle each (bounded; diagnostics). */
+    const received: Array<{ type: string; sessionID?: string; handled: boolean }> = []
 
     // MARK: Container guard (docs/features/containers.md)
     // opencode's shell is already BelloCode's helper (config `shell` and $SHELL); this hook forces it for every shell
@@ -395,12 +415,28 @@ export default {
 
     /** FV04: before a thread's first prompt in another location (a new worktree), waits (bounded) until opencode has
      *  the app's tools there, so its first step has them. Only while the app serves its tools here (it is open):
-     *  otherwise none will come. Returns a sentence for the tool result when the prompt goes without them. */
-    const awaitAppTools = async (directory: string | undefined, signal?: AbortSignal): Promise<string> => {
+     *  otherwise none will come. Returns a sentence for the tool result when the prompt goes without them. A call stopped
+     *  during the wait fails with what it created, so nothing is started after the Stop (R01). */
+    const awaitAppTools = async (
+      directory: string | undefined,
+      created: { threads: string[]; worktrees: string[] },
+      signal?: AbortSignal,
+    ): Promise<string> => {
+      if (signal?.aborted) fail(`Stopped before ${created.threads.at(-1) ?? "the thread"} was started.${L.recoveryNote(created)}`)
       if (!directory || directory === locationDirectory) return ""
       if ((await appToolProbes.count(locationDirectory)) === 0) return ""
-      if ((await appToolProbes.wait(directory, appToolsWaitMs, 50, signal)) === "ready") return ""
-      return ` BelloCode's app tools were not available in ${directory} after ${Math.round(appToolsWaitMs / 1000)} s, so it started without them.`
+      const result = await appToolProbes.wait(directory, appToolsWaitMs, 50, signal)
+      const seconds = Math.round(appToolsWaitMs / 1000)
+      switch (result) {
+        case "ready":
+          return ""
+        case "aborted":
+          fail(`Stopped before ${created.threads.at(-1) ?? "the thread"} was started.${L.recoveryNote(created)}`)
+        case "missing":
+          return ` BelloCode's app tools were not available in ${directory} after ${seconds} s, so it started without them.`
+        case "unknown":
+          return ` BelloCode could not confirm its app tools in ${directory} within ${seconds} s; it may have started without them.`
+      }
     }
 
     const messages = async (sessionID: string): Promise<L.MessageLike[]> =>
@@ -624,14 +660,6 @@ export default {
       hooks.executeAfter = true
     }
 
-    // delegate_task slots taken by calls whose child has not started yet (A17). A parent's tool calls all run in its own
-    // location's instance, so one per instance covers them.
-    const reservations = new L.ChildReservations()
-
-    // Agent-initiated interrupts: rate limits, cascade cap, de-duplication (in this server process).
-    const interruptGuard = new A.InterruptGuard()
-    const interrupting = new Map<string, Promise<any>>()
-
     const writeInterrupt = (sessionID: string, record: A.InterruptRecord | null) =>
       metadataLock.run(sessionID, async () => {
         const fresh = await get(sessionID)
@@ -707,7 +735,7 @@ export default {
         fail(`Created child ${child.id}, but the server did not confirm this thread's permission rules for it, so the task was not started.${L.recoveryNote(made)}`)
       // C1: the child is prompted only once it is confirmed in its worktree (never silently in this checkout).
       if (directory) await placeIn(child, directory, made)
-      const toolsNote = await awaitAppTools(directory, tool.signal)
+      const toolsNote = await awaitAppTools(directory, made, tool.signal)
       await tool.progress({ sessionID: child.id, status: "running", agent: agentID })
       await putGuidance(child)
       await ctx.session.prompt({
@@ -907,7 +935,7 @@ export default {
             if (spec.prompt && !L.rulesConfirmed(caller.permissions, (await get(session.id)).permissions))
               fail(`Created thread ${session.id}, but the server did not confirm this thread's permission rules for it, so its first prompt was not sent.${L.recoveryNote(made)}`)
             await putGuidance(session)
-            const toolsNote = spec.prompt ? await awaitAppTools(directory, tool.signal) : ""
+            const toolsNote = spec.prompt ? await awaitAppTools(directory, made, tool.signal) : ""
             if (spec.prompt) await ctx.session.prompt({ sessionID: session.id, text: String(spec.prompt) })
             created.push({ threadID: session.id, title: session.title, started: Boolean(spec.prompt), directory, toolsNote })
           }
@@ -1230,6 +1258,7 @@ export default {
         methods: {
           info: { input: { type: "object" }, output: { type: "object" } },
           trace: { input: { type: "object" }, output: { type: "object" } },
+          shared: { input: { type: "object" }, output: { type: "object" } },
           projectConfig: { input: { type: "object" }, output: { type: "object" } },
         },
         events: {},
@@ -1288,6 +1317,27 @@ export default {
             skipped: projectLoaded.skipped,
           }
         },
+        // Process-wide state as this instance sees it (R01, R02), for the contract tests and diagnostics: the registry's
+        // ID, the locations registered in it, the session events this instance received and whether it handled them,
+        // and, with `appToolsIn`, this instance's own wait for the app's tools in another location. IDs only.
+        shared: async (input: any) => {
+          const sessionID = typeof input?.sessionID === "string" ? input.sessionID : undefined
+          const target = typeof input?.appToolsIn === "string" ? input.appToolsIn : undefined
+          let appTools: Record<string, unknown> | undefined
+          if (target) {
+            const ms = Math.min(appToolsWaitMs, Math.max(0, Number(input?.waitMs ?? appToolsWaitMs)))
+            const started = Date.now()
+            const result = await appToolProbes.wait(target, ms, 50)
+            appTools = { result, elapsedMs: Date.now() - started, count: await appToolProbes.count(target) }
+          }
+          return {
+            id: shared.id,
+            location: locationDirectory ?? null,
+            locations: appToolProbes.directories,
+            events: received.filter((entry) => !sessionID || entry.sessionID === sessionID),
+            ...(appTools ? { appTools } : {}),
+          }
+        },
         // Hook order and coverage for the contract tests and diagnostics: names, effects and counts, never content.
         trace: async (input: any) => {
           try {
@@ -1331,7 +1381,10 @@ export default {
     }
 
     const handle = async (event: any) => {
-      if (!remember(event?.id)) return
+      const first = remember(seenEvents, event?.id)
+      received.push({ type: String(event?.type), sessionID: event?.data?.sessionID, handled: first })
+      if (received.length > 200) received.splice(0, received.length - 200)
+      if (!first) return
       const sessionID = event?.data?.sessionID as string | undefined
       if (!sessionID) return
       switch (event.type) {
