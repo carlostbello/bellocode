@@ -230,6 +230,13 @@ or a checkout of a repository two projects share) is refused with the reason, ne
 an environment of its own. The exec helper refuses a directory two workspaces claim equally deep instead of picking
 one (`ExecHelperConfig.resolve`); a deeper root still wins (a project inside the shared workspace's code roots).
 
+**Worktree mounts.** A project's container mounts its own worktree folder whole: `~/.bellocode/worktrees/<name>-<hash>`,
+or with a custom worktree parent `<parent>/<name>-<hash>` (1.0.3 W10: never the parent itself, which several projects
+may share). Worktrees earlier versions made beside other projects' (directly in a custom parent, or in the old shared
+`~/.bellocode/worktrees/<name>`) are mounted one by one, only those whose `.git` file points into this project's
+`.git/worktrees/<id>` and back (`WorkspacePreferences.ownWorktrees`); they keep working with no migration. The shared
+workspace mounts the same folders.
+
 One container per project (`bellocode-ws-<key>`), project and worktrees at the same paths, host uid:gid, no capabilities,
 `no-new-privileges`, `init`; saved policy in force first (S3). A dev container's named `remoteUser` is resolved to its
 uid:gid from the image's `/etc/passwd` (read from a never-started container) and refused if root or undefined (a bare

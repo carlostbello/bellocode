@@ -186,6 +186,7 @@ extension EnvironmentService {
         for model in models.values.sorted(by: { $0.directory < $1.directory })
         where mode(for: model) == .sharedWorkspace && CodeRootPaths.root(containing: model.directory, in: roots) != nil {
             mounts.append(worktreeParent(model.directory))
+            mounts += earlierOwnWorktrees(model)
             mounts += model.extraWorktrees
         }
         var seen = Set<String>()

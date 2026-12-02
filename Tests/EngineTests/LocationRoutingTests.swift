@@ -100,3 +100,72 @@ struct LocationRoutingTests {
         #expect(config.resolve(directory: repos.other)?.workspace.roots.first == repos.other)
     }
 }
+
+/// 1.0.3 W10 (V09 follow-up): a custom worktree parent shared by two projects. Each project's new worktrees go in its own
+/// subfolder (`<parent>/<name>-<hash>`) and its container mounts only that subfolder plus its own worktrees made
+/// directly in the parent by earlier versions, one by one: never the parent, so it never sees the other project's.
+@MainActor
+@Suite("Shared custom worktree parent mounts", .serialized, .timeLimit(.minutes(3)))
+struct SharedWorktreeParentMountTests {
+    @Test func eachProjectGetsItsOwnSubfolderOfACustomParent() {
+        var preferences = WorkspacePreferences()
+        preferences.worktreeParent = "/wt"
+        let app = preferences.parentDirectory(projectDirectory: "/code/app")
+        let web = preferences.parentDirectory(projectDirectory: "/code/web")
+        let sameName = preferences.parentDirectory(projectDirectory: "/other/app")
+        #expect(app.hasPrefix("/wt/app-") && web.hasPrefix("/wt/web-") && sameName.hasPrefix("/wt/app-"))
+        #expect(Set([app, web, sameName]).count == 3, "never one folder for two projects")
+        #expect(app == "/wt/" + WorkspacePreferences.projectFolderName("/code/app"))
+        #expect(preferences.earlierWorktreeFolders(projectDirectory: "/code/app").contains("/wt"))
+        // The default location is unchanged.
+        #expect(WorkspacePreferences().parentDirectory(projectDirectory: "/code/app")
+            == WorkspacePreferences.defaultParent(projectDirectory: "/code/app"))
+    }
+
+    @Test func aProjectsContainerMountsOnlyItsOwnWorktreesOfASharedParent() async throws {
+        let fixture = try await MCPServiceFixture()
+        defer { fixture.stop() }
+        let service = fixture.service
+        let shared = fixture.base + "/shared"
+        var preferences = WorkspacePreferences()
+        preferences.worktreeParent = shared
+        // As the engine wires them, from the saved preferences.
+        service.worktreeParent = { preferences.parentDirectory(projectDirectory: $0) }
+        service.earlierWorktreeFolders = { preferences.earlierWorktreeFolders(projectDirectory: $0) }
+        let project = fixture.project, other = fixture.base + "/web"
+        try FileManager.default.createDirectory(atPath: other, withIntermediateDirectories: true)
+        func git(_ arguments: String..., in directory: String) async throws {
+            _ = try await TempRepo.testRunner.run(arguments, in: directory)
+        }
+        for repository in [project, other] {
+            try Data("x\n".utf8).write(to: URL(filePath: repository + "/README.md"))
+            try await git("init", "-q", "-b", "main", in: repository)
+            try await git("add", "-A", in: repository)
+            try await git("commit", "-q", "-m", "initial", in: repository)
+        }
+        // Worktrees made before 1.0.3 W10, directly in the shared parent, and new ones in each project's subfolder.
+        let oldOwn = shared + "/old-a", oldOther = shared + "/old-b"
+        let newOwn = preferences.parentDirectory(projectDirectory: project) + "/feature-a"
+        let newOther = preferences.parentDirectory(projectDirectory: other) + "/feature-b"
+        try await git("worktree", "add", "-q", "-b", "old-a", oldOwn, in: project)
+        try await git("worktree", "add", "-q", "-b", "old-b", oldOther, in: other)
+        try await git("worktree", "add", "-q", "-b", "a", newOwn, in: project)
+        try await git("worktree", "add", "-q", "-b", "b", newOther, in: other)
+        let model = service.environment(for: project)
+        _ = service.environment(for: other)
+
+        let roots = service.workspaceRoots(model, create: false)
+        func mounted(_ path: String) -> Bool { roots.contains { path == $0 || path.hasPrefix($0 + "/") } }
+        #expect(!roots.contains(shared), "the shared parent is never mounted whole")
+        #expect(mounted(newOwn) && mounted(oldOwn), "its own worktrees, new and earlier, keep working")
+        #expect(!mounted(newOther) && !mounted(oldOther), "never the other project's")
+        #expect(!mounted(shared + "/notes"))
+        // Each worktree now has exactly one owner, for the app and for the helper.
+        #expect(service.project(containing: oldOther)?.directory == other)
+        #expect(service.project(containing: newOwn)?.directory == project)
+        let config = service.helperConfig()
+        #expect(config.resolve(directory: newOther + "/src")?.workspace.roots.first == other)
+        #expect(config.resolve(directory: oldOwn)?.workspace.roots.first == project)
+        #expect(config.resolve(directory: shared + "/notes") == nil)
+    }
+}

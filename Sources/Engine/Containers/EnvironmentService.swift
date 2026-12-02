@@ -212,6 +212,11 @@ public final class EnvironmentService {
     @ObservationIgnored var worktreeParent: @MainActor (String) -> String = { directory in
         (NSHomeDirectory() as NSString).appendingPathComponent(".bellocode/worktrees/\((directory as NSString).lastPathComponent)")
     }
+    /// Folders where earlier versions put a project's worktrees beside other projects' (`WorkspacePreferences
+    /// .earlierWorktreeFolders`): only the project's own worktrees there are mounted, one by one.
+    @ObservationIgnored var earlierWorktreeFolders: @MainActor (String) -> [String] = { directory in
+        [WorkspacePreferences.legacyParent(projectDirectory: directory)]
+    }
     /// The folders the person added as projects (the first-run code-roots suggestion is derived from them).
     @ObservationIgnored var projectDirectories: Set<String> = []
     /// The shared workspace's identity (one per developer). The smoke test uses its own, never the developer's.
@@ -1241,10 +1246,7 @@ public final class EnvironmentService {
             roots.append(data.appending(path: "opencode/worktree/\(id.rawValue.prefix(6))").path)
         }
         roots += model.extraWorktrees
-        // Worktrees made by earlier versions in the shared `~/.bellocode/worktrees/<name>` folder: only this project's own,
-        // one by one (never the folder, which same-named projects share).
-        let legacy = WorkspacePreferences.legacyParent(projectDirectory: model.directory)
-        if legacy != roots[1] { roots += WorkspacePreferences.ownWorktrees(in: legacy, projectDirectory: model.directory) }
+        roots += earlierOwnWorktrees(model)
         var seen = Set<String>()
         let standardized = roots.map { ($0 as NSString).standardizingPath }.filter { seen.insert($0).inserted }
         // A root inside another one adds nothing as a mount (the project itself always stays first).
@@ -1257,6 +1259,15 @@ public final class EnvironmentService {
             }
         }
         return unique
+    }
+
+    /// Worktrees earlier versions made beside other projects' (the shared `~/.bellocode/worktrees/<name>` folder, and a
+    /// custom worktree parent before 1.0.3 W10): only this project's own, one by one, never the folder, which other
+    /// projects share.
+    func earlierOwnWorktrees(_ model: ProjectEnvironment) -> [String] {
+        let current = (worktreeParent(model.directory) as NSString).standardizingPath
+        return earlierWorktreeFolders(model.directory).filter { ($0 as NSString).standardizingPath != current }
+            .flatMap { WorkspacePreferences.ownWorktrees(in: $0, projectDirectory: model.directory) }
     }
 
     /// Makes the worktree folders a project container mounts and returns the mounts that cannot be used, off the main

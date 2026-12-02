@@ -240,6 +240,9 @@ public final class Engine {
                 terminalEnvironment: terminals.launch.environment, gitShim: containers.gitShim?.path)
             let git = self.git
             environments.worktreeParent = { directory in git.cachedPreferences(projectDirectory: directory).parentDirectory(projectDirectory: directory) }
+            environments.earlierWorktreeFolders = { directory in
+                git.cachedPreferences(projectDirectory: directory).earlierWorktreeFolders(projectDirectory: directory)
+            }
         }
         orchestration = OrchestrationService(core: core, store: store, engine: self)
         orchestration.locationsNeeded = { [weak self] in self?.hostClientTools(checkPlugin: false) }
