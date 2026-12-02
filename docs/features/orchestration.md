@@ -94,7 +94,13 @@ would show another project's threads (`thread_search` searches the caller's proj
 `thread_send` and `thread_interrupt` on a thread whose mode is broader than the caller's ask the person first
 (`bellocode_broader_thread`, never saved: the plugin's evaluate hook turns any allow into ask, and Auto always escalates
 it). `bellocode_app_queue` refuses to steer a broader thread's queue, and `run_scheduled_task_now` refuses a task whose
-run is broader than the caller (orchestration-extras.md). opencode 2.3.2 allows an action no rule names, so the Ask and
+run is broader than the caller (orchestration-extras.md). Breadth is what opencode allows (1.0.3 W7, FV02): a thread
+with no session rules (Move Changes to New Worktree, a scheduled run left at "Project default", and what those start) is
+allowed everything by opencode 2.3.2 and ranks with Full access, as a target and as a caller; BelloCode's opencode
+configuration sets no default rules of its own. Rules that are not a mode's fail closed (broadest as a target, narrowest
+as a caller). Breadth is read from the server's rules (`PermissionBreadth`, `Plugin/src/auto.ts` `ceilingMode`), so a
+mode-less target needs the person's approval like a Full-access one. A delegated child carries its parent's rules, so
+following it up never needs one. opencode 2.3.2 allows an action no rule names, so the Ask and
 Auto-edit rules name both approvals as `ask` (`PermissionModeRules.pluginApprovals`). opencode keeps each thread's
 rules, so after every rebuild (launch, reconnect, server restart) the engine brings a thread whose stored rules an
 earlier version wrote up to its mode's current rules (`PermissionModeRules.upgraded`: the mode and the agent's

@@ -55,15 +55,30 @@ export function broaderThreadMessage(metadata: { targetMode?: unknown; callerMod
   return `That thread runs in ${target}, broader than this thread's ${caller}: allowing lets this agent drive it, and it acts with its own permissions.`
 }
 
-/** The mode a session's rules begin with (`PermissionModeRules.mode(from:)` in Swift). No rules: ask, as the app
- *  treats a thread without a mode. */
-export function permissionMode(rules: readonly Rule[] | null | undefined): PermissionMode {
+/** The mode a session's rules begin with (`PermissionModeRules.mode(from:)` in Swift), or undefined: no rules, or
+ *  rules that are not a mode's. */
+export function recognisedMode(rules: readonly Rule[] | null | undefined): PermissionMode | undefined {
   const first = rules?.[0]
-  if (!first) return "ask"
+  if (!first) return undefined
   if (first.action === "*" && first.resource === "*" && first.effect === "allow") return "fullAccess"
   if (rules!.some((rule) => rule.action === AUTO_MARKER_ACTION)) return "auto"
   if (first.action === "edit" && first.resource === "*" && first.effect === "allow") return "autoEdit"
-  return "ask"
+  if (first.action === "edit" && first.resource === "*" && first.effect === "ask") return "ask"
+  return undefined
+}
+
+/** The mode a session counts as for the ceiling (FV02; `PermissionCeiling` in Swift), by what opencode lets it do.
+ *  No rules: opencode allows every action, so Full access on either side. Rules that are not a mode's fail closed: a
+ *  target counts as the broadest, a caller as the narrowest. */
+export function ceilingMode(rules: readonly Rule[] | null | undefined, role: "caller" | "target"): PermissionMode {
+  if (!rules?.length) return "fullAccess"
+  return recognisedMode(rules) ?? (role === "target" ? "fullAccess" : "ask")
+}
+
+/** How a session's rules are named on the approval card. */
+export function modeLabel(rules: readonly Rule[] | null | undefined): string {
+  if (!rules?.length) return "no permission mode (everything allowed)"
+  return recognisedMode(rules) ?? "custom rules"
 }
 
 /** `target` may do more without asking than `caller` (T3 Code's rule: a thread may not drive a broader one). */

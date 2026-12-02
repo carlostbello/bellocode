@@ -159,7 +159,13 @@ Each thread has a permission mode: the composer's mode control (⇧⌘A) or Thre
 | Auto | ⌃⌥⌘3 | BelloCode's risk policy approves routine work and asks you about risky actions |
 | Full Access | ⌃⌥⌘4 | Everything is allowed; risky actions are flagged as notices afterwards |
 
-New threads start in **Full Access**. Change it per draft or thread.
+New threads start in **Full Access**. Change it per draft or thread. A thread with no mode at all (one made by Move
+Changes to New Worktree, or a scheduled run left at "Project default") is allowed everything by opencode, so BelloCode
+treats it like Full Access.
+
+**Agents and broader threads.** An agent cannot quietly drive a thread whose permissions are broader than its own: a
+message to it, a stop, a queue steer, a scheduled message into it, or Run Now of such a scheduled task asks you first or
+is refused. A thread with no mode counts as Full Access here.
 
 **Approvals and questions** appear above the composer and are counted in the sidebar, including those from child
 agents. Allow Once (⌥⌘Y), Always Allow (⇧⌥⌘Y, saved for the project), Deny or Dismiss (⌥⌘N, optionally with a note),
@@ -293,6 +299,8 @@ Ask an agent to schedule work ("every weekday at 9:00, check the pipeline and su
 task; the first one in a project waits for your approval on a card (Allow Once, Always in This Project, or Deny), and
 any later change an agent makes needs approval again. A task runs every N minutes, at a time on chosen weekdays in a
 time zone, or once; each run starts a new thread or sends a message to a thread, with the permission mode you approved.
+An agent cannot schedule a run broader than itself: a task without a mode ("Project default") counts as Full Access, and
+a task that messages a broader thread always shows you a card, even with Always in This Project.
 Settings ▸ Scheduled Tasks (Window ▸ Scheduled Tasks…, ⌃⌘E, or the menu bar item) lists tasks with their next and last
 run: edit, switch off, Run Now, Open Thread, or Delete (with Undo). Tasks run while BelloCode is open, even with no
 window; a run missed while the Mac slept or the app was closed is caught up once if the task allows it. Details:

@@ -779,8 +779,11 @@ struct ExtrasToolTests {
         let second = await fixture.call("schedule_task", ["name": "Ping", "prompt": "p", "everyMinutes": 30], session: session.id)
         #expect(second.text.hasPrefix("Scheduled “Ping”"))
         #expect(await engine.core.appRequests().isEmpty)
-        // A broader permission mode than the caller's is refused; a bad weekday too.
-        let broad = await fixture.call("schedule_task", ["name": "X", "prompt": "p", "everyMinutes": 30, "permissionMode": "fullAccess"], session: session.id)
+        // A broader permission mode than the caller's is refused. The caller above has no mode, which opencode allows
+        // everything (FV02), so the narrower caller here is an Ask thread.
+        let narrow = try await engine.createThread(in: "/tmp/mock-extras", title: "narrow", permissionMode: .ask)
+        try await waitUntil("graph") { engine.orchestration.node(narrow.id) != nil }
+        let broad = await fixture.call("schedule_task", ["name": "X", "prompt": "p", "everyMinutes": 30, "permissionMode": "fullAccess"], session: narrow.id)
         #expect(broad.isError)
         let list = await fixture.call("list_scheduled_tasks", [:], session: session.id)
         #expect(list.text.contains("Nightly triage") && list.text.contains("Ping"))

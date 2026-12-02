@@ -31,15 +31,71 @@ const rejects = (promise: Promise<unknown>) =>
 
 describe("permission-mode ceiling (F05)", () => {
   test("modes are read from the rules and ordered ask < autoEdit < auto < fullAccess", () => {
-    expect(A.permissionMode(ASK)).toBe("ask")
-    expect(A.permissionMode(AUTO_EDIT)).toBe("autoEdit")
-    expect(A.permissionMode(AUTO)).toBe("auto")
-    expect(A.permissionMode(FULL)).toBe("fullAccess")
-    expect(A.permissionMode(undefined)).toBe("ask")
+    expect(A.recognisedMode(ASK)).toBe("ask")
+    expect(A.recognisedMode(AUTO_EDIT)).toBe("autoEdit")
+    expect(A.recognisedMode(AUTO)).toBe("auto")
+    expect(A.recognisedMode(FULL)).toBe("fullAccess")
+    expect(A.recognisedMode(undefined)).toBeUndefined()
     expect(A.isBroader("fullAccess", "ask")).toBe(true)
     expect(A.isBroader("auto", "autoEdit")).toBe(true)
     expect(A.isBroader("ask", "fullAccess")).toBe(false)
     expect(A.isBroader("auto", "auto")).toBe(false)
+  })
+
+  // FV02: a thread without rules is allowed everything by opencode, so it ranks with Full access; custom rules fail
+  // closed (broadest as a target, narrowest as a caller).
+  test("no rules rank as Full access on both sides; custom rules fail closed", () => {
+    const CUSTOM = [{ action: "read", resource: "*", effect: "deny" }]
+    expect(A.ceilingMode(undefined, "target")).toBe("fullAccess")
+    expect(A.ceilingMode([], "caller")).toBe("fullAccess")
+    expect(A.ceilingMode(CUSTOM, "target")).toBe("fullAccess")
+    expect(A.ceilingMode(CUSTOM, "caller")).toBe("ask")
+    expect(A.ceilingMode(AUTO_EDIT, "target")).toBe("autoEdit")
+    expect(A.modeLabel(undefined)).toContain("no permission mode")
+  })
+
+  test("thread_send and thread_interrupt to a thread without a mode ask a narrower caller", async () => {
+    const plugin = await makePlugin({
+      permissionAssert: async (input) => {
+        if (input.action === A.BROADER_THREAD_ACTION && input.metadata?.operation === "thread_interrupt") throw new Error("rejected by the user")
+      },
+    })
+    plugin.add({ id: "ses_caller", permissions: ASK })
+    plugin.add({ id: "ses_none", title: "Scheduled run", time: running })
+    await plugin.run("thread_send", { threadID: "ses_none", message: "hi", delivery: "steer" })
+    const asked = asserts(plugin)
+    expect(asked.map((item) => item.action)).toEqual([A.BROADER_THREAD_ACTION])
+    expect(asked[0].resources[0]).toContain("no permission mode")
+    expect(asked[0].metadata).toMatchObject({ callerMode: "ask" })
+    const error = await rejects(plugin.run("thread_interrupt", { threadID: "ses_none", reason: "conflict" }))
+    expect(error?.message).toContain("rejected")
+    expect(plugin.calls.interrupts).toEqual([])
+    await plugin.dispose()
+  })
+
+  test("a thread without a mode drives any thread; custom caller rules count as the narrowest", async () => {
+    const plugin = await makePlugin()
+    plugin.add({ id: "ses_caller" })
+    plugin.add({ id: "ses_full", permissions: FULL })
+    plugin.add({ id: "ses_custom", permissions: [{ action: "read", resource: "*", effect: "deny" }] })
+    plugin.add({ id: "ses_edit", permissions: AUTO_EDIT })
+    await plugin.run("thread_send", { threadID: "ses_full", message: "a" })
+    expect(asserts(plugin)).toEqual([])
+    await plugin.run("thread_send", { threadID: "ses_edit", message: "b" }, "ses_custom")
+    expect(asserts(plugin).map((item) => item.action)).toEqual([A.BROADER_THREAD_ACTION])
+    await plugin.dispose()
+  })
+
+  test("delegate_task: the child gets the caller's rules, so following it up needs no approval", async () => {
+    for (const permissions of [undefined, ASK]) {
+      const plugin = await makePlugin({ sessionCreate: (input, made) => ({ ...made, permissions: permissions as any }) })
+      plugin.add({ id: "ses_caller", permissions: permissions as any })
+      const started = await plugin.run("delegate_task", { task: "t", description: "d" })
+      const child = started.metadata.sessionID
+      await plugin.run("thread_send", { threadID: child, message: "more" })
+      expect(asserts(plugin).filter((item) => item.action === A.BROADER_THREAD_ACTION)).toEqual([])
+      await plugin.dispose()
+    }
   })
 
   test("thread_send to a broader thread of the same project asks the user first, never saved", async () => {

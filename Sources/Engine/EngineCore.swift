@@ -2465,6 +2465,15 @@ extension EngineCore {
     /// Whether a session is known (scheduler destinations, wake targets).
     func knownSession(_ id: SessionID) -> Session? { pipeline.state.sessions[id] }
 
+    /// What a session's rules let it do, read from the server (the projection keeps only the recognised mode, which
+    /// cannot tell no rules from custom ones). Falls back to the known mode; nil when neither is available (FV02).
+    func permissionBreadth(_ id: SessionID) async -> PermissionBreadth? {
+        if let client = try? await currentClient(), let info = try? await client.session(id.rawValue) {
+            return PermissionBreadth(rules: info.permissions)
+        }
+        return knownSession(id)?.permissionMode.map(PermissionBreadth.mode)
+    }
+
     /// Transient text from the session's model and context (`session.generate`); history unchanged.
     func generate(_ sessionID: SessionID, prompt: String) async throws -> String {
         try await call { try await $0.generate(sessionID: sessionID.rawValue, prompt: prompt) }

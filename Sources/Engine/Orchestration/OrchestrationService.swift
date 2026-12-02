@@ -509,11 +509,11 @@ public final class OrchestrationService {
         // Steering pushes a queued prompt into another thread's current run: not for a thread whose permission mode is
         // broader than the caller's (F05, the plugin's thread_send ceiling).
         if action == "steer", node.id != caller {
-            let own = await core.knownSession(caller)?.permissionMode
-            let target = await core.knownSession(node.id)?.permissionMode
+            let own = await core.permissionBreadth(caller)
+            let target = await core.permissionBreadth(node.id)
             if PermissionCeiling.isBroader(target, than: own) {
                 return .error(
-                    "\"\(node.title)\" runs with a broader permission mode (\((target ?? .ask).rawValue)) than this thread (\((own ?? .ask).rawValue)), so only the user can steer its queue.")
+                    "\"\(node.title)\" runs with broader permissions (\(target?.label ?? "unknown")) than this thread (\(own?.label ?? "unknown")), so only the user can steer its queue.")
             }
         }
         let queued = await core.queuedPrompts(node.id)

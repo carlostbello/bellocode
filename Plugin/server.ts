@@ -440,9 +440,11 @@ export default {
         await assertOtherProjects(tool, [target.location?.directory ?? target.projectID ?? threadID], action, threadID)
       }
       if (acts && scope !== "self") {
-        const callerMode = A.permissionMode(caller.permissions as A.Rule[] | undefined)
-        const targetMode = A.permissionMode(target.permissions as A.Rule[] | undefined)
-        if (A.isBroader(targetMode, callerMode)) {
+        const callerRules = caller.permissions as A.Rule[] | undefined
+        const targetRules = target.permissions as A.Rule[] | undefined
+        if (A.isBroader(A.ceilingMode(targetRules, "target"), A.ceilingMode(callerRules, "caller"))) {
+          const targetMode = A.modeLabel(targetRules)
+          const callerMode = A.modeLabel(callerRules)
           await ctx.permission.assert({
             ...invocation(tool),
             action: A.BROADER_THREAD_ACTION,

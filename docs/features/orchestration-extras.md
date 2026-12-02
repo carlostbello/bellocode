@@ -51,7 +51,14 @@ sent (no fallback to default rules). An agent's first task in a project is pause
 This Project / Deny = delete); agents may only change agent-created tasks of their own project and never request a
 permission mode broader than their own. `run_scheduled_task_now` runs only a task whose run is no broader than the
 caller's mode (a new thread: the task's mode; a thread: that thread's mode), at most 3 times per calling thread in 10
-minutes (1.0.3, F09); the person runs any task from Settings. **Approval binding (M6-B, review C2):** a task stores the definition the user
+minutes (1.0.3, F09); the person runs any task from Settings. **A run's breadth (1.0.3 W7, FV02):** a new-thread task
+without a mode ("Project default") runs in a thread with no rules, which opencode allows everything, so it counts as
+Full access: an agent narrower than that cannot create it, edit a task into it (leaving `permissionMode` out included),
+or run it now. A task whose destination is a thread runs with that thread's rules: when that thread is broader than the
+asking agent (a mode-less thread counts as Full access), creating or editing the task always shows a card, even in a
+project with "Always", the card says the destination is broader, and it has no "Always". The ceiling is applied at
+creation, at every agent edit and at Run Now; a destination thread whose mode the person widens later is not re-checked
+at each run. **Approval binding (M6-B, review C2):** a task stores the definition the user
 approved (name, prompt, rule, time zone, project, destination, agent, model, permission mode, catch-up) and runs (timer,
 catch-up, Run Now) only while its definition equals it; a mismatch found at run time records a failed run and asks
 again. Any agent change to those fields, or an agent turning a paused task back on, makes it pending and replaces its

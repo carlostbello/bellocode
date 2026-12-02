@@ -280,13 +280,17 @@ public final class ExtrasHub {
             destination: try destination(arguments["destination"]?.stringValue, caller), agent: arguments["agent"]?.stringValue,
             model: try Self.model(arguments["model"]?.stringValue), permissionMode: try mode(arguments["permissionMode"]?.stringValue, caller),
             catchUp: arguments["catchUp"]?.boolValue ?? true, createdBy: caller.sessionID, created: schedules.clock.now())
-        let approved = schedules.grantedProjects.contains(caller.projectDirectory)
+        let caution = try await checkCeiling(task, caller)
+        // A message into a broader thread is the person's call each time, like thread_send's: the project's "always"
+        // for schedules does not cover it.
+        let approved = caution == nil && schedules.grantedProjects.contains(caller.projectDirectory)
         task.approval = approved ? .approved : .pending
         let created = try await schedules.create(task)
         if !approved {
-            await raiseScheduleCard(created, requestedBy: caller.sessionID)
+            await raiseScheduleCard(created, requestedBy: caller.sessionID, caution: caution)
+            let reason = caution == nil ? "scheduled tasks for this project" : "it (its destination thread runs with broader permissions than this thread)"
             return ClientMCPResult(
-                text: "Created “\(created.name)” (\(created.id)), paused until the user approves scheduled tasks for this project (a card is shown). Do not wait for it.")
+                text: "Created “\(created.name)” (\(created.id)), paused until the user approves \(reason) (a card is shown). Do not wait for it.")
         }
         return ClientMCPResult(text: "Scheduled “\(created.name)” (\(created.id)): \(created.summary). Next run: \(Self.dateText(created.nextRun)).")
     }
@@ -316,11 +320,12 @@ public final class ExtrasHub {
         if arguments["permissionMode"] != nil { task.permissionMode = try mode(arguments["permissionMode"]?.stringValue, caller) }
         if let catchUp = arguments["catchUp"]?.boolValue { task.catchUp = catchUp }
         if let enabled = arguments["enabled"]?.boolValue { task.enabled = enabled }
+        let caution = try await checkCeiling(task, caller)
         // An agent's change never keeps the approval: a changed definition (or turning it back on) waits for the user.
         let waits = try await schedules.update(task, consent: false)
         let updated = schedules.task(task.id) ?? task
         if waits {
-            await raiseScheduleCard(updated, requestedBy: caller.sessionID)
+            await raiseScheduleCard(updated, requestedBy: caller.sessionID, caution: caution)
             return ClientMCPResult(
                 text: "Changed “\(updated.name)”. It does not run until the user approves the change (a card shows the before and after). Do not wait for it.")
         }
@@ -337,7 +342,9 @@ public final class ExtrasHub {
     /// Replaces any card for `task` with one for its current definition: the whole definition for a new task, the
     /// before/after for a change to an approved one. The card carries the definition's digest; approving applies only
     /// to exactly that content.
-    func raiseScheduleCard(_ task: ScheduledTask, requestedBy: SessionID?) async {
+    /// `caution`: the run is broader than the agent that asked (a message into a broader thread, FV02); shown first,
+    /// and the card cannot be answered "always".
+    func raiseScheduleCard(_ task: ScheduledTask, requestedBy: SessionID?, caution: String? = nil) async {
         for request in await core.appRequests() {
             if case .approval(let approval) = request.kind, approval.action == .schedule, approval.subjectID == task.id {
                 await core.resolveAppRequest(request.id)
@@ -357,11 +364,13 @@ public final class ExtrasHub {
             title = "Create a scheduled task"
             detail = "“\(task.name)”: \(task.summary)\(Self.destinationText(task)); agent \(task.agent ?? "default"), model \(task.model.map { "\($0.providerID)/\($0.modelID)" } ?? "default"), permission mode \(task.permissionMode?.rawValue ?? "default").\(by)\nPrompt: \(String(task.prompt.prefix(300)))"
         }
+        if let caution { detail = caution + "\n" + detail }
         let request = AppRequest(
             id: AppRequest.makeID("sch"), sessionID: requestedBy ?? task.createdBy ?? SessionID(""),
             kind: .approval(
                 AppApproval(
-                    action: .schedule, title: title, detail: detail, scope: task.directory, subjectID: task.id, allowsAlways: task.approved == nil,
+                    action: .schedule, title: title, detail: detail, scope: task.directory, subjectID: task.id,
+                    allowsAlways: task.approved == nil && caution == nil,
                     digest: current.digest)),
             received: .now)
         await core.putAppRequest(request)
@@ -396,25 +405,48 @@ public final class ExtrasHub {
     private func mode(_ raw: String?, _ caller: ExtrasCaller) throws -> PermissionMode? {
         guard let raw, !raw.isEmpty else { return nil }
         guard let mode = PermissionMode(rawValue: raw) else { throw ExtrasError("permissionMode is ask, autoEdit, auto or fullAccess.") }
-        let own = caller.permissionMode ?? .ask
-        guard !PermissionCeiling.isBroader(mode, than: own) else {
-            throw ExtrasError("A scheduled task cannot get a broader permission mode (\(mode.rawValue)) than this thread's (\(own.rawValue)).")
-        }
         return mode
     }
 
-    /// An agent may run a task now only when that run is no broader than its own mode (F09, T3 Code's rule): a new
-    /// thread runs in the task's approved mode, a message into a thread under that thread's. Rate-limited per calling
-    /// thread, since each run starts work. The person runs any task from Settings ▸ Scheduled Tasks.
-    private func admitRunNow(_ task: ScheduledTask, _ caller: ExtrasCaller) async throws {
-        let runMode: PermissionMode? = switch task.destination {
-        case .newThread: task.permissionMode
-        case .thread(let thread): await core.knownSession(thread)?.permissionMode
+    /// What a run of `task` may do (F09, FV02): a new thread runs with the task's mode, and without one it has no
+    /// rules, so opencode allows it everything; a message into a thread runs under that thread's rules.
+    private func runBreadth(_ task: ScheduledTask) async -> PermissionBreadth? {
+        switch task.destination {
+        case .newThread: PermissionBreadth(created: task.permissionMode)
+        case .thread(let thread): await core.permissionBreadth(thread)
         }
-        let own = caller.permissionMode ?? .ask
-        if PermissionCeiling.isBroader(runMode, than: own) {
+    }
+
+    /// The ceiling on an agent's task definition, at creation and at every edit (FV02, T3 Code's rule). A new-thread
+    /// run broader than the caller is refused, whether the broader mode is named or comes from leaving it out. A message
+    /// into a broader thread needs the person's approval, as thread_send does: returns the card's caution then.
+    private func checkCeiling(_ task: ScheduledTask, _ caller: ExtrasCaller) async throws -> String? {
+        let own = await core.permissionBreadth(caller.sessionID)
+        let run = await runBreadth(task)
+        guard PermissionCeiling.isBroader(run, than: own) else { return nil }
+        let ownLabel = own?.label ?? "unknown"
+        switch task.destination {
+        case .newThread:
+            guard let mode = task.permissionMode else {
+                throw ExtrasError(
+                    "Without permissionMode, each run's thread has no permission rules and may do everything, which is broader than this thread (\(ownLabel)). Give permissionMode, no broader than this thread's.")
+            }
+            throw ExtrasError("A scheduled task cannot get a broader permission mode (\(mode.rawValue)) than this thread's (\(ownLabel)).")
+        case .thread(let id):
+            return "⚠︎ The destination thread \(id.rawValue) runs with broader permissions (\(run?.label ?? "unknown")) than the thread that asked (\(ownLabel)): each run's message acts with that thread's permissions."
+        }
+    }
+
+    /// An agent may run a task now only when that run is no broader than its own mode (F09, FV02, T3 Code's rule): a
+    /// new thread runs in the task's approved mode (none: everything allowed), a message into a thread under that
+    /// thread's rules. Rate-limited per calling thread, since each run starts work. The person runs any task from
+    /// Settings ▸ Scheduled Tasks.
+    private func admitRunNow(_ task: ScheduledTask, _ caller: ExtrasCaller) async throws {
+        let run = await runBreadth(task)
+        let own = await core.permissionBreadth(caller.sessionID)
+        if PermissionCeiling.isBroader(run, than: own) {
             throw ExtrasError(
-                "“\(task.name)” runs in \((runMode ?? .ask).rawValue), broader than this thread's \(own.rawValue), so an agent here cannot run it now. Ask the user to run it from Settings ▸ Scheduled Tasks.")
+                "“\(task.name)” runs with \(run?.label ?? "unknown permissions"), broader than this thread's \(own?.label ?? "unknown"), so an agent here cannot run it now. Ask the user to run it from Settings ▸ Scheduled Tasks.")
         }
         if let refusal = runNowLimiter.admit(caller.sessionID, now: ContinuousClock.now) {
             throw ExtrasError("Not run: \(refusal).")
