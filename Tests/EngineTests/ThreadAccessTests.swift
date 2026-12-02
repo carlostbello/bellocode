@@ -275,6 +275,32 @@ struct ThreadAccessTests {
         #expect(engine.extras.schedules.task(peerTask.id)?.approval == .pending)
     }
 
+    /// R09 (1.0.3 Astra re-verification): the card shows the destination's breadth and carries it. The destination is
+    /// widened before the person answers: approving binds the ceiling to what the card showed, not to the new reading.
+    @Test func approvingAScheduleCardBindsTheCeilingToTheBreadthItShowed() async throws {
+        let fixture = try await Fixture.start()
+        defer { Task { await fixture.stop() } }
+        let engine = fixture.engine
+        let ask = try await engine.createThread(in: "/tmp/mock-extras", title: "ask", permissionMode: .ask)
+        let peer = try await engine.createThread(in: "/tmp/mock-extras", title: "peer", permissionMode: .ask)
+        try await waitUntil("graph") { [ask, peer].allSatisfy { engine.orchestration.node($0.id) != nil } }
+        let result = await fixture.call(
+            "schedule_task", ["name": "Into peer", "prompt": "x", "everyMinutes": 60, "destination": .string(peer.id.rawValue)], session: ask.id)
+        #expect(!result.isError, "\(result.text)")
+        let task = try #require(engine.extras.schedules.tasks(inProject: "/tmp/mock-extras").first { $0.destination == .thread(peer.id) })
+        let request = try #require(
+            await engine.core.appRequests().first { request in
+                if case .approval(let approval) = request.kind { approval.subjectID == task.id } else { false }
+            })
+        guard case .approval(let card) = request.kind else { return }
+        #expect(card.runCeiling == .ask)
+        #expect(card.detail.contains("Each run acts with the permissions of thread \(peer.id.rawValue): ask"), "\(card.detail)")
+        try await engine.setPermissionMode(.fullAccess, for: peer.id)
+        try await engine.extras.respond(to: request.id, .approve(always: false))
+        #expect(engine.extras.schedules.task(task.id)?.approval == .approved)
+        #expect(engine.extras.schedules.task(task.id)?.approvedCeiling == .ask, "bound to the breadth the card showed")
+    }
+
     /// Run-now of a task whose destination is a broader or mode-less thread is refused; into a thread no broader, it runs.
     @Test func runNowIntoABroaderThreadIsRefused() async throws {
         let fixture = try await Fixture.start()

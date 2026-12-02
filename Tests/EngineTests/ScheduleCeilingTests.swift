@@ -204,6 +204,84 @@ struct ScheduleCeilingTests {
         service.shutdown()
     }
 
+    // MARK: R09 (1.0.3 Astra re-verification)
+
+    /// A destination whose rules cannot be read now: the timed run sends nothing, is not refused (the task stays
+    /// approved) and keeps its occurrence, which runs once the rules can be read. A cached mode never stands in.
+    @Test func aTimedRunWaitsWhileItsDestinationCannotBeRead() async throws {
+        let breadths = Breadths()
+        breadths.values = [creator: .mode(.auto), destination: .mode(.ask)]
+        let (service, clock, runner, store, cautions) = try make(breadths)
+        runner.existing.insert(destination)
+        await service.start()
+        let created = try await service.create(
+            ScheduledTask(
+                name: "Digest", prompt: "p", rule: .interval(minutes: 30), directory: "/repo", destination: .thread(destination),
+                approval: .pending, createdBy: creator, created: start))
+        try await service.approve(created.id, digest: created.definition.digest, always: false)
+        breadths.values[destination] = nil
+        clock.advance(by: 1800)
+        await service.tick()
+        #expect(runner.sent.isEmpty, "nothing is sent into a destination that cannot be verified")
+        let waiting = try #require(service.task(created.id))
+        #expect(waiting.approval == .approved && cautions().isEmpty, "not refused: it waits for a reading")
+        #expect(waiting.nextRun == start.addingTimeInterval(1800), "the occurrence is kept")
+        #expect(service.deferred.contains(created.id))
+        #expect(try await store.scheduleRuns(created.id).isEmpty, "no failure is recorded")
+        breadths.values[destination] = .mode(.ask)
+        clock.advance(by: service.deferralRetry)
+        await service.tick()
+        #expect(runner.sent.count == 1, "it runs once the destination is verified")
+        service.shutdown()
+    }
+
+    /// Approving while the destination cannot be read stores no ceiling (never Full access): the creator's mode stands
+    /// in, so a broader destination asks again once it can be read.
+    @Test func approvingAnUnverifiedDestinationStoresNoCeiling() async throws {
+        let breadths = Breadths()
+        breadths.values = [creator: .mode(.ask)]
+        let (service, clock, runner, _, cautions) = try make(breadths)
+        runner.existing.insert(destination)
+        await service.start()
+        let created = try await service.create(
+            ScheduledTask(
+                name: "Digest", prompt: "p", rule: .interval(minutes: 30), directory: "/repo", destination: .thread(destination),
+                approval: .pending, createdBy: creator, created: start))
+        for run in [AcceptedBreadth.readNow, .shown(nil)] {
+            let current = try #require(service.task(created.id))
+            try await service.approve(created.id, digest: current.definition.digest, always: false, run: run)
+            #expect(service.task(created.id)?.approvedCeiling == nil, "\(run): no ceiling from an unverified reading")
+        }
+        breadths.values[destination] = .mode(.fullAccess)
+        clock.advance(by: 1800)
+        await service.tick()
+        #expect(runner.sent.isEmpty, "the Full access destination is not sent to on the creator's Ask")
+        #expect(cautions().count == 1)
+        service.shutdown()
+    }
+
+    /// The ceiling is the breadth the person was shown (a card) or the grant was checked against, not a later reading.
+    @Test func theCeilingIsTheBreadthShownOrChecked() async throws {
+        let breadths = Breadths()
+        breadths.values = [creator: .mode(.ask), destination: .mode(.fullAccess)]
+        let (service, _, runner, _, _) = try make(breadths)
+        runner.existing.insert(destination)
+        await service.start()
+        let pending = try await service.create(
+            ScheduledTask(
+                name: "Card", prompt: "p", rule: .interval(minutes: 30), directory: "/repo", destination: .thread(destination),
+                approval: .pending, createdBy: creator, created: start))
+        try await service.approve(pending.id, digest: pending.definition.digest, always: false, run: .shown(.ask))
+        #expect(service.task(pending.id)?.approvedCeiling == .ask, "the card showed Ask; the widening since is not approved")
+        let granted = try await service.create(
+            ScheduledTask(
+                name: "Grant", prompt: "p", rule: .interval(minutes: 30), directory: "/repo", destination: .thread(destination),
+                approval: .approved, createdBy: creator, created: start),
+            run: .shown(.ask))
+        #expect(granted.approvedCeiling == .ask, "the breadth the grant was checked against")
+        service.shutdown()
+    }
+
     /// The ceiling recorded at approval survives a relaunch (it is part of the saved task).
     @Test func theApprovedCeilingIsSaved() async throws {
         let breadths = Breadths()

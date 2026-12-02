@@ -543,7 +543,8 @@ public final class OrchestrationService {
         // broader than the caller's (F05, the plugin's thread_send ceiling).
         if action == "steer", node.id != caller {
             let own = await core.permissionBreadth(caller)
-            let target = await core.permissionBreadth(node.id)
+            // The target is read from the server, never a cached mode: unreadable counts as broadest (R09).
+            let target = await core.serverPermissionBreadth(node.id)
             if PermissionCeiling.isBroader(target, than: own) {
                 return .error(
                     "\"\(node.title)\" runs with broader permissions (\(target?.label ?? "unknown")) than this thread (\(own?.label ?? "unknown")), so only the user can steer its queue.")

@@ -2577,7 +2577,9 @@ extension EngineCore {
     func knownSession(_ id: SessionID) -> Session? { pipeline.state.sessions[id] }
 
     /// What a session's rules let it do, read from the server (the projection keeps only the recognised mode, which
-    /// cannot tell no rules from custom ones). Falls back to the known mode; nil when neither is available (FV02).
+    /// cannot tell no rules from custom ones). Falls back to the known mode; nil when neither is available (FV02). For
+    /// the calling agent only: a target a ceiling is checked against is read with `serverPermissionBreadth`, so a cached
+    /// narrower mode never stands in for rules that cannot be read (R09).
     func permissionBreadth(_ id: SessionID) async -> PermissionBreadth? {
         if let breadth = await serverPermissionBreadth(id) { return breadth }
         return knownSession(id)?.permissionMode.map(PermissionBreadth.mode)

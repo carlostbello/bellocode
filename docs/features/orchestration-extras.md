@@ -74,7 +74,15 @@ changed it (`editedBy`), the narrower of the creator's and that agent's (1.0.3 W
 before anything is sent, reads the run's breadth again (the destination thread's rules from the server; for a new
 thread, the task's mode); when it is broader than the ceiling nothing is sent, the run is recorded as failed with the
 reason, the task goes back to pending and a card "Approve a scheduled task again" with the caution is raised (no
-"Always"; Deny pauses the task). Approving records the new breadth. A one-off's claim turns it off, so its refused
+"Always"; Deny pauses the task). Approving records the new breadth. **Verified breadth (1.0.3 W14, R9):** a
+destination thread's rules are always read from the server, never from the cached mode. A timed run whose destination
+cannot be read sends nothing and keeps its occurrence, retried like an unreachable server (not refused, not recorded).
+A schedule card reads the run's breadth once, shows it ("Each run acts with the permissions of thread …") and carries
+it (`AppApproval.runCeiling`); approving binds the ceiling to that, not to a later reading, so a widening between the
+card and the answer asks again at the next run. A task created under the project grant gets the breadth the grant was
+checked against. When the breadth could not be read, approval stores no ceiling (the agents' mode stands in), never
+Full access; under the grant such a destination counts as broader and gets a card. thread queue steering reads its
+target from the server too. A one-off's claim turns it off, so its refused
 occurrence is kept on the task (`refusedOccurrence`): approving runs it once at the next pass, Deny drops it (1.0.3 W12,
 R04). A task approved before 1.0.3 has no recorded
 ceiling and is checked against its agents' current mode (unknown counts as Ask). The person's own tasks and the

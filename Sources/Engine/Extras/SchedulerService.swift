@@ -69,11 +69,12 @@ public final class SchedulerService {
     /// Called when a task needs the person's approval again (it is now pending): it changed after its approval, or a
     /// timed run was refused by the ceiling (V08; the caution says why). The hub raises a card.
     @ObservationIgnored public var needsApproval: (@MainActor (ScheduledTask, _ caution: String?) async -> Void)?
-    /// What a thread's rules let it do (`EngineCore.permissionBreadth`), for the permission ceiling of agent-created
-    /// tasks (V08). nil (tests without a server): no ceiling is recorded or checked.
+    /// What an agent thread's rules let it do (`EngineCore.permissionBreadth`), for the permission ceiling of
+    /// agent-created tasks (V08). nil (tests without a server): no ceiling is recorded or checked.
     @ObservationIgnored var permissionBreadth: (@MainActor (SessionID) async -> PermissionBreadth?)?
     /// A thread's rules read from the server now, nil when they cannot be read (`EngineCore.serverPermissionBreadth`):
-    /// a deferred retry checks the thread it created with it before sending there (W11). Unset: `permissionBreadth`.
+    /// every destination a run acts in is read with it, never from a cached mode (R09), and a deferred retry checks the
+    /// thread it created with it before sending there (W11). Unset: `permissionBreadth`.
     @ObservationIgnored var serverPermissionBreadth: (@MainActor (SessionID) async -> PermissionBreadth?)?
     /// The model of a new-thread run whose task names none (Settings ▸ Models ▸ Delegated threads and scheduled tasks;
     /// nil: opencode's default, or the agent's own model).
@@ -286,14 +287,16 @@ public final class SchedulerService {
     // MARK: Commands
 
     /// Adds a task (validated). Its first run is computed from now.
+    /// `run`: the run's breadth the caller already checked (a task created under a project grant, R09), so its ceiling is
+    /// the breadth the grant was checked against, not a second reading.
     @discardableResult
-    public func create(_ draft: ScheduledTask) async throws -> ScheduledTask {
+    public func create(_ draft: ScheduledTask, run: AcceptedBreadth = .readNow) async throws -> ScheduledTask {
         if let problem = draft.rule.problem { throw ExtrasError(problem) }
         guard !draft.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ExtrasError("The prompt is empty.") }
         var task = draft
         // The user's own tasks and tasks created under a project grant are approved as they are now.
         task.approved = task.approval == .approved ? task.definition : nil
-        task.approvedCeiling = task.approval == .approved ? await currentCeiling(task) : nil
+        task.approvedCeiling = task.approval == .approved ? await currentCeiling(task, run: run) : nil
         let now = clock.now()
         task.created = now
         task.updated = now
@@ -408,8 +411,9 @@ public final class SchedulerService {
 
     /// Approves an agent-created task as the card showed it (and, with `always`, lets agents create tasks in its
     /// project without asking; edits still ask). `digest` is the definition the card showed: if the task changed since,
-    /// nothing is approved.
-    public func approve(_ id: String, digest: String?, always: Bool) async throws {
+    /// nothing is approved. `run`: the run's breadth the card showed (R09), which the ceiling is bound to; Settings
+    /// reads it now.
+    public func approve(_ id: String, digest: String?, always: Bool, run: AcceptedBreadth = .readNow) async throws {
         try await mutatingThrowing {
             guard var task = task(id) else { throw ExtrasError("That scheduled task no longer exists.") }
             guard let digest, digest == task.definition.digest else {
@@ -418,8 +422,8 @@ public final class SchedulerService {
             task.approval = .approved
             task.approved = task.definition
             task.enabledByAgent = nil
-            // The person approves the run as broad as it is now (V08): a later widening asks again.
-            task.approvedCeiling = await currentCeiling(task)
+            // The person approves the run as broad as they were shown it (V08, R09): a later widening asks again.
+            task.approvedCeiling = await currentCeiling(task, run: run)
             // R04: a one-off whose only occurrence the ceiling refused runs it now that the person said yes.
             if task.refusedOccurrence != nil {
                 task.refusedOccurrence = nil
@@ -502,12 +506,22 @@ public final class SchedulerService {
         }
         // The ceiling is checked again at each timed run (V08), after the claim and immediately before anything is
         // sent: a destination thread widened since the approval (or a task approved before the check existed) gets
-        // nothing. The person's Run Now is theirs to make; an agent's Run Now was checked by the hub.
-        var refusal = trigger == .manual ? nil : await ceilingRefusal(task)
+        // nothing. A destination whose rules cannot be read from the server now is not sent to either: the occurrence
+        // waits for a reading, as for an unreachable server (R09). The person's Run Now is theirs to make; an agent's
+        // Run Now was checked by the hub.
+        var refusal: String?
+        var unverified = false
+        if trigger != .manual {
+            switch await ceilingCheck(task) {
+            case .within: break
+            case .refused(let reason): refusal = reason
+            case .unverified: unverified = true
+            }
+        }
         // A retry of an occurrence whose thread was created before opencode became unreachable sends there (F12), only
         // to a thread made for this task as it is now (V05) and still running with the task's mode on the server (W11).
         var reusable: SessionID?
-        if refusal == nil, trigger != .manual, case .newThread = task.destination, let runner, let reuse = deferredThreads[id],
+        if refusal == nil, !unverified, trigger != .manual, case .newThread = task.destination, let runner, let reuse = deferredThreads[id],
             reuse.due == due, reuse.launch == ThreadLaunch(task), runner.threadExists(reuse.thread)
         {
             switch await reuseDecision(task, thread: reuse.thread) {
@@ -517,10 +531,12 @@ public final class SchedulerService {
             }
         }
         let outcome: ScheduleRun.Outcome
-        var unreachable = refusal == nil && runner == nil
+        var unreachable = unverified || (refusal == nil && runner == nil)
         var createdThread: SessionID?
         if let refusal {
             outcome = .failed(refusal)
+        } else if unverified {
+            outcome = .failed("its destination thread's permissions could not be read")
         } else if let runner {
             let prompt = "[Scheduled task “\(task.name)”]\n" + task.prompt
             do {
@@ -558,7 +574,7 @@ public final class SchedulerService {
         // Nothing reached opencode: give this occurrence back (nextRun, enabled one-off) and try again later instead of
         // recording a failure that advances or disables the task. A manual run reports the failure as before.
         if unreachable, let claimed {
-            log.info("scheduled run \(task.id, privacy: .public) deferred: opencode unreachable")
+            log.info("scheduled run \(task.id, privacy: .public) deferred: opencode unreachable or its destination unverified")
             deferredUntil[id] = clock.now().addingTimeInterval(deferralRetry)
             if let createdThread { deferredThreads[id] = (due, ThreadLaunch(task), createdThread) }
             if await giveBack(id, due: due, claimed: claimed) {
@@ -590,20 +606,31 @@ public final class SchedulerService {
     // MARK: Permission ceiling (V08)
 
     /// What a run of `task` may do: a new thread has the task's mode (none: no rules, everything allowed); a message
-    /// into a thread acts under that thread's rules, read now.
+    /// into a thread acts under that thread's rules, read from the server now. nil: they cannot be read (R09), never a
+    /// cached mode.
     private func runBreadth(_ task: ScheduledTask) async -> PermissionBreadth? {
         switch task.destination {
         case .newThread: PermissionBreadth(created: task.permissionMode)
-        case .thread(let thread): await permissionBreadth?(thread)
+        case .thread(let thread): await (serverPermissionBreadth ?? permissionBreadth)?(thread)
         }
     }
 
     /// The ceiling an agent-created task gets when it is approved now: the broader of the asking agents' mode (what they
-    /// could do themselves, the creation-time check) and the run's breadth (what the person accepted). nil for the
-    /// person's own tasks.
-    private func currentCeiling(_ task: ScheduledTask) async -> PermissionMode? {
+    /// could do themselves, the creation-time check) and the run's breadth the person accepted (`run`: shown on the card
+    /// or checked for the grant, else read now; R09). nil for the person's own tasks, and when that breadth was not
+    /// verified: no ceiling is stored, so the agents' mode stands in and a broader run asks again, never Full access by
+    /// default (R09).
+    private func currentCeiling(_ task: ScheduledTask, run accepted: AcceptedBreadth = .readNow) async -> PermissionMode? {
         guard let agents = await agentsRank(task) else { return nil }
-        let runRank = PermissionCeiling.targetRank(await runBreadth(task))
+        let runRank: Int
+        switch accepted {
+        case .readNow:
+            guard let run = await runBreadth(task) else { return nil }
+            runRank = PermissionCeiling.targetRank(run)
+        case .shown(let mode):
+            guard let mode else { return nil }
+            runRank = PermissionCeiling.rank(mode)
+        }
         return PermissionCeiling.order[max(agents.rank, runRank)]
     }
 
@@ -631,18 +658,27 @@ public final class SchedulerService {
         return await agentsRank(task)
     }
 
-    /// Why a timed run of an agent-created task may not be sent: it is now broader than its approved ceiling. nil: it
-    /// may run. A destination thread that no longer exists is left to the run's own check.
-    private func ceilingRefusal(_ task: ScheduledTask) async -> String? {
-        guard task.createdBy != nil, permissionBreadth != nil else { return nil }
-        if case .thread(let thread) = task.destination, runner?.threadExists(thread) == false { return nil }
-        let run = await runBreadth(task)
-        guard let limit = await ceiling(task), PermissionCeiling.targetRank(run) > limit.rank else { return nil }
+    enum CeilingCheck: Equatable {
+        case within
+        /// Broader than its ceiling: not sent, and the task asks again.
+        case refused(String)
+        /// The destination's rules cannot be read now (R09): not sent, the occurrence waits for a reading.
+        case unverified
+    }
+
+    /// Whether a timed run of an agent-created task may be sent: it may not when it is now broader than its approved
+    /// ceiling, nor while its destination's rules cannot be read. A destination thread that no longer exists is left
+    /// to the run's own check.
+    private func ceilingCheck(_ task: ScheduledTask) async -> CeilingCheck {
+        guard task.createdBy != nil, permissionBreadth != nil else { return .within }
+        if case .thread(let thread) = task.destination, runner?.threadExists(thread) == false { return .within }
+        guard let run = await runBreadth(task) else { return .unverified }
+        guard let limit = await ceiling(task), PermissionCeiling.targetRank(run) > limit.rank else { return .within }
         let subject = switch task.destination {
-        case .newThread: "its new thread would run with \(run?.label ?? "unknown permissions")"
-        case .thread(let thread): "its destination thread \(thread.rawValue) now runs with \(run?.label ?? "unknown permissions")"
+        case .newThread: "its new thread would run with \(run.label)"
+        case .thread(let thread): "its destination thread \(thread.rawValue) now runs with \(run.label)"
         }
-        return "not sent: \(subject), broader than \(limit.text); it waits for your approval"
+        return .refused("not sent: \(subject), broader than \(limit.text); it waits for your approval")
     }
 
     enum ReuseDecision: Equatable {
@@ -800,6 +836,14 @@ public final class SchedulerService {
         formatter.dateFormat = "d MMM HH:mm"
         return formatter.string(from: date)
     }
+}
+
+/// The run's breadth an approval accepts (R09): read now (Settings, the person's own edits), or the one the card showed
+/// or the grant was checked against, as a mode (`PermissionCeiling.targetRank`; nil: it could not be read, and no
+/// ceiling is stored).
+public enum AcceptedBreadth: Sendable, Equatable {
+    case readNow
+    case shown(PermissionMode?)
 }
 
 /// What a scheduled run's new thread was created with (V05): a deferred retry reuses that thread only while the task
