@@ -763,20 +763,29 @@ public actor ProjectionStore {
         }
     }
 
-    /// The newest `limit` messages whose own row or any part contains `text` in its stored JSON, oldest first: a
-    /// coarse filter for a rescan after a dropped change batch (A14); the caller checks the decoded messages. Scans the
-    /// tables, so it is for that rare path only.
-    public func messages(containing text: String, limit: Int) async throws -> [Message] {
+    /// The newest `limit` messages whose own row or any part contains `text` in its stored JSON and that sort before
+    /// `cursor` (when given), oldest first: one page of a coarse filter for a rescan after a dropped change batch (A14);
+    /// the caller checks the decoded messages and asks for the next page before the oldest one (R8). Scans the tables,
+    /// so it is for that rare path only.
+    public func messages(containing text: String, limit: Int, before cursor: MessageSortKey? = nil) async throws -> [Message] {
         try await read("messagesContaining") { db in
+            var arguments: StatementArguments = [text, text]
+            var bound = ""
+            if let cursor {
+                bound = "AND (created < ? OR (created = ? AND id < ?))"
+                arguments += [cursor.created.milliseconds, cursor.created.milliseconds, cursor.id.rawValue]
+            }
+            arguments += [limit]
             let rows = try Row.fetchAll(
                 db,
                 sql: """
                     SELECT id, json FROM message WHERE id IN (
                         SELECT message_id FROM part WHERE instr(CAST(json AS TEXT), ?) > 0
                         UNION SELECT id FROM message WHERE instr(CAST(json AS TEXT), ?) > 0)
+                    \(bound)
                     ORDER BY created DESC, id DESC LIMIT ?
                     """,
-                arguments: [text, text, limit])
+                arguments: arguments)
             return try Self.assemble(rows.reversed(), db: db)
         }
     }

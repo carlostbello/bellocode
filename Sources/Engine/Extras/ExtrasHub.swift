@@ -176,7 +176,7 @@ public final class ExtrasHub {
     }
 
     /// Finished push commands whose output names an MR are auto-linked. After a dropped batch the messages are
-    /// scanned again from the store (the newest `rescanLimit` that may name an MR) and the engine's cache, so a push
+    /// scanned again from the store (every one that may name an MR, `rescanLimit` at a time, R8) and the engine's cache, so a push
     /// output in the lost batch is still seen even when it was evicted from the cache meanwhile (A14); a part already
     /// seen, an MR already linked and one the person unlinked are skipped, so the rescan changes nothing else.
     func applyCommandOutputs(_ change: ChangeSet) async {
@@ -194,7 +194,7 @@ public final class ExtrasHub {
         }
     }
 
-    /// Stored messages a rescan after a dropped batch reads at most (the newest ones that may name an MR).
+    /// Stored messages a rescan after a dropped batch reads per page (newest first, until none are left).
     static let rescanLimit = 512
 
     func stop() {
