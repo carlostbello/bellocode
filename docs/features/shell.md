@@ -30,7 +30,10 @@ panel's tab and the drawer height restore per window and per thread (`ShellState
   before the source label so the state never truncates) and Settings.
 - **Banners above the composer** (status unknown, queued and unconfirmed follow-ups): DS outline / primary / ghost
   buttons, `label` text, a `raised` r16 card for "Status unknown"; the composer's context strip is `meta text3`
-  crumbs.
+  crumbs. A queued row shows "Requesting steer…" from Steer Now until the server acknowledges (only then "Steering");
+  Thread ▸ Steer Oldest Queued Message Now (⇧⌘↩), Remove Latest Queued Message and Attach Files… reach the same actions.
+- **Keyboard regions.** F6 / ⇧F6 cycle sidebar, transcript, pending requests, composer, terminal drawer and the open
+  right panel (its tab's preferred view, else its first focusable view); a region that refuses focus is skipped.
 - **Settings** is a sidebar of panes beside grouped rows on `raised` cards (`Settings/SettingsKit.swift`): DS
   switches, radio rows, segmented and select controls, outline buttons; sentence-case group labels.
 

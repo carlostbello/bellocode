@@ -20,7 +20,7 @@ Status: done 2026-11-16 against opencode 2.3.0, MockOpenCode and throwaway git r
   - `Model/`: `LineDiff` is linear-space Myers that first discards lines unique to one side (GNU diff's step), with a cost budget; past the budget the region is shown as replaced. `IntraLine` gives word ranges (bounded: ≤2,000 UTF-16 units, ≤600 tokens, ≤60 % changed). `DiffRowBuilder` builds one row model for unified and split (aligned pairs, expandable gaps, stable `DiffRowID`s). `DiffSyntax` reuses TranscriptKit's public `HighlightService`, one side at a time, capped at 1.5 MB.
   - `View/`: `DiffContentView` is a CoreText row view drawing only dirty rows, with a bounded CTLine cache, a horizontal offset shared by both sides, wrap by columns, selection within one side, find highlights and accessibility rows. `DiffViewController` builds rows off the main actor, keeps the first visible row anchored, and owns the find bar, hunk/file navigation and the comment popover.
   - `Changes/`: `ChangesModel` (scope, loading, revert, stage, commit, push), `ChangesPanelController`, `FileTree`, `EditorLauncher`.
-  - `Workspace/`: `WorkspaceDraft` and the workspace and branch pickers (SwiftUI popovers with search, arrow keys, Return and Escape).
+  - `Workspace/`: `WorkspaceDraft` and the workspace and branch pickers (SwiftUI popovers with search, arrow keys, Return and Escape). `prepare` (first send) waits for the project's saved workspace defaults to load, and a choice made in the picker before they arrive is kept and saved over the saved mode, base and origin.
 - **App**:
   - `Content/ChangesSurface.swift`: one panel per window; a model per thread (16 kept); reloads when a turn ends.
   - `Shell/MainWindowController+Changes.swift`: the commands.

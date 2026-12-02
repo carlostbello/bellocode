@@ -51,7 +51,9 @@ loaded but the composer's queued observation had not yet run (AV2-02). When the 
 shown as is: nothing was edited, so there is nothing to join. If the host reports a failure (observed once the composer is attached to it), or the
 draft has not loaded after `draftLoadTimeout` (5 s), the error line says it could not be loaded and offers Retry (a
 refused attachment's dismissible error can briefly take its place)
-(`retryDraftLoad()`, which `ThreadModel` answers by reading the thread again); still nothing is written.
+(`retryDraftLoad()`, which `ThreadModel` answers by reading the thread again); still nothing is written. An error the
+composer finds itself (a refused attachment, a prompt over the length limit) stays through control refreshes until
+the person edits, attaches or dismisses it (NEON-11). The message field's VoiceOver help names the chosen send key.
 `ThreadModelComposerHost.saveDraft` also refuses a write before the load. There is no pre-load hand-over or join any
 more: R5's, which could lose a file chosen while loading when the stored text was identical (R5-02) or keep a pasted
 image only in the released thread model (R5-01), is removed. Insertions from other panes report the refusal: a review

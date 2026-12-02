@@ -23,7 +23,10 @@ Views read DesignSystem directly; `AgentUIStyle` defaults are the tokens. Reques
 (`raised` + 4.5 % tone tint, r16, `composerOutline`, composer shadow), header with the shield / bubble / key glyph, title,
 one-line reason, "from <child>", age (`text4`) and a ghost 1-of-n navigator; command well `codeFill` mono 12; context line
 with ghost Details and Deny with note; outline Deny / Always allow, primary Allow once with their key hints (dropped
-before a title truncates); risk note with a triangle. `agentUIAttachedOverlap` (environment) adds room when a host
+before a title truncates); risk note with a triangle. Focus starts on Deny on permission and app approval cards. A
+card shows only its own reply's failure (kept per request ID while it is pending), never another thread error. The
+permission picker reads the catalog's primary agents on every render; agent choices take one row when they fit and one
+per line otherwise. Hidden models stay out of the model picker's Favourites and Recent unless hidden ones are shown. `agentUIAttachedOverlap` (environment) adds room when a host
 overlaps the composer onto the card. Forms: DS radios, `DSToggleStyle` checkboxes, `DSTextFieldStyle`. Composer controls
 (model, permission mode, Build/Plan) are ghost selects (`ComposerSelectStyle`); pickers open on `glassPopover` (a
 borderless key panel on `DSGlassView`, no arrow). Model picker per docs/design/mock/model-picker-dark.png.

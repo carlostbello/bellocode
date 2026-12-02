@@ -18,7 +18,7 @@ thread's agent share, the agent driving it through opencode's `experimental.brow
   views, off-screen parking window for agent work in undisplayed tabs, per-project `WKWebsiteDataStore(forIdentifier:)`,
   ephemeral private tabs, history, downloads, persistence), `UI/` (pane, tab strip, toolbar, bars, find, shelf).
 - **App** `Content/BrowserSurface.swift`: "Browser" right-panel tab following the displayed thread, Browser menu (router
-  → key window), terminal links, dev-server offers, picks → composer; Settings ▸ Browser (+ "Your Chrome").
+  → key window), terminal links, dev-server offers, picks → composer (a pick and its note stay in the browser until the composer of the thread it was picked in accepts them; leaving a thread stops its element picker); Settings ▸ Browser (+ "Your Chrome").
 - Persistence: app preferences in the projection store (`browser.set.<session>`, `browser.sets` ≤ 200,
   `browser.history` ≤ 500, `browser.controlDisabled`). No schema migration.
 

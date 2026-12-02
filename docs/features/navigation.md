@@ -54,7 +54,7 @@ key-cap footer. The snooze popover uses DS menu rows and buttons (the date field
 ## Palette (`Palette/`)
 One borderless key `NSPanel` per window, built with the window (no animation). ⌘K actions first; ⌘P threads,
 projects and files of the current project; ⇧⌘F message search. Prefixes `>` actions, `@` threads, `#` projects,
-`/` files. Every `ShellCommand` is listed with its shortcut, or "Unavailable" and the reason in the footer; so are the
+`/` files (each distinct query is searched once; its results refresh the list and resize the panel without asking again). Every `ShellCommand` is listed with its shortcut, or "Unavailable" and the reason in the footer; so are the
 Browser menu's commands (Show Browser and the built-in browser's items) and Browser ▸ Shared Chrome, validated and run
 exactly as the menu does (`SharedChromeMenuRouter.isEnabled`/`run`; NF20). GitLab to-dos (`+`) show the cached list at
 once; the open palette refreshes them (cancelled when it closes) and updates the rows in place, except in Messages

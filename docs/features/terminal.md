@@ -41,7 +41,11 @@ Every running terminal of the displayed thread is attached; other threads' are d
 only the gap when shown again. Truncated ring or a server behind our cursor → reset + "[earlier output…]" line.
 Keys: with focus the terminal keeps every non-⌘ key (F6 included); only ⌃` (drawer) is reserved
 (`ShellCommand.isKeptWhileTerminalFocused`). Commands: New ⌘T, Split ⌘D, Close ⇧⌘W, Next/Previous ⌘} / ⌘{,
-Clear ⌘K, Send Selection to Composer ⇧⌘L, Rename/Restart/Move (menu, tab context menu). Paste asks only for
+Clear ⌘K, Send Selection to Composer ⇧⌘L, Rename/Restart/Move (menu, tab context menu). Typed ⌘T and ⌘D act only while
+a terminal has focus or the drawer is shown; elsewhere the key stays with the focused view (the menu and palette still
+work). Split is the drawer's: it is disabled, with a reason, while a right-panel terminal has focus. Edit ▸ Find (⌘F,
+⌘G, ⇧⌘G, ⌘E) travels the responder chain, so a focused terminal (or its find bar) answers it with the terminal's find
+bar, never the transcript's. Paste asks only for
 multi-line text at a shell prompt (OSC 133) with bracketed paste off. OSC 52 writes blocked by default (visible
 notice; setting), reads never. OSC 7 updates the record's directory. Links: Cmd-click → host delegate (default
 browser after SwiftTerm's checks; built-in browser later). Send to composer = a named `.text` attachment chip.
