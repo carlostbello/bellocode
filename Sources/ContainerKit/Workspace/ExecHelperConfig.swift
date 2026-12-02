@@ -108,6 +108,10 @@ public struct ExecHelperConfig: Codable, Sendable, Equatable {
     public var mcpServers: [ImageMCPSpec]?
     /// Where the helper keeps the last part of each image server's error output (`<id>.log`, bounded).
     public var mcpLogDirectory: String?
+    /// Worktree roots of one project that lie inside another project's folder (1.0.3 R3). The app refuses to attribute a
+    /// location whose deepest root is one of these (both projects claim it), so the helper refuses it too: the two never
+    /// pick different projects for one folder.
+    public var conflictedRoots: [String]?
 
     public init(socket: String, workspaces: [Workspace], runtimeBlocked: Blocked? = nil, epoch: String? = nil, generation: Int? = nil,
                 mcpServers: [ImageMCPSpec]? = nil, mcpLogDirectory: String? = nil) {
@@ -121,7 +125,7 @@ public struct ExecHelperConfig: Codable, Sendable, Equatable {
         self.mcpLogDirectory = mcpLogDirectory
     }
 
-    enum CodingKeys: String, CodingKey { case version, socket, workspaces, runtimeBlocked, epoch, generation, mcpServers, mcpLogDirectory, trustedRoots }
+    enum CodingKeys: String, CodingKey { case version, socket, workspaces, runtimeBlocked, epoch, generation, mcpServers, mcpLogDirectory, trustedRoots, conflictedRoots }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -134,6 +138,7 @@ public struct ExecHelperConfig: Codable, Sendable, Equatable {
         trustedRoots = try c.decodeIfPresent([String].self, forKey: .trustedRoots)
         mcpServers = try c.decodeIfPresent([ImageMCPSpec].self, forKey: .mcpServers)
         mcpLogDirectory = try c.decodeIfPresent(String.self, forKey: .mcpLogDirectory)
+        conflictedRoots = try c.decodeIfPresent([String].self, forKey: .conflictedRoots)
     }
 
     /// What the app requires of the installed configuration (S4 in docs/reviews/deep-review-1.md): written *before*
@@ -219,8 +224,10 @@ public struct ExecHelperConfig: Codable, Sendable, Equatable {
     }
 
     /// The workspace whose root containing `path` is the longest; two different workspaces at that length are
-    /// ambiguous. `resolvingRoots`: compare with each root's resolved form (the root itself is returned).
+    /// ambiguous, and so is a longest root that is conflicted (another project's folder contains it, R3).
+    /// `resolvingRoots`: compare with each root's resolved form (the root itself is returned).
     private func match(_ path: String, resolvingRoots: Bool) -> Match {
+        let conflicted = Set((conflictedRoots ?? []).map { ($0 as NSString).standardizingPath })
         var best: [(workspace: Workspace, root: String)] = []
         var length = -1
         for workspace in workspaces {
@@ -235,6 +242,7 @@ public struct ExecHelperConfig: Codable, Sendable, Equatable {
                 }
             }
         }
+        if best.contains(where: { conflicted.contains(($0.root as NSString).standardizingPath) }) { return .ambiguous }
         switch best.count {
         case 0: return .none
         case 1: return .one(best[0].workspace, root: best[0].root)

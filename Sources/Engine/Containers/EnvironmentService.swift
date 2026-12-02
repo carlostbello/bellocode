@@ -1374,7 +1374,25 @@ public final class EnvironmentService {
         var config = ExecHelperConfig(socket: socket, workspaces: workspaces, runtimeBlocked: runtimeBlocked, mcpServers: imageServerSpecs(),
                                       mcpLogDirectory: configuration?.mcpLogDirectory?.path)
         config.trustedRoots = codeRootsValidation.roots.isEmpty ? nil : codeRootsValidation.roots
+        let conflicted = conflictedRoots()
+        config.conflictedRoots = conflicted.isEmpty ? nil : conflicted
         return config
+    }
+
+    /// Worktree roots of a project that lie inside another project's folder (R3: a custom worktree parent in another
+    /// project). `LocationOwnership` refuses a location whose deepest root is one of these; the helper is told so it
+    /// refuses the same locations instead of choosing by path length.
+    func conflictedRoots() -> [String] {
+        let directories = models.keys.map { ($0 as NSString).standardizingPath }
+        var conflicted: Set<String> = []
+        for model in models.values {
+            let own = (model.directory as NSString).standardizingPath
+            for root in workspaceRoots(model, create: false).dropFirst() {
+                let deepest = directories.filter { root == $0 || root.hasPrefix($0 + "/") }.max { $0.count < $1.count }
+                if let deepest, deepest != own { conflicted.insert(root) }
+            }
+        }
+        return conflicted.sorted()
     }
 
     /// Writes the helper configuration soon (coalesced, serialised). Off the main actor, atomically.
