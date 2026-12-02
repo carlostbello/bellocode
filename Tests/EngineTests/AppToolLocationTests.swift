@@ -67,6 +67,30 @@ struct AppToolHostingTests {
         #expect(await waitUntilAsync(timeout: .seconds(20)) { await hosted(projects[8]) }, "the ninth project has the app tools")
         #expect(Set(engine.orchestration.hostedDirectories).isSuperset(of: Set(projects + [worktree])))
     }
+
+    /// 1.0.3 W13 (Astra R13): a host that stopped (its location is no longer served) is released. Its state observer
+    /// used to capture the host strongly and stay installed, so every replaced host leaked with its provider.
+    @Test func aStoppedHostIsReleased() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "bellocode-host-leak-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scratch = root.appending(path: "scratch", directoryHint: .isDirectory).path
+        try FileManager.default.createDirectory(atPath: scratch, withIntermediateDirectories: true)
+        let harness = try await MockHarness.start(.empty(directory: root.path))
+        let engine = try makeEngine(harness)
+        await engine.start()
+        defer { Task { await engine.stop(); await harness.stop() } }
+        try await waitUntil("live") { engine.root.connection == .live }
+        await engine.orchestration.hostAppTools(directories: [scratch])
+        weak var host = engine.orchestration.hostForTesting(scratch)
+        #expect(host != nil)
+        #expect(await waitUntilAsync(timeout: .seconds(20)) {
+            await harness.server.clientMCPConnections().contains { $0.name == OrchestrationService.appServerName && $0.directory == scratch }
+        }, "the host connected")
+
+        await engine.orchestration.hostAppTools(directories: [])
+        #expect(engine.orchestration.hostForTesting(scratch) == nil)
+        #expect(await waitUntilAsync(timeout: .seconds(10)) { host == nil }, "the stopped host is still retained")
+    }
 }
 
 /// W6: a thread's first step in a location the app has not hosted yet (a new worktree) could start before opencode had

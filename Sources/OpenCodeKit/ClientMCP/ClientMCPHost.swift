@@ -71,6 +71,8 @@ public actor ClientMCPHost {
 
     public func stop() async {
         setState(.stopped)
+        // Told once; the observer is released with it, so nothing it captured outlives the stopped host (R13).
+        onState = nil
         loop?.cancel()
         loop = nil
         for task in calls.values { task.cancel() }

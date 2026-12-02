@@ -373,10 +373,13 @@ public final class OrchestrationService {
                 name: Self.appServerName, directory: directory, dialer: WebSocketClientMCPDialer(connection: client.connection),
                 provider: AppToolProvider(service: self))
             hosts[directory] = host
-            await host.observeState { [weak self] state in
+            // The host keeps this observer: it holds the host weakly, so a stopped host is released (R13).
+            await host.observeState { [weak self, weak host] state in
                 // Only a dropped socket (it then waits to redial) or a stop; never the start's own idle/connecting.
                 switch state {
-                case .waiting, .stopped: Task { @MainActor [weak self] in self?.hostDisconnected(directory, host: host) }
+                case .waiting, .stopped:
+                    guard let host else { return }
+                    Task { @MainActor [weak self] in self?.hostDisconnected(directory, host: host) }
                 case .idle, .connecting, .connected: break
                 }
             }
@@ -385,6 +388,9 @@ public final class OrchestrationService {
     }
 
     public var hostedDirectories: [String] { Array(hosts.keys).sorted() }
+
+    /// The host serving `directory` (tests: its lifetime after it stops).
+    func hostForTesting(_ directory: String) -> ClientMCPHost? { hosts[directory] }
 
     /// opencode asked for the app tools at `directory`. That is not yet the moment a step there has them: opencode
     /// registers them after our answer (about 0.1 s later on 2.3.2, FV04). The location counts as having the tools once
