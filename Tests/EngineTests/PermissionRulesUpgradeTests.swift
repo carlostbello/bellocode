@@ -145,6 +145,77 @@ struct PermissionRulesUpgradeConfirmationTests {
         await harness.stop()
     }
 
+    /// B4 (Astra): the rebuild listed the thread with outdated rules, then every read of it fails, so the upgrade cannot
+    /// even start. The thread stays gated: a send is refused, an app wake (a merge request update) is posted without
+    /// starting a run, the person's Resume is refused, and the state is shown. The next rebuild upgrades it and
+    /// releases it.
+    @Test func anOutdatedThreadWhoseUpgradeReadFailsStaysGatedForSendsAndWakes() async throws {
+        let harness = try await MockHarness.start()
+        let created = try await oldAskThread(harness)
+        let id = SessionID(created.id)
+        let old = PermissionModeRules.rules(for: .ask)
+        let expected = PermissionModeRules.rules(for: .ask, agentRules: [])
+        // Every read of the thread fails; the session list (the rebuild) still works.
+        await harness.server.injectHTTPFault(.status(503, method: "GET", pathPrefix: "/api/session/\(created.id)", count: nil))
+        let engine = try makeEngine(harness)
+        await engine.start()
+        try await waitUntil("live") { engine.root.connection == .live }
+        #expect(await waitUntilAsync(timeout: .seconds(15)) { await engine.core.isPolicyUnconfirmed(id) }, "the failed read keeps it gated")
+        try await waitUntil("shown") { engine.root.unconfirmedPolicies.contains(id) }
+        // A send is refused.
+        await #expect(throws: (any Error).self, "blocked: the outdated rules are not established") { _ = try await engine.send("hello", to: id) }
+        // An app wake that can start work is posted without starting a run.
+        let hold = try await engine.extras.wake(id, text: "[merge request] pipeline failed", url: "https://gitlab.example/mr/1")
+        #expect(hold == .rulesUnconfirmed)
+        let posted = await harness.server.syntheticDeliveries.last
+        #expect(posted.map { $0.text.contains("pipeline failed") && $0.held } == true, "posted, not started")
+        let metadata = await harness.server.syntheticMetadata(containing: "pipeline failed")
+        #expect(metadata?[EngineCore.heldWakeMetadataKey]?.stringValue == WakeHold.rulesUnconfirmed.reason)
+        // The person's own Resume (no hold check) is refused like a send.
+        await #expect(throws: (any Error).self) {
+            try await engine.core.postSynthetic(id, text: "[BelloCode resume] continue", resume: true, honoursHold: false)
+        }
+        #expect(await !harness.server.syntheticTexts.contains { $0.contains("continue") })
+        // The next rebuild reads, upgrades and confirms the rules: sending and wakes work again.
+        await harness.server.clearHTTPFaults()
+        #expect(try await harness.client.session(created.id).permissions == old, "nothing was written: the old rules were in force")
+        await harness.server.dropEventStreams()
+        #expect(await waitUntilAsync(timeout: .seconds(15)) { await !engine.core.isPolicyUnconfirmed(id) })
+        #expect(try await harness.client.session(created.id).permissions == expected)
+        try await waitUntil("no longer shown") { !engine.root.unconfirmedPolicies.contains(id) }
+        let sent = try await engine.send("hello", to: id)
+        #expect(sent != MessageID(""))
+        await engine.stop()
+        await harness.stop()
+    }
+
+    /// B4: a wake into a thread whose rules upgrade is still running waits for it, so it never starts work under the
+    /// outdated rules; once the upgrade is confirmed the wake starts the run.
+    @Test func aWakeDuringARulesUpgradeWaitsForIt() async throws {
+        let harness = try await MockHarness.start()
+        let created = try await oldAskThread(harness)
+        let id = SessionID(created.id)
+        let expected = PermissionModeRules.rules(for: .ask, agentRules: [])
+        await harness.server.injectHTTPFault(HTTPFault(method: "PATCH", pathPrefix: "/api/session/\(created.id)", action: .holdRequest(gate: "patch")))
+        let engine = try makeEngine(harness)
+        await engine.start()
+        try await waitUntil("live") { engine.root.connection == .live }
+        #expect(await waitUntilAsync(timeout: .seconds(15)) { await engine.core.policyChainCount > 0 }, "the upgrade is running")
+        let wake = Task { try await engine.extras.wake(id, text: "[merge request] approved", url: "https://gitlab.example/mr/2") }
+        // The wake is not posted while the upgrade holds the thread's policy chain (an absence: checked for a short while,
+        // with the upgrade's write held at the server the whole time).
+        #expect(await waitUntilAsync(timeout: .milliseconds(500)) { await harness.server.syntheticTexts.contains { $0.contains("approved") } } == false)
+        #expect(await engine.core.policyChainCount > 0, "the upgrade still holds the chain")
+        await harness.server.releaseResponses(gate: "patch")
+        let hold = try await wake.value
+        #expect(hold == nil, "started once the rules were confirmed")
+        #expect(try await harness.client.session(created.id).permissions == expected)
+        let delivered = await harness.server.syntheticDeliveries.last
+        #expect(delivered.map { $0.text.contains("approved") && !$0.held } == true)
+        await engine.stop()
+        await harness.stop()
+    }
+
     @Test func anUpgradeTheServerShowsWasNotAppliedBlocksSendingWithAClearReason() async throws {
         let harness = try await MockHarness.start()
         let created = try await oldAskThread(harness)

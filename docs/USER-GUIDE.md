@@ -163,6 +163,11 @@ New threads start in **Full Access**. Change it per draft or thread. A thread wi
 Changes to New Worktree, or a scheduled run left at "Project default") is allowed everything by opencode, so BelloCode
 treats it like Full Access.
 
+When BelloCode cannot confirm a thread's permission rules (for example a thread from an earlier version whose rules it
+could not read and update), the composer says "Permission rules not confirmed", sending is refused, and a
+merge-request update or other app notice is added to it marked "Held, not started" instead of starting work. Choose the
+permission mode again (or wait for BelloCode to reconnect and read the rules) to release it.
+
 **Agents and broader threads.** An agent cannot quietly drive a thread whose permissions are broader than its own: a
 message to it, a stop, a queue steer, a scheduled message into it, or Run Now of such a scheduled task asks you first or
 is refused. A thread with no mode counts as Full Access here. Reading, listing, messaging or stopping another

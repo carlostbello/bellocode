@@ -10,6 +10,9 @@ public enum WakeHold: Sendable, Equatable {
     case interrupted(InterruptRecord)
     /// Its last run was stopped (the person's Stop, or a cascade) and nothing has run since.
     case stopped
+    /// Its permission rules are not confirmed (an outdated thread whose upgrade could not be established, B4): nothing
+    /// may start work there until a read shows current rules or the person chooses the mode again.
+    case rulesUnconfirmed
 
     /// The hold `session` is under, if any.
     public static func of(_ session: Session) -> WakeHold? {
@@ -23,6 +26,7 @@ public enum WakeHold: Sendable, Equatable {
         switch self {
         case .interrupted(let record): "it was stopped by \(record.byTitle.map { "“\($0)”" } ?? record.by)"
         case .stopped: "it was stopped"
+        case .rulesUnconfirmed: "its permission rules are not confirmed; choose the permission mode again"
         }
     }
 }

@@ -116,12 +116,17 @@ actor EngineCore {
     /// Per-session chain of permission-policy transitions (agent, mode): one at a time, and sends wait for it (S2/Q1
     /// in docs/reviews/deep-review-1.md).
     private var policyChains: [SessionID: Task<Void, Never>] = [:]
-    /// Sessions whose effective rules the server did not confirm: nothing is sent until a mode change succeeds.
-    private var policyUncertain: Set<SessionID> = []
+    /// Sessions whose effective rules the server did not confirm: nothing is sent and no app wake starts a run until a
+    /// mode change succeeds or a read shows current rules. Published to `EngineRoot.unconfirmedPolicies` (shown).
+    private var policyUncertain: Set<SessionID> = [] {
+        didSet { if policyUncertain != oldValue { policyStateSignal?.yield(policyUncertain) } }
+    }
+    private var policyStateSignal: AsyncStream<Set<SessionID>>.Continuation?
     /// Threads whose rules upgrade was written but could not be read back (FV06): not blocked (their rules are their
     /// mode's, old or new), checked again at the next rebuild. Bounded by the sessions the engine knows.
     private(set) var rulesUpgradeUnconfirmed: Set<SessionID> = []
-    /// Threads whose rules upgrade write failed and could not be read back (R12): their old rules may still be in force,
+    /// Threads known to have outdated rules whose upgrade did not establish current ones: the write failed and could not
+    /// be read back (R12), or the upgrade's own read of the thread failed (B4). Their old rules may still be in force,
     /// so they are blocked (`policyUncertain`) until a read shows current rules (the next rebuild) or the person chooses
     /// the mode again. Bounded by the sessions the engine knows.
     private var rulesUpgradeRefused: Set<SessionID> = []
@@ -2157,15 +2162,33 @@ actor EngineCore {
         await gate.previous?.value
         guard !Task.isCancelled else { return }
         let id = gate.sessionID
-        let upgraded: [PermissionRule]
-        do {
-            let dto = try await call { try await $0.session(id.rawValue) }
-            guard let rules = dto.permissions, let next = PermissionModeRules.upgraded(rules) else {
-                rulesUpgradeUnconfirmed.remove(id)
+        // The rebuild's list showed outdated rules. Read them now (retried, bounded): the person may have chosen a mode
+        // meanwhile. A thread that cannot be read stays blocked (B4): its old rules may be in force, so sends and app
+        // wakes wait until a read shows current rules (the next rebuild) or the person chooses the mode again.
+        var current: SessionInfo?
+        for attempt in 0..<max(1, rulesConfirmAttempts) {
+            guard !Task.isCancelled else { return }
+            if attempt > 0 { try? await Task.sleep(for: rulesConfirmPause * attempt) }
+            do {
+                current = try await call { try await $0.session(id.rawValue) }
+                break
+            } catch EngineError.notFound {
                 return
+            } catch {
+                continue
             }
-            upgraded = next
-        } catch {
+        }
+        guard let dto = current else {
+            guard !Task.isCancelled else { return }
+            rulesUpgradeUnconfirmed.insert(id)
+            rulesUpgradeRefused.insert(id)
+            policyUncertain.insert(id)
+            EngineSignposts.log.error("permission rules upgrade could not read the thread: sending is blocked until the rules are read")
+            return
+        }
+        guard let rules = dto.permissions, let upgraded = PermissionModeRules.upgraded(rules) else {
+            rulesUpgradeUnconfirmed.remove(id)
+            if rulesUpgradeRefused.remove(id) != nil { policyUncertain.remove(id) }
             return
         }
         var writeError: (any Error)?
@@ -2208,13 +2231,30 @@ actor EngineCore {
     /// Whether this thread's rules upgrade awaits confirmation (sending is not blocked; FV06).
     func isRulesUpgradeUnconfirmed(_ id: SessionID) -> Bool { rulesUpgradeUnconfirmed.contains(id) }
 
+    /// Whether this thread's rules are unconfirmed, so nothing may start work there (sends refused, wakes held).
+    func isPolicyUnconfirmed(_ id: SessionID) -> Bool { policyUncertain.contains(id) }
+
+    /// The threads whose rules are unconfirmed, each time the set changes (the newest only; one listener, the engine).
+    func policyStates() -> AsyncStream<Set<SessionID>> {
+        policyStateSignal?.finish()
+        let (stream, continuation) = AsyncStream<Set<SessionID>>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        policyStateSignal = continuation
+        continuation.yield(policyUncertain)
+        return stream
+    }
+
+    /// Waits until no policy transition (a mode or agent change, a rules upgrade) is running for the thread.
+    private func awaitPolicyTransitions(_ sessionID: SessionID) async {
+        while let chain = policyChains[sessionID] { await chain.value; if policyChains[sessionID] == chain { break } }
+    }
+
     /// Policy-transition gates open now (tests).
     var policyChainCount: Int { policyChains.count }
 
     /// Waits for a running policy transition, then refuses if the thread's rules are not confirmed (S2): no prompt is
     /// sent under rules the person did not choose.
-    private func awaitConfirmedPolicy(_ sessionID: SessionID) async throws {
-        while let chain = policyChains[sessionID] { await chain.value; if policyChains[sessionID] == chain { break } }
+    func awaitConfirmedPolicy(_ sessionID: SessionID) async throws {
+        await awaitPolicyTransitions(sessionID)
         if policyUncertain.contains(sessionID) {
             throw EngineError.failed(
                 "The server did not confirm this thread's permission rules, so the message was not sent. Choose the permission mode again, then send.")
@@ -2625,11 +2665,24 @@ extension EngineCore {
     /// The one gate for the app's own wakes (F04): a thread under a `WakeHold` (another thread's interrupt, or a stopped
     /// last run) gets the message without a run, so no wake releases the queue opencode parked after the stop. Only the
     /// person's own Resume passes `honoursHold: false`. Returns the hold that kept the thread stopped, if any.
+    ///
+    /// A wake that would start a run first waits for the thread's policy transitions (a rules upgrade, B4). A thread
+    /// whose rules are not confirmed gets the message without a run (`WakeHold.rulesUnconfirmed`); the person's own
+    /// Resume is refused there, as a send is.
     @discardableResult
     func postSynthetic(
         _ sessionID: SessionID, text: String, metadata: JSONValue? = nil, resume: Bool = true, honoursHold: Bool = true
     ) async throws -> WakeHold? {
-        let hold = resume && honoursHold ? await wakeHold(sessionID) : nil
+        var hold: WakeHold?
+        if resume {
+            if honoursHold {
+                await awaitPolicyTransitions(sessionID)
+                if policyUncertain.contains(sessionID) { hold = .rulesUnconfirmed }
+            } else {
+                try await awaitConfirmedPolicy(sessionID)
+            }
+        }
+        if hold == nil, resume && honoursHold { hold = await wakeHold(sessionID) }
         // A held wake says so in the transcript (its note shows the description), never as if it had woken the thread.
         let description = hold.map { hold in
             "Held, not started (\(hold.reason)): " + String((text.split(separator: "\n").first.map(String.init) ?? text).prefix(140))

@@ -135,9 +135,15 @@ final class ComposerSurfaceController: NSViewController, ComposerSurface {
         if composer.configuration.sendKey != sendKey { composer.configuration.sendKey = sendKey }
         let style = AppStyle.composer(hero: context.isDraft)
         if composer.style.font != style.font { composer.style = style }
-        // A first prompt in a new folder (a worktree) waits until BelloCode's tools are there (bounded; W6).
-        contextLine.hint = context.thread?.isWaitingForAppTools == true
-            ? "Connecting BelloCode tools…" : Self.sendHint(sendKey: sendKey, running: context.thread?.isRunning ?? false)
+        // A first prompt in a new folder (a worktree) waits until BelloCode's tools are there (bounded; W6). A thread whose
+        // permission rules are not confirmed refuses sends until the mode is chosen again (B4): said here, not only on Send.
+        contextLine.hint = if context.thread?.isPolicyUnconfirmed == true {
+            "Permission rules not confirmed · choose the mode again to send"
+        } else if context.thread?.isWaitingForAppTools == true {
+            "Connecting BelloCode tools…"
+        } else {
+            Self.sendHint(sendKey: sendKey, running: context.thread?.isRunning ?? false)
+        }
     }
 
     /// The strip's trailing hint: what Return does now (UX rule 5: queue and steer are distinct and labelled).
