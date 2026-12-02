@@ -273,8 +273,8 @@ Details: [features/secrets.md](features/secrets.md).
   clean worktrees when a thread is settled or archived, and pull the default branch automatically. A worktree with
   submodules initialized in it is never removed by BelloCode: Git keeps those submodules' repositories inside the
   worktree's own Git folder, so removing it would delete any submodule commits not pushed elsewhere, and Undo could not
-  bring them back. Remove Worktree… says so and names the submodule; save or push its commits, then remove the
-  worktree with Git.
+  bring them back. This holds even when the worktree's folder is missing or was moved. Remove Worktree… says so and
+  names the submodule; save or push its commits, then remove the worktree with Git.
 - **Rewind:** Git ▸ Edit Last Prompt from Here… takes the thread back to before your last prompt so you can edit and
   resend it; reverting the files too is offered only when no other thread works in the same checkout, and has Undo.
 

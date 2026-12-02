@@ -208,6 +208,61 @@ struct WorktreeFidelityTests {
         #expect(FileManager.default.contents(atPath: submodule + "/lib.txt") == Data("v2\n".utf8))
     }
 
+    /// B1 neighbour (Astra's re-check): the checkout uses Git's relative links and was moved aside, leaving its
+    /// registration and the private submodule repository in its admin folder. Remove is refused with or without
+    /// `force` (decided from the admin folder, not the checkout), automatic cleanup keeps it, and the `worktree prune`
+    /// that Undo of another worktree's removal runs does not delete that admin folder. Moved back, the local
+    /// submodule commit is still readable.
+    @Test func removeRefusesAMissingRelativeLinkedCheckoutWhoseSubmoduleRepositoryLivesInItsAdminFolder() async throws {
+        let library = try await TempRepo.make("lib", files: ["lib.txt": "v0\n"])
+        defer { library.remove() }
+        let repo = try await TempRepo.make(files: ["a.txt": "base\n"])
+        defer { repo.remove() }
+        try Self.submodule(["add", "-q", library.path, "sub"], in: repo.path)
+        try await repo.git("commit", "-q", "-m", "add submodule")
+        let service = WorktreeService.holding(in: repo)
+        let parent = repo.base.appending(path: "wt").path
+        let created = try await service.create(
+            WorktreeCreation(projectDirectory: repo.path, branch: "sm", base: "main", parentDirectory: parent, copyOnWrite: false))
+        let directory = created.directory
+        try Self.submodule(["update", "--init", "-q"], in: directory)
+        let submodule = directory + "/sub"
+        try await repo.git("checkout", "-q", "-b", "local", in: submodule)
+        try Data("v1\n".utf8).write(to: URL(filePath: submodule + "/lib.txt"))
+        try await repo.git("commit", "-q", "-am", "v1", in: submodule)
+        let commit = try await repo.git("rev-parse", "HEAD", in: submodule).trimmingCharacters(in: .whitespacesAndNewlines)
+        let admin = try await repo.git("rev-parse", "--absolute-git-dir", in: directory).trimmingCharacters(in: .whitespacesAndNewlines)
+        try await repo.git("worktree", "repair", "--relative-paths", directory)
+        let gitdir = try String(contentsOfFile: admin + "/gitdir", encoding: .utf8)
+        #expect(!gitdir.hasPrefix("/"), "the admin folder links back with a relative path")
+        let aside = repo.base.appending(path: "aside").path
+        try FileManager.default.moveItem(atPath: directory, toPath: aside)
+
+        // As the app spells it and as Git lists it (`/private/var/…`).
+        for spelling in [directory, WorktreeService.canonical(directory)] {
+            for force in [false, true] {
+                await #expect(throws: WorktreeError.submoduleRepositories(["sub"])) {
+                    _ = try await service.remove(directory: spelling, projectDirectory: repo.path, deleteBranch: false, force: force)
+                }
+            }
+        }
+        let verdict = await service.cleanupVerdict(
+            directory: directory, projectDirectory: repo.path, parent: parent, base: "main", sharedByOtherThreads: false)
+        #expect(verdict != .remove)
+        // Undo of another worktree's removal runs `git worktree prune`, which would delete the stale admin folder.
+        let other = try await service.create(
+            WorktreeCreation(projectDirectory: repo.path, branch: "other", base: "main", parentDirectory: parent, copyOnWrite: false))
+        let removed = try await service.remove(directory: other.directory, projectDirectory: repo.path, deleteBranch: false, force: false)
+        try await service.restore(removed)
+        #expect(FileManager.default.fileExists(atPath: admin + "/modules/sub/HEAD"), "the submodule's repository is still there")
+
+        try FileManager.default.moveItem(atPath: aside, toPath: directory)
+        #expect(try await repo.runner.run(["cat-file", "-e", commit], in: submodule, allowFailure: true).status == 0, "the local commit survives")
+        await #expect(throws: WorktreeError.submoduleRepositories(["sub"])) {
+            _ = try await service.remove(directory: directory, projectDirectory: repo.path, deleteBranch: false, force: true)
+        }
+    }
+
     /// B1: a worktree whose submodule was never initialized there has no submodule repository to lose; it is removed.
     @Test func removeAllowsAWorktreeWithAnUninitializedSubmodule() async throws {
         let library = try await TempRepo.make("lib", files: ["lib.txt": "v0\n"])

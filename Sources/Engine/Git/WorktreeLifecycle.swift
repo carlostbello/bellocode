@@ -24,7 +24,7 @@ extension WorktreeService {
     /// not a BelloCode worktree (under the project's worktree folder, or directly in a folder earlier versions used,
     /// `earlierParents`, and the project's own), has uncommitted, untracked or ignored files, has commits that are
     /// neither pushed nor merged into `base`, is checked out with a detached HEAD whose commit is not on any branch, or
-    /// another thread uses it.
+    /// another thread uses it, or its admin folder cannot be found or holds submodule repositories (B1).
     public func cleanupVerdict(
         directory: String, projectDirectory: String, parent: String, earlierParents: [String] = [], base: String, sharedByOtherThreads: Bool
     ) async -> WorktreeCleanupVerdict {
@@ -36,6 +36,13 @@ extension WorktreeService {
             && WorkspacePreferences.isOwnWorktree(real, projectDirectory: projectDirectory)
         guard real.hasPrefix(realParent + "/") || earlier else { return .keep("not a BelloCode worktree") }
         if sharedByOtherThreads { return .keep("another thread uses it") }
+        // B1: decided from the admin folder, which removal deletes, whatever the state of the checkout.
+        guard let admins = try? await adminDirectories(of: directory, projectDirectory: projectDirectory), !admins.isEmpty else {
+            return .keep("its Git folder could not be found")
+        }
+        if admins.contains(where: { !submoduleRepositories(inAdmin: $0).isEmpty }) {
+            return .keep("its submodules keep their repositories in its Git folder")
+        }
         guard let contents = try? await contents(of: directory) else { return .keep("its state could not be read") }
         if !contents.isEmpty { return .keep("it has local files (\(contents.summary))") }
         let repository = GitRepository(directory: directory, runner: runner)
