@@ -553,6 +553,14 @@ enum EventReducer {
             state.updateSession(id, into: &reduction) { $0.metadata = metadata }
         case .permissionsChanged(let id, let rules):
             state.updateSession(id, into: &reduction) { $0.permissionMode = PermissionModeRules.mode(from: rules) }
+        case .moved(let id, let directory, let projectID, let subpath):
+            // FV01: a thread moved after creation (delegate_task's worktree children) runs in its new folder from here; the
+            // changed session asks the orchestration service for a hosting pass there (`noticeLocations`).
+            touchSession(id.rawValue, at: at, state: &state, into: &reduction) { session in
+                session.directory = directory
+                session.projectID = projectID
+                session.subpath = subpath
+            }
         case .contentUpdated(let sessionID, let messageID, let content):
             state.updateMessage(messageID, persist: true, into: &reduction, create: { assistantShell(messageID, sessionID, at) }) {
                 message in
@@ -578,6 +586,8 @@ enum ExtraEvent: Sendable {
     case permissionsChanged(SessionID, [PermissionRule])
     case contentUpdated(SessionID, MessageID, [AssistantContent])
     case inboxDeliveryChanged(MessageID, PromptDelivery)
+    /// `session.moved`: the session's new location (directory), project and subpath.
+    case moved(SessionID, directory: String, projectID: ProjectID, subpath: String?)
 
     private struct Frame<P: Decodable>: Decodable { let data: P }
     private struct AgentSelected: Decodable { let sessionID: String; let agent: String }
@@ -587,6 +597,13 @@ enum ExtraEvent: Sendable {
     private struct Permissions: Decodable { let sessionID: String; let permissions: [PermissionRule] }
     private struct Content: Decodable { let sessionID: String; let messageID: String; let content: [AssistantContent] }
     private struct DeliveryChanged: Decodable { let inboxID: String; let delivery: String }
+    private struct Moved: Decodable {
+        struct Location: Decodable { let directory: String }
+        let sessionID: String
+        let location: Location
+        let projectID: String
+        let subpath: String?
+    }
 
     static func decode(type: String, raw: Data) -> ExtraEvent? {
         let decoder = JSONDecoder()
@@ -604,6 +621,14 @@ enum ExtraEvent: Sendable {
             return payload(Permissions.self).map { .permissionsChanged(SessionID($0.sessionID), $0.permissions) }
         case "session.message.content.updated":
             return payload(Content.self).map { .contentUpdated(SessionID($0.sessionID), MessageID($0.messageID), $0.content) }
+        case "session.moved":
+            return payload(Moved.self).flatMap { p in
+                p.location.directory.isEmpty
+                    ? nil
+                    : .moved(
+                        SessionID(p.sessionID), directory: p.location.directory, projectID: ProjectID(p.projectID),
+                        subpath: p.subpath.flatMap { $0.isEmpty ? nil : $0 })
+            }
         case "session.inbox.delivery.changed":
             return payload(DeliveryChanged.self).flatMap { p in
                 PromptDelivery(rawValue: p.delivery).map { .inboxDeliveryChanged(MessageID(p.inboxID), $0) }

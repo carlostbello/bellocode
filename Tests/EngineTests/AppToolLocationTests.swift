@@ -229,6 +229,69 @@ struct AppToolHostingRealBinaryTests {
         if let pid { #expect(kill(pid, 0) != 0, "server child \(pid) still running") }
     }
 
+    /// FV01 on the pinned binary, no prompt: a thread created in the project and then moved into a worktree (what
+    /// delegate_task does for a worktree child) gets the app's tools in the worktree from the `session.moved` event alone,
+    /// without a reconnect or a rebuild; the engine's view of the thread follows the move.
+    @Test func aThreadMovedIntoAWorktreeGetsTheAppTools() async throws {
+        let executable = try #require(EngineRepo.vendoredOpencode)
+        let main = try await TempRepo.make("project", files: ["f.txt": "a\n"])
+        defer { main.remove() }
+        let supervisor = ServerSupervisor(
+            configuration: ServerConfiguration(
+                executableURL: executable, dataRoot: main.base.appending(path: "server", directoryHint: .isDirectory),
+                expectedVersion: EngineRepo.pinnedVersion, pluginDirectory: OrchestrationRealBinaryTests.pluginDirectory))
+        var configuration = EngineConfiguration(server: .supervised(supervisor), store: .inMemory)
+        configuration.defaultDirectory = main.path
+        let engine = try Engine(configuration: configuration)
+        await engine.start()
+        await engine.addProject(directory: main.path)
+        try await waitUntil("live", timeout: .seconds(30)) { engine.root.connection == .live }
+        let client = try await engine.core.currentClient()
+        let projectID = try await client.location(directory: main.path).project.id
+        let worktree = try await client.createWorktree(WorktreeCreateRequest(projectID: projectID, name: "child")).directory
+        let session = try await client.createSession(SessionCreateRequest(directory: main.path, title: "child"))
+        let id = SessionID(session.id)
+        try await waitUntil("known", timeout: .seconds(20)) { engine.orchestration.node(id) != nil }
+        let resyncs = await engine.core.statistics.resyncs
+
+        try await Self.move(session.id, to: worktree, endpoint: client)
+        #expect(
+            await waitUntilAsync(timeout: .seconds(20)) { await engine.core.knownSession(id)?.directory == worktree },
+            "the engine's view of the thread follows the move")
+        #expect(
+            await waitUntilAsync(timeout: .seconds(60)) { engine.orchestration.hasAppTools(in: worktree) },
+            "the engine hosted the worktree and opencode has the tools there")
+        let expected = Set((AppTools.definitions + ExtrasTools.definitions + ContainerTools.definitions).map { OrchestrationService.appServerName + "_" + $0.name })
+        func appTools() async -> Set<String> {
+            guard let output = try? await client.pluginRPC(OrchestrationContract.rpcID, "info", input: .object([:]), directory: worktree),
+                  case .array(let items) = output["appTools"] ?? .null
+            else { return [] }
+            return Set(items.compactMap { $0["id"]?.stringValue })
+        }
+        let listed = await appTools()
+        #expect(listed.isSuperset(of: expected), "app tools in the worktree: \(listed.count) of \(expected.count)")
+        #expect(await engine.core.statistics.resyncs == resyncs, "no reconnect or rebuild was needed")
+        print("FV01 real: moved thread's worktree has \(listed.count) app tools")
+
+        let pid = await supervisor.childPID
+        await engine.stop()
+        if let pid { #expect(kill(pid, 0) != 0, "server child \(pid) still running") }
+    }
+
+    /// `POST /api/session/{id}/move` (session.move), as the plugin's `ctx.session.move` does.
+    static func move(_ sessionID: String, to directory: String, endpoint client: OpenCodeClient) async throws {
+        let connection = client.connection
+        var request = URLRequest(url: connection.baseURL.appending(path: "api/session/\(sessionID)/move"))
+        request.httpMethod = "POST"
+        let password = connection.credentials.clientEnvironment["OPENCODE_PASSWORD"] ?? ""
+        request.setValue(
+            "Basic " + Data("\(ServerCredentials.username):\(password)".utf8).base64EncodedString(), forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["directory": directory])
+        let (_, response) = try await URLSession.shared.data(for: request)
+        #expect((response as? HTTPURLResponse)?.statusCode == 204)
+    }
+
     /// F05 and F11 on the pinned binary, no prompt: the approval an agent needs before driving a broader thread asks in
     /// every mode below Full access, and a saved "always" for it changes nothing (the plugin's evaluate hook); the
     /// cross-project approval asks in Ask and Auto-edit (the mode rules name it).
