@@ -27,6 +27,8 @@ public final class DockerFilterProxy: Sendable {
     private let scopes = Mutex<[String: DockerScope]>([:])
     private let connections = Mutex<[Int: (FileStream, Task<Void, Never>?)]>([:])
     private let counter = Mutex(0)
+    /// The last refusal ID given, process-wide (a proxy started again after a runtime restart continues it).
+    private static let refusalSequence = Mutex<UInt64>(0)
     /// Refused requests (scope key, method, route, message), newest last, bounded: the app surfaces them.
     private let refusals = Mutex<[Refusal]>([])
     private let onAfter: @Sendable (String, AfterAction) -> Void
@@ -38,14 +40,18 @@ public final class DockerFilterProxy: Sendable {
     /// held back on disk until it was judged, so this also bounds that spool.
     public static let maxStreamedBody = 4 * 1024 * 1024 * 1024
 
-    public struct Refusal: Sendable, Equatable {
+    public struct Refusal: Sendable, Equatable, Identifiable {
+        /// Assigned once when the refusal is recorded, unique in this process (A23): rows keep their identity when
+        /// newer refusals are shown above them.
+        public var id: UInt64
         public var scope: String
         public var method: String
         public var path: String
         public var message: String
         public var date: Date
 
-        public init(scope: String, method: String, path: String, message: String, date: Date) {
+        public init(id: UInt64, scope: String, method: String, path: String, message: String, date: Date) {
+            self.id = id
             self.scope = scope
             self.method = method
             self.path = path
@@ -273,8 +279,7 @@ public final class DockerFilterProxy: Sendable {
                     guard size <= limit - total else { throw HTTPParseError.bodyTooLarge(limit: limit) }
                     buffered = Data(buffered[line.upperBound...])
                     if size == 0 {
-                        // Trailer section: skip to the empty line.
-                        while buffered.range(of: Data("\r\n".utf8)) == nil { try await fill() }
+                        try await skipTrailerSection()
                         finished = true
                         return nil
                     }
@@ -294,6 +299,29 @@ public final class DockerFilterProxy: Sendable {
             total += piece.count
             if total > limit { throw HTTPParseError.bodyTooLarge(limit: limit) }
             return piece
+        }
+
+        /// The most bytes a chunked body's trailer section may take, its final empty line included (NEON-07).
+        static let maxTrailerBytes = 8 * 1024
+
+        /// Consumes the trailer section after the last chunk: `*( field-line CRLF ) CRLF` (RFC 9112 §7.1), bounded by
+        /// `maxTrailerBytes`. Trailers are dropped, never forwarded. A sender that never ends the section (or sends too
+        /// much of it) is refused instead of growing `buffered` without limit (NEON-07, rule 5).
+        mutating func skipTrailerSection() async throws {
+            let crlf = Data("\r\n".utf8)
+            var consumed = 0
+            while true {
+                while buffered.range(of: crlf) == nil {
+                    if consumed + buffered.count > Self.maxTrailerBytes { throw HTTPParseError.malformedChunk }
+                    try await fill()
+                }
+                let line = buffered.range(of: crlf)!
+                consumed += line.upperBound - buffered.startIndex
+                guard consumed <= Self.maxTrailerBytes else { throw HTTPParseError.malformedChunk }
+                let empty = line.lowerBound == buffered.startIndex
+                buffered = Data(buffered[line.upperBound...])
+                if empty { return }
+            }
         }
 
         mutating func readAll() async throws -> Data {
@@ -368,7 +396,11 @@ public final class DockerFilterProxy: Sendable {
     static let forwardedHeaders: Set<String> = ["content-type", "x-registry-auth", "x-registry-config", "accept", "user-agent", "x-docker-expose-session-uuid", "x-docker-expose-session-name", "x-docker-expose-session-sharedkey", "x-docker-expose-session-grpc-method"]
 
     func record(scope: DockerScope, request: DockerAPIRequest, message: String) {
-        let refusal = Refusal(scope: scope.key, method: request.method, path: request.path, message: message, date: Date())
+        let id = Self.refusalSequence.withLock { value -> UInt64 in
+            value += 1
+            return value
+        }
+        let refusal = Refusal(id: id, scope: scope.key, method: request.method, path: request.path, message: message, date: Date())
         refusals.withLock { list in
             list.append(refusal)
             if list.count > 50 { list.removeFirst(list.count - 50) }

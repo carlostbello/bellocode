@@ -239,15 +239,20 @@ final class UndoBox: ObservableObject {
 struct DockerRefusalsView: View {
     let refusals: [DockerFilterProxy.Refusal]
 
+    /// The rows shown, newest first, at most five. Each row's identity is its refusal's ID, never its position (A23).
+    static func rows(_ refusals: [DockerFilterProxy.Refusal]) -> [(position: Int, refusal: DockerFilterProxy.Refusal)] {
+        refusals.reversed().prefix(5).enumerated().map { (position: $0.offset, refusal: $0.element) }
+    }
+
     var body: some View {
         if refusals.isEmpty {
             SettingsRow("No refused requests", detail: "docker inside the container talks to BelloCode's filtered endpoint; anything it refuses is listed here.", divided: false) {
                 DSPillView("Filtered", tone: .success, symbolName: "checkmark.shield")
             }
         }
-        ForEach(Array(refusals.reversed().prefix(5).enumerated()), id: \.offset) { index, refusal in
-            SettingsRow("\(refusal.method) \(refusal.path)", detail: refusal.message.replacingOccurrences(of: "BelloCode refused this Docker request: ", with: ""),
-                        divided: index > 0) {
+        ForEach(Self.rows(refusals), id: \.refusal.id) { row in
+            SettingsRow("\(row.refusal.method) \(row.refusal.path)", detail: row.refusal.message.replacingOccurrences(of: "BelloCode refused this Docker request: ", with: ""),
+                        divided: row.position > 0) {
                 DSPillView("Refused", tone: .danger, symbolName: "hand.raised")
             }
         }

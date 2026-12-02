@@ -173,15 +173,16 @@ final class MCPServersSettingsModel: ObservableObject {
         guard let draft else { return }
         let (server, secrets) = draft.build()
         var errors = server.validationErrors()
-        var servers = service.globalMCP.servers
-        if servers.contains(where: { $0.name == server.name && $0.id != server.id }) { errors.append("Another server is named “\(server.name)”.") }
+        if service.globalMCP.servers.contains(where: { $0.name == server.name && $0.id != server.id }) { errors.append("Another server is named “\(server.name)”.") }
         guard errors.isEmpty else {
             draftErrors = errors
             return
         }
-        if let index = servers.firstIndex(where: { $0.id == server.id }) { servers[index] = server } else { servers.append(server) }
         do {
-            try await service.saveGlobalMCP(servers, secrets: secrets)
+            // By ID, on the list as it is when the change runs (A11).
+            try await service.updateGlobalMCP(secrets: secrets) { servers in
+                if let index = servers.firstIndex(where: { $0.id == server.id }) { servers[index] = server } else { servers.append(server) }
+            }
             self.draft = nil
             draftErrors = []
             message = "Saved “\(server.name)”. It is registered with opencode for each project you use."
@@ -192,7 +193,8 @@ final class MCPServersSettingsModel: ObservableObject {
     }
 
     func remove(_ server: GlobalMCPServer) async {
-        removed = await service.removeGlobalMCP(server.id)
+        // Undo is offered only for a removal that was committed (A11).
+        if let committed = await service.removeGlobalMCP(server.id) { removed = committed }
     }
 
     func undoRemove() async {
@@ -219,7 +221,7 @@ final class MCPServersSettingsModel: ObservableObject {
     /// Adds what the person kept selected (their secrets go to the Keychain now).
     func addImported() async {
         guard let rows = importRows else { return }
-        var servers = service.globalMCP.servers
+        var servers: [GlobalMCPServer] = []
         var secrets: [String: SecretValue] = [:]
         var added = 0
         for row in rows where row.selected {
@@ -230,7 +232,7 @@ final class MCPServersSettingsModel: ObservableObject {
             added += 1
         }
         do {
-            try await service.saveGlobalMCP(servers, secrets: secrets)
+            try await service.updateGlobalMCP(secrets: secrets) { [servers] list in list += servers }
             importRows = nil
             message = added == 0 ? "Nothing was imported." : "Imported \(added) server\(added == 1 ? "" : "s"). Images not on this Mac are pulled when you choose Pull."
         } catch {

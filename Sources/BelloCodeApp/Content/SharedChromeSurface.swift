@@ -1,6 +1,7 @@
 import AppKit
 import BelloCore
 import BrowserKit
+import ContainerKit
 import DesignSystem
 import Engine
 import SwiftUI
@@ -48,6 +49,22 @@ final class SharedChromeSurfaces {
         pane?.display(context)
         (window?.contentViewController as? SharedChromePaneController)?.display(context)
     }
+
+    /// The main window that owns these surfaces is closing (NEON-13): the preview-proxy loop stops, the detached window
+    /// closes with it, and every viewer disconnects and drops its observers. Idempotent.
+    func close() {
+        proxyLoop?.cancel()
+        proxyLoop = nil
+        if let window {
+            window.close()
+            (window.contentViewController as? SharedChromePaneController)?.teardown()
+        }
+        window = nil
+        pane?.teardown()
+    }
+
+    /// Whether the preview-proxy loop runs (tests).
+    var isFollowingPreviewProxy: Bool { proxyLoop != nil }
 
     /// The detached window's viewer while that window is open.
     var windowPane: SharedChromePaneController? {
@@ -189,6 +206,9 @@ final class SharedChromePaneController: NSViewController, WKScriptMessageHandler
 
     override func viewDidAppear() {
         super.viewDidAppear()
+        // At most one of each, however often the view appears.
+        if let occlusion { NotificationCenter.default.removeObserver(occlusion) }
+        loop?.cancel()
         occlusion = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: view.window, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateVisibility() }
         }
@@ -198,12 +218,27 @@ final class SharedChromePaneController: NSViewController, WKScriptMessageHandler
 
     override func viewDidDisappear() {
         super.viewDidDisappear()
+        teardown()
+    }
+
+    /// Drops the occlusion observer and the follow loop and disconnects the viewer (NEON-13). Runs when the view
+    /// disappears, when the owning window closes and at deinit, whichever comes first; idempotent.
+    func teardown() {
         if let occlusion { NotificationCenter.default.removeObserver(occlusion) }
         occlusion = nil
         loop?.cancel()
         loop = nil
-        setVisible(false)
+        guard visible else { return }
+        visible = false
+        disconnect()
+        let service = service
+        Task { await service.viewerDisappeared() }
     }
+
+    isolated deinit { teardown() }
+
+    /// Whether this viewer still observes its window or the service (tests).
+    var isObserving: Bool { occlusion != nil || loop != nil }
 
     private func updateVisibility() {
         let shown = view.window?.occlusionState.contains(.visible) ?? false
@@ -576,8 +611,16 @@ struct SharedChromeToolbar: View {
         Menu {
             if service.downloads.isEmpty { Text("No downloads") }
             ForEach(service.downloads.prefix(20)) { download in
-                Button("Save “\(download.name)” to Downloads (\(ByteCountFormatter.string(fromByteCount: download.bytes, countStyle: .file)))") {
-                    actions.exportDownload(download.name)
+                let size = ByteCountFormatter.string(fromByteCount: download.bytes, countStyle: .file)
+                if download.isExportable {
+                    Button("Save “\(download.name)” to Downloads (\(size))") {
+                        actions.exportDownload(download.name)
+                    }
+                } else {
+                    // Listed so it is not a mystery; export refuses it (A19).
+                    let limit = ByteCountFormatter.string(fromByteCount: BrowserDownload.maxExportBytes, countStyle: .file)
+                    Button("“\(download.name)” (\(size)) is over \(limit) and cannot be saved here") {}
+                        .disabled(true)
                 }
             }
             Divider()

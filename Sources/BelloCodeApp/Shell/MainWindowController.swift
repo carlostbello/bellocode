@@ -324,8 +324,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         issueThreadTask?.cancel()
         if let browser { Task { await browser.close() } }
         // Nothing of this window outlives it (NV08): terminals detach their emulators (the PTYs keep running on the
-        // server), and the floating palette, Git popover and panels (clone, publish, Edit from Here) close with it.
+        // server), the Shared Chrome window and viewers close (NEON-13), and the floating palette, Git popover and panels
+        // (clone, publish, Edit from Here) close with it.
         terminals?.close()
+        sharedChrome?.close()
         palette.hide(restoreFocus: false)
         closeGitPopover()
         closeGitPanel()

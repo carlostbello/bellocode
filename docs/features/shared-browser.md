@@ -101,6 +101,8 @@ renewed per call, released by `chrome_release_tab`, revoked by the person, lapse
 waiting across threads, 4 per thread, round-robin; overflow, takeover or another driver return a plain **Busy**.
 **Approval:** MCP servers always need a person: until the project is approved the only tool is
 `chrome_request_access`, which raises a card (Allow Once = this thread; Always = the project; revocable in Settings).
+If the thread cannot be told (opencode offline), the card stays and can be answered again; a different answer reverses
+what the earlier one applied first, so Deny leaves no grant from that card, even after a relaunch (1.0.3 A05).
 Access is checked again when a call gets its tab (right before dispatch) and before its result is returned: revoking
 a project cancels its calls already waiting or running, none is sent afterwards, and a running call's result is
 withheld (AV05). Each admitted call carries an authorization that the pooled MCP client checks in the same step that
@@ -123,7 +125,9 @@ VNC password set over exec stdin, handed to the page by a call (never a URL); qu
 agent calls fail Busy, new ones are refused, the browser counts as active; **Give Back** restores. The overlay names
 the thread running a call (and tab), the person's control, or the last user. Tab-group switcher by thread. Clipboard:
 Chrome → Mac only while you have control; Mac → Chrome only by Paste. Downloads: `/data/downloads`, copied to
-~/Downloads on request. Menu: Browser ▸ Show Shared Chrome (⌥⌃⌘B), Open in Window, Take Over, Give Back, Start, Stop
+~/Downloads on request; the shelf lists exactly what export accepts (one rule in `bellocode-browser-ctl`: plain UTF-8
+name, regular file, no partials or links), and files over 256 MiB are shown disabled with the reason (1.0.3 A19).
+Closing the main window closes its detached Shared Chrome window and disconnects its viewers (1.0.3 NEON-13). Menu: Browser ▸ Show Shared Chrome (⌥⌃⌘B), Open in Window, Take Over, Give Back, Start, Stop
 (also in the Command Palette, NF20). Every viewer (the Chrome tab and the detached window) follows the service's
 human-control state, whichever one took over; the menu's Take Over acts in the detached window when it is open, else
 the panel (v1.0.1 NF17, `SharedChromeViewerTests`).

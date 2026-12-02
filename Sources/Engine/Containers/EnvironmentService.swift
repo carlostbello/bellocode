@@ -230,6 +230,8 @@ public final class EnvironmentService {
     /// Global MCP servers (Settings ▸ MCP Servers) and what BelloCode knows of each.
     public internal(set) var globalMCP = GlobalMCPList()
     public internal(set) var globalMCPStates: [String: GlobalMCPState] = [:]
+    /// The last change to `globalMCP` queued: changes run one at a time, each on the list the previous left (A11).
+    @ObservationIgnored var globalMCPTurn: Task<Void, Never>?
     /// Image servers from `docker run` entries of the isolated configuration files (`cfg-<name>`).
     @ObservationIgnored var configImageServers: [ImageMCPSpec] = []
     /// Projects whose threads were shown (global servers are registered for them) and those stopped when idle.
@@ -939,13 +941,10 @@ public final class EnvironmentService {
                 guard minutes > 0, model.forwards.isEmpty, model.serviceForwards.isEmpty, let id = model.record.containerID else { continue }
                 let last = model.lastActivity ?? model.record.lastUsed ?? .distantPast
                 guard Date().timeIntervalSince(last) > TimeInterval(minutes * 60) else { continue }
-                let runtimeRef = activeRuntime
-                guard await runtimeRef.runningExecs(container: id) == 0 else {
+                guard await stopForIdle(container: id) else {
                     model.lastActivity = Date()
                     continue
                 }
-                _ = try? await runtimeRef.reap(container: id)
-                try? await runtimeRef.stop(container: id)
                 bridges.removeValue(forKey: model.directory)?.stop()
                 stopServices(model)
                 model.phase = .idle
@@ -955,6 +954,23 @@ public final class EnvironmentService {
             stopIdleStacks()
             stopIdleSharedImageServers()
         }
+    }
+
+    /// Stops `id` for idleness only when nothing is known to run in it and the stop succeeded (A12). An unknown exec count
+    /// (nil) is not idle, and a failed stop is not a stop: either leaves the container running and returns false.
+    func stopForIdle(container id: String) async -> Bool {
+        let runtimeRef = activeRuntime
+        guard let running = await runtimeRef.runningExecs(container: id), running == 0 else { return false }
+        _ = try? await runtimeRef.reap(container: id)
+        do {
+            try await runtimeRef.stop(container: id)
+        } catch ContainerError.notFound {
+            // Already gone: not running either.
+        } catch {
+            Self.log.error("idle stop failed; the container stays running")
+            return false
+        }
+        return true
     }
 
     /// After a command ends (or is cancelled), once nothing runs in the container any more, kills processes that

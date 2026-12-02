@@ -59,8 +59,37 @@ extension EnvironmentService {
 
     /// Replaces the list. `secrets` are new values by Keychain account (from the editor or Import); a secret field with
     /// no new value keeps its stored one. Values of fields that are gone or no longer secret are deleted. Throws when
-    /// the Keychain refuses a write (nothing is saved then).
+    /// the Keychain refuses a write (nothing is saved then). Prefer `updateGlobalMCP`, which changes the list as it is
+    /// when the change runs rather than a copy taken earlier.
     public func saveGlobalMCP(_ servers: [GlobalMCPServer], secrets: [String: SecretValue] = [:]) async throws {
+        try await updateGlobalMCP(secrets: secrets) { $0 = servers }
+    }
+
+    /// Changes the list and saves it. Changes run one at a time (A11): `change` sees the list as the previous change
+    /// left it, so concurrent edits from several windows identify servers by ID and never act on a stale copy.
+    public func updateGlobalMCP(
+        secrets: [String: SecretValue] = [:], _ change: @escaping @MainActor (inout [GlobalMCPServer]) -> Void
+    ) async throws {
+        try await serializedGlobalMCP {
+            var servers = self.globalMCP.servers
+            change(&servers)
+            try await self.commitGlobalMCP(servers, secrets: secrets)
+        }
+    }
+
+    /// Runs `body` after every change queued before it has finished, and before any queued after it starts.
+    private func serializedGlobalMCP<T: Sendable>(_ body: @escaping @MainActor () async throws -> T) async throws -> T {
+        let previous = globalMCPTurn
+        let turn = Task { @MainActor in
+            await previous?.value
+            return try await body()
+        }
+        globalMCPTurn = Task { _ = await turn.result }
+        return try await turn.value
+    }
+
+    /// Stores secrets, deletes stale ones and commits `servers`. Only inside `serializedGlobalMCP`.
+    private func commitGlobalMCP(_ servers: [GlobalMCPServer], secrets: [String: SecretValue]) async throws {
         let vault = configuration?.mcpVault
         let previous = globalMCP.servers
         let accounts = Set(servers.flatMap { $0.secretEntries.map(\.account) })
@@ -81,10 +110,9 @@ extension EnvironmentService {
 
     /// Turns one server on or off.
     public func setGlobalMCP(_ id: String, enabled: Bool) async {
-        guard let index = globalMCP.servers.firstIndex(where: { $0.id == id }) else { return }
-        var servers = globalMCP.servers
-        servers[index].enabled = enabled
-        try? await saveGlobalMCP(servers)
+        try? await updateGlobalMCP { servers in
+            if let index = servers.firstIndex(where: { $0.id == id }) { servers[index].enabled = enabled }
+        }
     }
 
     /// What Undo needs to put a removed server back (its secret values, held in memory only).
@@ -94,27 +122,34 @@ extension EnvironmentService {
         var secrets: [String: SecretValue]
     }
 
-    /// Removes a server (its Keychain values too). Undo puts it back with them.
+    /// Removes a server by ID (its Keychain values too). Undo puts it back with them. nil when nothing was removed
+    /// (another window removed it first, or the save failed): there is then nothing to undo.
     public func removeGlobalMCP(_ id: String) async -> RemovedGlobalMCP? {
-        guard let index = globalMCP.servers.firstIndex(where: { $0.id == id }) else { return nil }
-        let server = globalMCP.servers[index]
-        let vault = configuration?.mcpVault
-        let entries = server.secretEntries.map(\.account)
-        let secrets = (try? await VaultIO.run { () -> [String: SecretValue] in
-            var values: [String: SecretValue] = [:]
-            for account in entries { if let value = try? vault?.read(account: account) { values[account] = value } }
-            return values
-        }) ?? [:]
-        var servers = globalMCP.servers
-        servers.remove(at: index)
-        try? await saveGlobalMCP(servers)
-        return RemovedGlobalMCP(server: server, index: index, secrets: secrets)
+        try? await serializedGlobalMCP { () async throws -> RemovedGlobalMCP? in
+            guard let server = self.globalMCP.servers.first(where: { $0.id == id }) else { return nil }
+            let vault = self.configuration?.mcpVault
+            let entries = server.secretEntries.map(\.account)
+            let secrets = (try? await VaultIO.run { () -> [String: SecretValue] in
+                var values: [String: SecretValue] = [:]
+                for account in entries { if let value = try? vault?.read(account: account) { values[account] = value } }
+                return values
+            }) ?? [:]
+            // Positions are taken from the list being committed, after the Keychain read.
+            let servers = self.globalMCP.servers
+            guard let index = servers.firstIndex(where: { $0.id == id }) else { return nil }
+            try await self.commitGlobalMCP(servers.filter { $0.id != id }, secrets: [:])
+            return RemovedGlobalMCP(server: server, index: index, secrets: secrets)
+        } ?? nil
     }
 
+    /// Puts a removed server back near where it was, unless a server with its ID is there again.
     public func undoRemoveGlobalMCP(_ removed: RemovedGlobalMCP) async {
-        var servers = globalMCP.servers
-        servers.insert(removed.server, at: min(removed.index, servers.count))
-        try? await saveGlobalMCP(servers, secrets: removed.secrets)
+        try? await serializedGlobalMCP {
+            var servers = self.globalMCP.servers
+            guard !servers.contains(where: { $0.id == removed.server.id }) else { return }
+            servers.insert(removed.server, at: min(removed.index, servers.count))
+            try await self.commitGlobalMCP(servers, secrets: removed.secrets)
+        }
     }
 
     /// Whether a secret field has a stored value (the editor shows "Saved in Keychain" without reading it out).

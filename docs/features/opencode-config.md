@@ -194,7 +194,9 @@ runs and the app refuses to start from such a bundle; admitting any process of t
 AF18). The broker's answer names the server's pid and address with the password; the wrapper checks the server's uid,
 that the answer is for the pid in the file, and that the file's address is the broker's, and only then sends the
 password, to the broker's address (AF02). **One server per data root** (A13): the
-app holds an `flock` lease (`<data>/run/opencode.lock`) from before it launches its server until that server has exited;
+app holds an `flock` lease (`<data>/run/opencode.lock`) from before it launches its server until that server's exit has
+been observed: a child killed after a failed check, or still exiting after Stop's SIGKILL, keeps the lease with a reaper
+until it is gone, and the next launch waits meanwhile (1.0.3 A07);
 a standalone command takes the same lease and keeps it across `execve` while its private server runs. A command that
 finds the lease held but no published server is refused ("starting or stopping, or another command"), and the app waits
 (state "restarting", reason shown) while a standalone command runs. Release builds ignore `BELLOCODE_OPENCODE_BINARY` and

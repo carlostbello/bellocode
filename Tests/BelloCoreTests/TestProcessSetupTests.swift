@@ -5,7 +5,7 @@ import TestProcessSetup
 
 /// Every test bundle links `TestProcessSetup` (Tests/Support), which ignores SIGPIPE when the bundle loads: a write to
 /// a closed pipe or socket must fail with EPIPE, not kill the test process with signal 13.
-@Suite("Test process setup")
+@Suite("Test process setup", .timeLimit(.minutes(3)))
 struct TestProcessSetupTests {
     @Test func sigpipeIsIgnoredWhenTheBundleLoads() throws {
         #expect(bellocode_test_process_setup_ran() == 1, "the bundle's load-time setup ran")

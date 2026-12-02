@@ -10,6 +10,8 @@ final class FakeProcess: ServerProcess {
         var printsReadyLine = true
         var exitsOnStdinClose = true
         var exitsOnSIGTERM = true
+        /// False: SIGKILL is delivered but the exit is only observed after `crash()` (A07).
+        var exitsOnSIGKILL = true
     }
 
     let pid: Int32
@@ -41,7 +43,7 @@ final class FakeProcess: ServerProcess {
     func signal(_ signal: Int32) {
         guard exit.current == nil else { return }
         recorded.withLock { $0.signals.append(signal) }
-        if signal == SIGKILL || (signal == SIGTERM && behaviour.exitsOnSIGTERM) {
+        if (signal == SIGKILL && behaviour.exitsOnSIGKILL) || (signal == SIGTERM && behaviour.exitsOnSIGTERM) {
             finish(ProcessExit(reason: .signaled, status: signal))
         }
     }
@@ -341,6 +343,67 @@ struct ServerSupervisorTests {
         #expect(await supervisor.state == .stopped)
         #expect(child.exitStatus == ProcessExit(reason: .signaled, status: SIGKILL))
         #expect(launcher.processes.count == 1)
+    }
+
+    /// A07: a child that failed verification is killed, but the data lease stays held until its exit is observed.
+    @Test func aKilledUnverifiedChildKeepsTheDataLeaseUntilItExits() async throws {
+        defer { cleanUp() }
+        let launcher = FakeLauncher { _ in .init(exitsOnStdinClose: false, exitsOnSIGKILL: false) }
+        let time = ManualTimeSource()
+        let configuration = configuration { $0.expectedVersion = "9.9.9" }
+        let supervisor = ServerSupervisor(
+            configuration: configuration, launcher: launcher, probe: FakeProbe(launcher: launcher), time: time, random: { 0.5 })
+        await supervisor.start()
+        let state = try await waitFor(supervisor) { if case .restarting = $0 { true } else { false } }
+        guard case .restarting(_, _, let reason) = state else { return }
+        #expect(reason.contains("version"))
+        let child = launcher.processes[0]
+        #expect(child.signals == [SIGKILL])
+        #expect(child.exitStatus == nil, "signalled, not yet exited")
+        #expect(try OpenCodeDataLock.tryAcquire(configuration.directories) == nil, "the lease outlives the signal")
+        #expect(await supervisor.pendingReaps == 1)
+        child.crash()
+        try await eventually { await supervisor.pendingReaps == 0 }
+        try await Self.acquireAndRelease(configuration.directories)  // released once the exit was observed
+        await supervisor.stop()
+    }
+
+    /// A07: a stop whose SIGKILL has not produced an exit yet reports stopped, but keeps the lease until the exit.
+    @Test func stopKeepsTheDataLeaseWhileTheKilledChildHasNotExited() async throws {
+        defer { cleanUp() }
+        let launcher = FakeLauncher { _ in .init(exitsOnStdinClose: false, exitsOnSIGTERM: false, exitsOnSIGKILL: false) }
+        let time = ManualTimeSource()
+        let configuration = configuration()
+        let supervisor = ServerSupervisor(
+            configuration: configuration, launcher: launcher, probe: FakeProbe(launcher: launcher), time: time, random: { 0.5 })
+        await supervisor.start()
+        _ = try await waitFor(supervisor) { $0.endpoint != nil }
+        let child = launcher.processes[0]
+        let stopping = Task { await supervisor.stop() }
+        // stdin, SIGTERM, SIGKILL, then the bounded wait for the reaper: each waits one grace period.
+        for _ in 0..<4 {
+            try await time.waitForSleepers()
+            time.advance(by: .seconds(3))
+        }
+        await stopping.value
+        #expect(await supervisor.state == .stopped)
+        #expect(child.signals.prefix(2) == [SIGTERM, SIGKILL])
+        #expect(child.exitStatus == nil)
+        #expect(try OpenCodeDataLock.tryAcquire(configuration.directories) == nil, "the lease outlives the stop")
+        child.crash()
+        try await eventually { await supervisor.pendingReaps == 0 }
+        try await Self.acquireAndRelease(configuration.directories)
+        #expect(launcher.processes.count == 1)
+    }
+
+    /// Takes and releases the data lease, retrying briefly as the supervisor does: a process another test is spawning
+    /// holds a copy of the lock's descriptor until its exec closes it.
+    static func acquireAndRelease(_ directories: OpenCodeDirectories) async throws {
+        try await eventually {
+            guard let lease = try? OpenCodeDataLock.tryAcquire(directories) else { return false }
+            lease.release()
+            return true
+        }
     }
 
     @Test func stopDuringBackoffDoesNotRelaunch() async throws {

@@ -103,6 +103,36 @@ struct GlobalMCPTests {
         #expect(try vault.read(account: GlobalMCPSecrets.account(server: Self.gateway.id, header: "Authorization")) != nil)
     }
 
+    /// A11: removals started together (two windows) each remove the server they named, by ID, whatever finishes
+    /// first; a second removal of the same server removes nothing and offers no Undo; Undo restores exactly it.
+    @Test func concurrentRemovalsActOnTheServersTheyNamed() async throws {
+        let (service, _) = try await makeService()
+        defer { service.stop() }
+        let servers = ["a", "b", "c", "d"].map { name in
+            GlobalMCPServer(id: "id-\(name)", name: "srv-\(name)", kind: .remote,
+                            remote: RemoteMCPSetting(url: "https://\(name).example.com/mcp",
+                                                     headers: [MCPKeyValue(name: "Authorization", secret: true)]))
+        }
+        try await service.saveGlobalMCP(servers, secrets: Dictionary(uniqueKeysWithValues: servers.map {
+            (GlobalMCPSecrets.account(server: $0.id, header: "Authorization"), SecretValue("token-\($0.id)"))
+        }))
+        async let removeC = service.removeGlobalMCP("id-c")
+        async let removeA = service.removeGlobalMCP("id-a")
+        async let removeCAgain = service.removeGlobalMCP("id-c")
+        let (c, a, cAgain) = await (removeC, removeA, removeCAgain)
+        #expect(service.globalMCP.servers.map(\.id) == ["id-b", "id-d"])
+        #expect(a?.server.id == "id-a")
+        #expect([c, cAgain].compactMap { $0 }.map(\.server.id) == ["id-c"], "one removal of c committed")
+        #expect(try vault.read(account: GlobalMCPSecrets.account(server: "id-b", header: "Authorization")) != nil)
+        #expect(try vault.read(account: GlobalMCPSecrets.account(server: "id-c", header: "Authorization")) == nil)
+
+        let removed = try #require(c ?? cAgain)
+        await service.undoRemoveGlobalMCP(removed)
+        await service.undoRemoveGlobalMCP(removed)  // a second Undo does not add it twice
+        #expect(service.globalMCP.servers.filter { $0.id == "id-c" }.count == 1)
+        #expect(try vault.read(account: GlobalMCPSecrets.account(server: "id-c", header: "Authorization")) != nil)
+    }
+
     @Test func aMissingSecretKeepsTheServerUnregisteredWithTheReason() async throws {
         let (service, _) = try await makeService()
         defer { service.stop() }

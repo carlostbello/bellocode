@@ -22,7 +22,9 @@ public protocol WorkspaceRuntime: Sendable {
     func purge(_ storage: WorkspaceStorage) async throws
     func removeContainer(_ id: String) async throws
     func managedContainers() async throws -> [ContainerSummary]
-    func runningExecs(container: String) async -> Int
+    /// Commands still running in the container; nil when that is not known (an inspection failed or was cut short).
+    /// Idle stops treat nil as busy (A12).
+    func runningExecs(container: String) async -> Int?
     func listeningPorts(container: String) async throws -> [ListeningPort]
     func reap(container: String) async throws -> Int
     func inventory(container: String) async throws -> ContainerProbes.ToolInventory
@@ -144,8 +146,11 @@ public struct LiveWorkspaceRuntime: WorkspaceRuntime {
     public func purge(_ storage: WorkspaceStorage) async throws { try await manager.purge(storage) }
     public func removeContainer(_ id: String) async throws { try await client.removeContainer(id, force: true) }
     public func managedContainers() async throws -> [ContainerSummary] { try await manager.managedContainers() }
-    public func runningExecs(container: String) async -> Int {
-        guard let inspect = try? await client.inspectContainer(container) else { return 0 }
+    public func runningExecs(container: String) async -> Int? {
+        let inspect: ContainerInspect?
+        do { inspect = try await client.inspectContainer(container) } catch { return nil }
+        // Gone: nothing runs in it.
+        guard let inspect else { return 0 }
         return await manager.runningExecs(WorkspaceStatus(phase: .running, containerID: container, execIDs: inspect.execIDs ?? []))
     }
     public func listeningPorts(container: String) async throws -> [ListeningPort] {

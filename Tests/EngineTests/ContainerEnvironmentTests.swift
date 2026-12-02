@@ -30,6 +30,11 @@ final class FakeWorkspaceRuntime: WorkspaceRuntime {
         var specs: [WorkspaceSpec] = []
         /// Every image pulled.
         var pulled: [String] = []
+        /// What `runningExecs` answers (nil: unknown) and how often it was asked; whether a stop fails; stops asked.
+        var runningExecs: Int? = 0
+        var execChecks = 0
+        var stopFails = false
+        var stopAttempts = 0
     }
 
     let state = Mutex(State())
@@ -63,7 +68,14 @@ final class FakeWorkspaceRuntime: WorkspaceRuntime {
         }
         return spec.containerName
     }
-    func stop(container: String) async throws { _ = state.withLock { $0.running.removeValue(forKey: container) } }
+    func stop(container: String) async throws {
+        let fails = state.withLock { s in
+            s.stopAttempts += 1
+            return s.stopFails
+        }
+        if fails { throw ContainerError.http(status: 500, message: "daemon busy") }
+        _ = state.withLock { $0.running.removeValue(forKey: container) }
+    }
     func start(container: String) async throws {}
     func restart(container: String) async throws {}
     func remove(projectKey: String) async throws {
@@ -89,7 +101,12 @@ final class FakeWorkspaceRuntime: WorkspaceRuntime {
     }
     func removeContainer(_ id: String) async throws {}
     func managedContainers() async throws -> [ContainerSummary] { [] }
-    func runningExecs(container: String) async -> Int { 0 }
+    func runningExecs(container: String) async -> Int? {
+        state.withLock { s in
+            s.execChecks += 1
+            return s.runningExecs
+        }
+    }
     func listeningPorts(container: String) async throws -> [ListeningPort] { [] }
     func reap(container: String) async throws -> Int { 0 }
     func inventory(container: String) async throws -> ContainerProbes.ToolInventory {
@@ -243,6 +260,59 @@ struct ContainerEnvironmentTests {
         service.activate(project)
         #expect(await waitFor { model.phase == .ready })
         #expect(runtime.state.withLock { $0.pulled }.contains("img:1"), "the moved tag is pulled before starting again")
+    }
+
+    /// A12: an idle container is stopped only when nothing is known to run in it and the stop succeeded. An unknown
+    /// exec count, or a failed stop, keeps it running and ready.
+    @Test func unknownActivityOrAFailedStopNeverIdlesTheContainer() async throws {
+        runtime.state.withLock { s in
+            s.images = ["img:1"]
+            s.runningExecs = nil
+        }
+        var configuration = ContainerConfiguration(
+            helperURL: URL(filePath: "/Applications/BelloCode.app/Contents/Helpers/bellocode-exec"),
+            execConfigURL: root.appending(path: "exec.json"), opencodeDataDirectory: nil, runtime: runtime,
+            registryVault: InMemorySecretVault()).projectContainerDefault()
+        configuration.idleCheckInterval = .milliseconds(10)
+        let service = EnvironmentService(configuration: configuration, store: try ProjectionStore(location: .inMemory))
+        service.worktreeParent = { [root] directory in root.appending(path: "worktrees/\((directory as NSString).lastPathComponent)").path }
+        await service.start()
+        defer { service.stop() }
+        #expect(await waitFor { service.runtime?.isReady == true })
+        var settings = ProjectEnvironmentSettings()
+        settings.image = "img:1"
+        settings.idleStopMinutes = 1
+        await service.update(project, settings: settings)
+        let model = service.environment(for: project)
+        service.activate(project)
+        #expect(await waitFor { model.phase == .ready && model.record.containerID != nil })
+
+        // Unknown: several idle checks, never a stop.
+        func checksPass(_ count: Int) async -> Bool {
+            let start = runtime.state.withLock { $0.execChecks }
+            model.lastActivity = .distantPast
+            return await waitFor {
+                model.lastActivity = .distantPast
+                return runtime.state.withLock { $0.execChecks } >= start + count
+            }
+        }
+        #expect(await checksPass(3))
+        #expect(runtime.state.withLock { $0.stopAttempts } == 0)
+        #expect(model.phase == .ready)
+
+        // Known idle, but the stop fails: still running, still ready.
+        runtime.state.withLock { s in
+            s.runningExecs = 0
+            s.stopFails = true
+        }
+        #expect(await checksPass(3))
+        #expect(runtime.state.withLock { $0.stopAttempts } >= 1)
+        #expect(model.phase == .ready, "a failed stop is not an idle container")
+
+        // Known idle and the stop succeeds: idle.
+        runtime.state.withLock { $0.stopFails = false }
+        model.lastActivity = .distantPast
+        #expect(await waitFor { model.phase == .idle })
     }
 
     /// N30: computing the container setting (main actor, every configuration write) creates nothing; the worktree

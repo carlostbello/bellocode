@@ -123,6 +123,9 @@ public final class SharedBrowserService {
     nonisolated static let maxForwards = 32
     nonisolated static let toolsCacheKey = "browser.shared.tools"
     nonisolated static let pendingRevocationsKey = "browser.shared.pendingRevocations"
+    /// What the latest answer to each still-pinned card applied (card subject → `session` or `project`), kept outside
+    /// SQLite so a different answer to the same card can reverse it, even after a relaunch (A05).
+    nonisolated static let cardGrantsKey = "browser.shared.cardGrants"
     /// Approval cards for the browser that may wait at once; beyond that the agent is told to wait (R20).
     nonisolated static let maxPendingApprovals = 16
     @ObservationIgnored let defaults: UserDefaults
@@ -505,9 +508,41 @@ public final class SharedBrowserService {
             throw BrowserStartError.unavailable("This browser approval card is not valid any more.")
         }
         let pending = (session: sessionID.rawValue, directory: approval.scope)
+        // One effective decision per card (A05): when the wake below fails the card stays pinned and can be answered
+        // again, possibly differently. Whatever an earlier answer to this card applied is reversed before this one
+        // applies, so a Deny always leaves no grant from this card, whatever happened to the notification.
+        let decision: String? = approved ? (always ? "project" : "session") : nil
+        var cardGrants = defaults.dictionary(forKey: Self.cardGrantsKey) as? [String: String] ?? [:]
+        let previous = cardGrants[approval.subjectID]
+        if decision == "project" {
+            // Recorded first: a crash after the store write still lets a later Deny reverse it.
+            cardGrants[approval.subjectID] = "project"
+            defaults.set(cardGrants, forKey: Self.cardGrantsKey)
+            do {
+                try await store.setGrant(.browserMCP, scope: pending.directory, granted: true)
+            } catch {
+                cardGrants[approval.subjectID] = previous
+                defaults.set(cardGrants, forKey: Self.cardGrantsKey)
+                throw error
+            }
+        }
+        if previous != decision {
+            switch previous {
+            case "project":
+                approvedProjects.remove(pending.directory)
+                pendingRevocations.insert(pending.directory)
+                defaults.set(pendingRevocations.sorted(), forKey: Self.pendingRevocationsKey)
+                await broker.revoke(directory: pending.directory)
+                _ = await finishRevocation(pending.directory)
+            case "session":
+                if approvedSessions[pending.session] == pending.directory { approvedSessions[pending.session] = nil }
+            default: break
+            }
+        }
+        cardGrants[approval.subjectID] = decision
+        defaults.set(cardGrants, forKey: Self.cardGrantsKey)
         if approved {
             if always {
-                try await store.setGrant(.browserMCP, scope: pending.directory, granted: true)
                 approvedProjects.insert(pending.directory)
                 if pendingRevocations.remove(pending.directory) != nil {
                     defaults.set(pendingRevocations.sorted(), forKey: Self.pendingRevocationsKey)
@@ -515,9 +550,9 @@ public final class SharedBrowserService {
             } else {
                 approvedSessions[pending.session] = pending.directory
             }
-            await hosts[pending.directory]?.toolsChanged()
             await writeGuidance(session: pending.session, directory: pending.directory)
         }
+        if approved || previous != nil { await hosts[pending.directory]?.toolsChanged() }
         let text = approved
             ? "[BelloCode Chrome] The person allowed the shared Chrome\(always ? " for this project" : " for this thread"). Its tools are available now as chrome_* (your own tab group; see the bellocode.chrome instructions)."
             : "[BelloCode Chrome] The person did not allow the shared Chrome. Do not ask again in this turn; use the built-in browser preview (browser.*) or explain what you need."
@@ -531,6 +566,11 @@ public final class SharedBrowserService {
         } else if let engine {
             try await engine.core.postSynthetic(SessionID(pending.session), text: text, metadata: metadata)
         }
+        // Told: the card is resolved and its decision final. Records of cards no longer pinned go too (bounded).
+        let live = Set(await pendingBrowserApprovals().map(\.approval.subjectID))
+        cardGrants = (defaults.dictionary(forKey: Self.cardGrantsKey) as? [String: String] ?? [:])
+            .filter { $0.key != approval.subjectID && (engine == nil || live.contains($0.key)) }
+        defaults.set(cardGrants, forKey: Self.cardGrantsKey)
     }
 
     /// Test seam: how a thread is woken after an approval (nil: the engine's synthetic message).
