@@ -152,6 +152,11 @@ public struct ScheduledTask: Hashable, Sendable, Codable, Identifiable {
     /// claim and cleared with the recorded run (or the occurrence given back), so a launch finds every claim a crash
     /// interrupted and records it instead of losing it.
     public var pendingDispatch: PendingDispatch?
+    /// The broadest a run of an agent-created task may be (V08): set when the task is approved (created under a grant,
+    /// approved on a card or in Settings, or edited by the person) to the broader of its creator's mode and the run's
+    /// breadth then. Each timed run checks the run's breadth again against it. nil: approved before 1.0.3's check (the
+    /// creator's current mode stands in) or created by the person (no ceiling).
+    public var approvedCeiling: PermissionMode?
 
     public init(
         id: String = ScheduledTask.makeID(), name: String, prompt: String, rule: ScheduleRule,

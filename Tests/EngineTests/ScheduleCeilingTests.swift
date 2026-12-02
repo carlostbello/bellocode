@@ -1,0 +1,146 @@
+import BelloCore
+import Foundation
+import Testing
+
+@testable import Engine
+
+/// V08 (docs/reviews/v1.0.3-astra-verification.md): the permission ceiling is checked again at each timed run, not
+/// only when a task is created, edited or run now. A destination thread widened after the approval receives nothing:
+/// the run is recorded as failed and the task asks for the person's approval again.
+@MainActor
+@Suite(.serialized, .timeLimit(.minutes(3)))
+struct ScheduleCeilingTests {
+    /// The rules each thread has, as the server would report them.
+    final class Breadths {
+        var values: [SessionID: PermissionBreadth] = [:]
+    }
+
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    let creator = SessionID("ses_agent")
+    let destination = SessionID("ses_dest")
+
+    func make(_ breadths: Breadths, store: ProjectionStore? = nil)
+        throws -> (SchedulerService, ManualWallClock, FakeScheduleRunner, ProjectionStore, cautions: () -> [String?])
+    {
+        let (service, clock, runner, store) = try SchedulerServiceTests().make(start, store: store)
+        service.permissionBreadth = { breadths.values[$0] }
+        var cautions: [String?] = []
+        service.needsApproval = { _, caution in cautions.append(caution) }
+        return (service, clock, runner, store, { cautions })
+    }
+
+    func failure(_ task: ScheduledTask?) -> String? {
+        if case .failed(let reason) = task?.lastRun?.outcome { reason } else { nil }
+    }
+
+    @Test func aTimedRunIntoAThreadWidenedAfterApprovalIsRefusedAndAsksAgain() async throws {
+        let breadths = Breadths()
+        breadths.values = [creator: .mode(.auto), destination: .mode(.autoEdit)]
+        let (service, clock, runner, _, cautions) = try make(breadths)
+        runner.existing.insert(destination)
+        await service.start()
+        let created = try await service.create(
+            ScheduledTask(
+                name: "Digest", prompt: "p", rule: .interval(minutes: 30), directory: "/repo", destination: .thread(destination),
+                approval: .pending, createdBy: creator, created: start))
+        try await service.approve(created.id, digest: created.definition.digest, always: false)
+        #expect(service.task(created.id)?.approvedCeiling == .auto, "the broader of the creator's mode and the run's")
+        clock.advance(by: 1800)
+        await service.tick()
+        #expect(runner.sent.count == 1, "within the ceiling: delivered")
+
+        // The person (or anything) widens the destination after the approval.
+        breadths.values[destination] = .mode(.fullAccess)
+        clock.advance(by: 1800)
+        await service.tick()
+        #expect(runner.sent.count == 1, "the widened thread receives nothing")
+        let refused = service.task(created.id)
+        #expect(failure(refused)?.contains("broader") == true, "recorded as failed with the reason: \(failure(refused) ?? "none")")
+        #expect(refused?.approval == .pending, "it waits for approval")
+        #expect(refused?.pendingDispatch == nil, "the claim is settled")
+        #expect(cautions().count == 1 && cautions().first??.contains("fullAccess") == true, "a card with the caution")
+        clock.advance(by: 1800)
+        await service.tick()
+        #expect(runner.sent.count == 1, "nothing runs while it waits")
+
+        // Approving again accepts the new breadth.
+        let pending = try #require(service.task(created.id))
+        try await service.approve(created.id, digest: pending.definition.digest, always: false)
+        #expect(service.task(created.id)?.approvedCeiling == .fullAccess)
+        clock.advance(by: 1800)
+        await service.tick()
+        #expect(runner.sent.count == 2)
+        service.shutdown()
+    }
+
+    /// A widened thread that stays within what the creator could do itself still runs, and the person's own task has
+    /// no ceiling.
+    @Test func runsWithinTheCeilingAndThePersonsOwnTasksAreNotHeld() async throws {
+        let breadths = Breadths()
+        breadths.values = [creator: .mode(.auto), destination: .mode(.ask)]
+        let (service, clock, runner, _, cautions) = try make(breadths)
+        runner.existing.insert(destination)
+        await service.start()
+        var agent = ScheduledTask(
+            name: "Agent", prompt: "p", rule: .interval(minutes: 30), directory: "/repo", destination: .thread(destination),
+            approval: .pending, createdBy: creator, created: start)
+        agent = try await service.create(agent)
+        try await service.approve(agent.id, digest: agent.definition.digest, always: false)
+        _ = try await service.create(
+            ScheduledTask(name: "Mine", prompt: "p", rule: .interval(minutes: 30), directory: "/repo", destination: .thread(destination), created: start))
+        breadths.values[destination] = .mode(.auto)
+        clock.advance(by: 1800)
+        await service.tick()
+        #expect(runner.sent.count == 2)
+        breadths.values[destination] = .unrestricted
+        clock.advance(by: 1800)
+        await service.tick()
+        #expect(runner.sent.count == 3, "only the person's own task is sent into the unrestricted thread")
+        #expect(cautions().count == 1)
+        service.shutdown()
+    }
+
+    /// A new-thread run whose effective breadth is above its ceiling: a task approved before the ceiling was recorded
+    /// (no mode: its threads have no rules, everything allowed) is checked against its creator's mode at its next run.
+    @Test func aTimedNewThreadRunBroaderThanItsCeilingIsRefused() async throws {
+        let breadths = Breadths()
+        breadths.values = [creator: .mode(.ask)]
+        let store = try ProjectionStore(location: .inMemory)
+        var legacy = ScheduledTask(
+            name: "Legacy", prompt: "p", rule: .interval(minutes: 30), directory: "/repo", approval: .approved, createdBy: creator, created: start)
+        legacy.nextRun = start.addingTimeInterval(1800)
+        #expect(legacy.approvedCeiling == nil && legacy.isActive)
+        try await store.saveSchedule(legacy)
+        let (service, clock, runner, _, cautions) = try make(breadths, store: store)
+        await service.start()
+        clock.advance(by: 1800)
+        await service.tick()
+        #expect(runner.counter == 0, "no thread is created")
+        #expect(failure(service.task(legacy.id))?.contains("new thread would run with no permission mode") == true)
+        #expect(service.task(legacy.id)?.approval == .pending)
+        #expect(cautions().count == 1)
+
+        // Declining the card pauses it rather than letting the refused run happen anyway.
+        let reverted = try await service.revertToApproved(legacy.id)
+        #expect(reverted?.enabled == false && reverted?.isActive == false)
+        clock.advance(by: 1800)
+        await service.tick()
+        #expect(runner.counter == 0)
+        service.shutdown()
+    }
+
+    /// The ceiling recorded at approval survives a relaunch (it is part of the saved task).
+    @Test func theApprovedCeilingIsSaved() async throws {
+        let breadths = Breadths()
+        breadths.values = [creator: .mode(.autoEdit), destination: .mode(.ask)]
+        let store = try ProjectionStore(location: .inMemory)
+        let (service, _, _, _, _) = try make(breadths, store: store)
+        await service.start()
+        let created = try await service.create(
+            ScheduledTask(
+                name: "Digest", prompt: "p", rule: .interval(minutes: 30), directory: "/repo", destination: .thread(destination),
+                approval: .approved, createdBy: creator, created: start))
+        service.shutdown()
+        #expect(try await store.schedules().first { $0.id == created.id }?.approvedCeiling == .autoEdit)
+    }
+}

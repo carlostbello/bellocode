@@ -305,7 +305,9 @@ task; the first one in a project waits for your approval on a card (Allow Once, 
 any later change an agent makes needs approval again. A task runs every N minutes, at a time on chosen weekdays in a
 time zone, or once; each run starts a new thread or sends a message to a thread, with the permission mode you approved.
 An agent cannot schedule a run broader than itself: a task without a mode ("Project default") counts as Full Access, and
-a task that messages a broader thread always shows you a card, even with Always in This Project.
+a task that messages a broader thread always shows you a card, even with Always in This Project. This is checked again
+before each timed run: if the thread an agent's task messages has since been given broader permissions than you
+approved, nothing is sent, the run shows as failed with the reason, and the task waits for you on a card (Deny pauses it).
 Settings ▸ Scheduled Tasks (Window ▸ Scheduled Tasks…, ⌃⌘E, or the menu bar item) lists tasks with their next and last
 run: edit, switch off, Run Now, Open Thread, or Delete (with Undo). Tasks run while BelloCode is open, even with no
 window; a run missed while the Mac slept or the app was closed is caught up once if the task allows it. Details:

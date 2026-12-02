@@ -90,7 +90,8 @@ public final class ExtrasHub {
         schedules.runner = self
         mergeRequests.host = self
         gitLabWork.host = self
-        schedules.needsApproval = { [weak self] task in await self?.raiseScheduleCard(task, requestedBy: nil) }
+        schedules.needsApproval = { [weak self] task, caution in await self?.raiseScheduleCard(task, requestedBy: nil, caution: caution) }
+        schedules.permissionBreadth = { [weak self] thread in await self?.core.permissionBreadth(thread) }
         schedules.defaultModel = { [weak self] task in await self?.scheduledRunModel(task) }
     }
 
@@ -360,10 +361,17 @@ public final class ExtrasHub {
         var detail: String
         if let approved = task.approved {
             let changes = approved.changes(to: current)
-            title = changes.isEmpty ? "Turn a scheduled task back on" : "Change a scheduled task"
-            detail = "“\(task.name)” (\(task.summary)\(Self.destinationText(task))). Approved before; an agent \(changes.isEmpty ? "turned it back on" : "changed it").\(by)"
-            if !changes.isEmpty { detail += "\n" + changes.joined(separator: "\n") }
-            detail += "\nDeny keeps the version you approved."
+            if changes.isEmpty && caution != nil {
+                // A timed run refused by the permission ceiling (V08): the same definition, now broader.
+                title = "Approve a scheduled task again"
+                detail = "“\(task.name)” (\(task.summary)\(Self.destinationText(task))). Approved before, at narrower permissions.\(by)"
+                detail += "\nDeny pauses it."
+            } else {
+                title = changes.isEmpty ? "Turn a scheduled task back on" : "Change a scheduled task"
+                detail = "“\(task.name)” (\(task.summary)\(Self.destinationText(task))). Approved before; an agent \(changes.isEmpty ? "turned it back on" : "changed it").\(by)"
+                if !changes.isEmpty { detail += "\n" + changes.joined(separator: "\n") }
+                detail += changes.isEmpty ? "\nDeny keeps it paused." : "\nDeny keeps the version you approved."
+            }
         } else {
             title = "Create a scheduled task"
             detail = "“\(task.name)”: \(task.summary)\(Self.destinationText(task)); agent \(task.agent ?? "default"), model \(task.model.map { "\($0.providerID)/\($0.modelID)" } ?? "default"), permission mode \(task.permissionMode?.rawValue ?? "default").\(by)\nPrompt: \(String(task.prompt.prefix(300)))"
