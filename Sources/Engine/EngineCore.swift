@@ -2591,6 +2591,12 @@ extension EngineCore {
         return PermissionBreadth(rules: info.permissions)
     }
 
+    /// The directory a session runs in, read from the server now; nil when it cannot be read (a session can be moved).
+    func serverSessionDirectory(_ id: SessionID) async -> String? {
+        guard let client = try? await currentClient(), let info = try? await client.session(id.rawValue) else { return nil }
+        return info.location.directory
+    }
+
     /// Transient text from the session's model and context (`session.generate`); history unchanged.
     func generate(_ sessionID: SessionID, prompt: String) async throws -> String {
         try await call { try await $0.generate(sessionID: sessionID.rawValue, prompt: prompt) }

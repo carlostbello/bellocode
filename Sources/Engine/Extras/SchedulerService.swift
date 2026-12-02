@@ -76,6 +76,10 @@ public final class SchedulerService {
     /// every destination a run acts in is read with it, never from a cached mode (R09), and a deferred retry checks the
     /// thread it created with it before sending there (W11). Unset: `permissionBreadth`.
     @ObservationIgnored var serverPermissionBreadth: (@MainActor (SessionID) async -> PermissionBreadth?)?
+    /// The directory a thread runs in now, read from the server; nil when it cannot be read
+    /// (`EngineCore.serverSessionDirectory`). A deferred retry reuses its thread only where it was created: a session can
+    /// be moved meanwhile (`POST /api/session/{id}/move`; V05). Unset (tests without a server): not checked.
+    @ObservationIgnored var serverThreadDirectory: (@MainActor (SessionID) async -> String?)?
     /// The model of a new-thread run whose task names none (Settings ▸ Models ▸ Delegated threads and scheduled tasks;
     /// nil: opencode's default, or the agent's own model).
     @ObservationIgnored public var defaultModel: (@MainActor (ScheduledTask) async -> ModelSelection?)?
@@ -687,12 +691,16 @@ public final class SchedulerService {
         case refuse(String)
     }
 
-    /// W11: whether a deferred retry may send into the thread it created for this occurrence, by that thread's rules read
-    /// from the server now (anything may have changed them while opencode was unreachable). The task's mode: reuse it.
-    /// Rules broader than the approved ceiling (an agent's task): refused, and the task asks for approval again, as for a
-    /// destination thread widened after its approval (V08). Other rules, or rules that cannot be read: a new thread, as
-    /// for a new dispatch; the old one receives nothing.
+    /// W11: whether a deferred retry may send into the thread it created for this occurrence, by that thread's location
+    /// and rules read from the server now (anything may have changed them while opencode was unreachable). Moved to
+    /// another directory, or a location that cannot be read: a new thread, as for a new dispatch, and the old one
+    /// receives nothing (V05). The task's mode: reuse it. Rules broader than the approved ceiling (an agent's task):
+    /// refused, and the task asks for approval again, as for a destination thread widened after its approval (V08).
+    /// Other rules, or rules that cannot be read: a new thread.
     private func reuseDecision(_ task: ScheduledTask, thread: SessionID) async -> ReuseDecision {
+        if let locate = serverThreadDirectory {
+            guard let directory = await locate(thread), Self.sameDirectory(directory, task.directory) else { return .createAnew }
+        }
         guard let read = serverPermissionBreadth ?? permissionBreadth else { return .reuse }
         guard let actual = await read(thread) else { return .createAnew }
         if let limit = await ceiling(task), PermissionCeiling.targetRank(actual) > limit.rank {
@@ -828,6 +836,12 @@ public final class SchedulerService {
     static func order(_ lhs: ScheduledTask, _ rhs: ScheduledTask) -> Bool {
         let comparison = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
         return comparison == .orderedAscending || (comparison == .orderedSame && lhs.id < rhs.id)
+    }
+
+    /// The same directory, symlinks and `.`/`..` resolved (the server may report the path it resolved).
+    static func sameDirectory(_ lhs: String, _ rhs: String) -> Bool {
+        func canonical(_ path: String) -> String { URL(filePath: path).resolvingSymlinksInPath().standardizedFileURL.path }
+        return lhs == rhs || canonical(lhs) == canonical(rhs)
     }
 
     static func runTitle(_ date: Date, timeZone: TimeZone) -> String {

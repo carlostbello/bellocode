@@ -378,6 +378,30 @@ struct SchedulerDispatchTests {
         }
     }
 
+    /// V05 (1.0.3 Astra re-verification, moved session): the thread a deferred run created is moved to another location
+    /// while opencode is unreachable. The retry reads where it runs now: moved (or unreadable), a new thread is created
+    /// in the task's project and the moved one receives nothing; still in place, it is reused.
+    @Test func aDeferredRetryDoesNotReuseAThreadMovedElsewhere() async throws {
+        for (label, moved, reuses) in [
+            ("in place", String?.some("/r"), true), ("in place, path spelt differently", "/r/./", true), ("moved", "/r-worktree", false),
+            ("unreadable", nil, false),
+        ] {
+            let clock = ManualWallClock(start)
+            let (service, runner, _) = try make(clock)
+            var directories: [SessionID: String] = [:]
+            service.serverThreadDirectory = { directories[$0] }
+            let task = try await service.create(once("Nightly", at: start.addingTimeInterval(60)))
+            await deferAfterCreating(service, runner, clock, task)
+            if let moved { directories[runner.created[0]] = moved }
+            clock.advance(by: service.deferralRetry)
+            await service.tick()
+            #expect(runner.created.count == (reuses ? 1 : 2), "\(label): threads created")
+            #expect(runner.deliveries.count == 1, "\(label): one delivery")
+            #expect(runner.deliveries.first?.thread == runner.created.last, "\(label): delivered to the thread in the task's project")
+            #expect(runner.launches.allSatisfy { $0.directory == "/r" }, "\(label): created in the task's project")
+        }
+    }
+
     /// An agent's task whose deferred thread was widened beyond the approved ceiling while opencode was unreachable: the
     /// retry sends nothing anywhere, records why, and the task asks for the person's approval again (V08's rule).
     @Test func aDeferredRetryIntoAThreadWidenedBeyondTheCeilingIsRefused() async throws {

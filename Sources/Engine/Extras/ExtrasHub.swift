@@ -96,6 +96,7 @@ public final class ExtrasHub {
         schedules.needsApproval = { [weak self] task, caution in _ = await self?.raiseScheduleCard(task, requestedBy: nil, caution: caution) }
         schedules.permissionBreadth = { [weak self] thread in await self?.core.permissionBreadth(thread) }
         schedules.serverPermissionBreadth = { [weak self] thread in await self?.core.serverPermissionBreadth(thread) }
+        schedules.serverThreadDirectory = { [weak self] thread in await self?.core.serverSessionDirectory(thread) }
         schedules.defaultModel = { [weak self] task in await self?.scheduledRunModel(task) }
     }
 

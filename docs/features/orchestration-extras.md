@@ -34,7 +34,9 @@ live (launch before the server is ready, a reconnect). A run that cannot reach o
 refused, 503) keeps its due occurrence (no record, a one-off stays enabled; `SchedulerService.deferred`) and is retried
 30 s later or on the next arm, sending into the thread it already created if it got that far (F12), but only while the task still asks for the same
 project, agent, model and mode and the thread exists; after such an edit the retry creates a new thread and the old one
-receives nothing (1.0.3 V05). Before reusing it the retry reads that thread's rules from the server: the task's
+receives nothing (1.0.3 V05). Before reusing it the retry reads where that thread runs now: moved to another location
+(`/api/session/{id}/move`) or unreadable, a new thread is created in the task's project and the moved one receives
+nothing (1.0.3 W14, V05 moved session). It also reads that thread's rules from the server: the task's
 mode reuses it; other rules (changed while opencode was unreachable) or rules that cannot be read get a new thread, as
 a new dispatch; rules broader than an agent task's approved ceiling send nothing, record why and ask for approval again
 (1.0.3 W12, W11 item 3; `SchedulerDispatchTests`); a rejection, timeout
