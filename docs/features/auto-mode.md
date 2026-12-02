@@ -127,7 +127,7 @@ Same project (including unrelated threads): **no approval**; a reason is require
 (server-side caller/target lookup; unattributed, deleted or archived targets refused; an idle target is reported, not
 stopped). Rate limits per caller (3/5 min) and per target (2/5 min); a thread an agent stopped cannot interrupt others for
 60 s (cascade cap); concurrent requests for one target are de-duplicated. Another project still asks
-(`bellocode_other_project`, escalated in Auto). Reported: requested `stop` vs actual `stopped|still_running|failed|not_running`
+(`bellocode_other_project`, escalated in Auto) in every mode but Full access, which allows it (FV05). Reported: requested `stop` vs actual `stopped|still_running|failed|not_running`
 plus the cascade report. The target gets `metadata.bellocode_interrupt` (`held: true`) and a parked
 `[BelloCode interrupt]` note; the caller's transcript shows "✕ Stopped “X”: reason · requested stop, stopped". The target's
 tray shows "Stopped by “Y”: reason. Its queued work is held until you resume." with Open Thread and **Resume** (⌃⌥⌘P):

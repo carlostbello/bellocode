@@ -89,9 +89,12 @@ confirm refuses to send until the mode is chosen again.
 Attribution: plugin tools get `sessionID` from the tool context; client-MCP calls from `_meta["ai.opencode/sessionID"]`
 (unattributed calls are refused). Own descendants: free. Same project: free, including `thread_interrupt` since
 Auto mode (docs/features/auto-mode.md): attributed, with a reason, rate-limited, shown in both threads, target held
-until Resume. Another project: every read/send/wait/interrupt asks (`bellocode_other_project`,
-"always" saves per project), and so do `thread_search` and `thread_list` with `scope: all` and `project_list` when they
-would show another project's threads (`thread_search` searches the caller's project by default; 1.0.3, F11).
+until Resume. Another project: every read/send/wait/interrupt goes through `bellocode_other_project`, and so do
+`thread_search` and `thread_list` with `scope: all` and `project_list` when they would show another project's threads
+(`thread_search` searches the caller's project by default; 1.0.3, F11). The thread's mode decides (1.0.3 W7, FV05):
+Ask and Auto-edit ask ("always" saves per project), Auto's policy always asks, and Full access (the default for new
+threads) and a thread without a mode allow it without a card, as T3 Code's full access does. The plugin's guidance and
+tool descriptions say so.
 **Permission-mode ceiling (1.0.3, F05, T3 Code's rule):** modes are ordered Ask < Auto-edit < Auto < Full access;
 `thread_send` and `thread_interrupt` on a thread whose mode is broader than the caller's ask the person first
 (`bellocode_broader_thread`, never saved: the plugin's evaluate hook turns any allow into ask, and Auto always escalates

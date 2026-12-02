@@ -165,7 +165,9 @@ treats it like Full Access.
 
 **Agents and broader threads.** An agent cannot quietly drive a thread whose permissions are broader than its own: a
 message to it, a stop, a queue steer, a scheduled message into it, or Run Now of such a scheduled task asks you first or
-is refused. A thread with no mode counts as Full Access here.
+is refused. A thread with no mode counts as Full Access here. Reading, listing, messaging or stopping another
+project's threads asks you in Ask, Auto-Accept Edits and Auto; in Full Access (and a thread with no mode) it is allowed
+without asking.
 
 **Approvals and questions** appear above the composer and are counted in the sidebar, including those from child
 agents. Allow Once (⌥⌘Y), Always Allow (⇧⌥⌘Y, saved for the project), Deny or Dismiss (⌥⌘N, optionally with a note),

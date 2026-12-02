@@ -412,7 +412,9 @@ export default {
       source: { type: "tool", messageID: tool.messageID, id: tool.id },
     })
 
-    /** Asks the user (approval card) before an agent sees or acts on other projects' threads (`directories`). */
+    /** Asks the user (approval card) before an agent sees or acts on other projects' threads (`directories`). The
+     *  session's rules decide: Ask and Auto-edit name it `ask`, Auto's policy asks, Full access (and no rules) allows it
+     *  without a card, as T3 Code does (FV05). */
     const assertOtherProjects = async (tool: ToolContext, directories: string[], action: string, threadID?: string) => {
       await ctx.permission.assert({
         ...invocation(tool),
@@ -911,7 +913,7 @@ export default {
       },
       {
         name: "thread_list",
-        description: "List threads: this project's (default) or all projects' (asks the user first when other projects' threads would be shown), newest first, with their state.",
+        description: "List threads: this project's (default) or all projects' (asks the user first when other projects' threads would be shown, unless this thread runs in Full access), newest first, with their state.",
         input: obj({
           scope: oneOf(["project", "all"], "project (default) or all."),
           includeChildren: bool("Include child tasks (default false)."),
@@ -936,7 +938,7 @@ export default {
       },
       {
         name: "thread_search",
-        description: "Search thread titles in this project (default) or in every project (scope all; asks the user first when other projects' threads match).",
+        description: "Search thread titles in this project (default) or in every project (scope all; asks the user first when other projects' threads match, unless this thread runs in Full access).",
         input: obj(
           {
             query: str("Words in the title."),
@@ -959,7 +961,7 @@ export default {
       },
       {
         name: "project_list",
-        description: "List the projects that have threads, with their directories and thread counts. Asks the user first when it would show other projects.",
+        description: "List the projects that have threads, with their directories and thread counts. Asks the user first when it would show other projects, unless this thread runs in Full access.",
         input: obj({}),
         execute: async (_input: any, tool: ToolContext) => {
           const caller = await get(tool.sessionID)
@@ -1078,7 +1080,7 @@ export default {
         description: [
           "Stop another thread's current run and its child tasks, with a reason. In this project it runs without asking:",
           "it is attributed to you and shown in both threads, and the stopped thread's queued work is held until the user resumes it.",
-          "A thread in another project needs the user's approval. Rate-limited; use it only when that thread is doing harmful or conflicting work.",
+          "A thread in another project needs the user's approval unless this thread runs in Full access. Rate-limited; use it only when that thread is doing harmful or conflicting work.",
         ].join(" "),
         input: obj(
           { threadID: str("Thread to stop."), reason: str("Why, in one sentence. Shown to the user in both threads.") },

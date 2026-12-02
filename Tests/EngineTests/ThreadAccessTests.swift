@@ -328,6 +328,10 @@ struct PermissionCeilingRealBinaryTests {
             #expect(free.effect == .allow, "\(action) for a thread without a mode: \(free.effect)")
         }
         #expect(await engine.core.permissionBreadth(none.id) == .unrestricted)
+        // FV05: Full access reaches other projects without a card (the guidance says so); Ask asks.
+        let otherProject = PermissionCreateRequest(action: "bellocode_other_project", resources: ["/elsewhere"], save: [])
+        #expect(try await client.evaluatePermission(sessionID: full.id.rawValue, otherProject).effect == .allow)
+        #expect(try await client.evaluatePermission(sessionID: ask.id.rawValue, otherProject).effect == .ask)
         #expect(await engine.core.permissionBreadth(ask.id) == .mode(.ask))
 
         func call(_ tool: String, _ arguments: [String: OpenCodeKit.JSONValue], as caller: SessionID) async -> ClientMCPResult {

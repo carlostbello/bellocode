@@ -224,7 +224,8 @@ export type Scope = "self" | "descendant" | "same_project" | "other_project"
 
 /**
  * How `target` relates to `caller`. `ancestors(target)` is the target's ancestor chain (parent first). Agents act freely
- * on their own descendants and on threads of their own project; other projects need the user's approval.
+ * on their own descendants and on threads of their own project; other projects need the user's approval, except in Full
+ * access (and for a thread without a permission mode), which opencode lets do everything (FV05).
  */
 export function scopeOf(caller: SessionLike, target: SessionLike, targetAncestors: readonly SessionLike[]): Scope {
   if (caller.id === target.id) return "self"
@@ -322,7 +323,7 @@ export function guidance(input: { readonly depth: number; readonly limits: Limit
       ? "- delegate_task starts a child agent on a self-contained task (give it all context). You are woken with a <subagent> report when it finishes: do not poll, sleep or wait in a loop. task_status / task_cancel manage it; thread_send to the child sends a follow-up."
       : "- You cannot delegate further (depth limit). Do the work yourself.",
     "- create_threads fans work out into new top-level threads the user sees in the sidebar.",
-    "- thread_list, thread_search, thread_read, thread_send, thread_wait, thread_interrupt work with other threads of this project; other projects need the user's approval, and so does sending to or stopping a thread whose permission mode is broader than yours. thread_interrupt needs a reason, is shown to the user in both threads and is rate-limited.",
+    "- thread_list, thread_search, thread_read, thread_send, thread_wait, thread_interrupt work with other threads of this project; other projects need the user's approval unless this thread runs in Full access, and sending to or stopping a thread whose permission mode is broader than yours always does. thread_interrupt needs a reason, is shown to the user in both threads and is rate-limited.",
     "- send_to_user shows the user something they must read now (a draft, a decision, a summary).",
     "Use these only when parallel or separate work clearly helps; small tasks are faster done directly.",
     ...extrasGuidance,
