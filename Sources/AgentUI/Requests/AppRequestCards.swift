@@ -18,6 +18,7 @@ extension PendingRequestStackModel {
     public func respond(_ request: AppRequest, _ response: AppRequestResponse) async {
         guard !source.submittingRequestIDs.contains(request.id) else { return }
         await source.respond(to: request, response)
+        noteReplyOutcome(request.id)
         requestsChanged()
     }
 
@@ -92,7 +93,7 @@ struct SecretRequestCard: View {
                         .accessibilityLabel("How the value is used")
                 }
                 modeDetail
-                if let error = model.replyError, !submitting { ReplyErrorLabel(text: error) }
+                if let error = model.replyError(for: request.id), !submitting { ReplyErrorLabel(text: error) }
                 HStack(spacing: DS.Space.s8) {
                     Spacer(minLength: DS.Space.s8)
                     if submitting { SubmittingIndicator(text: "Saving…") }
@@ -196,6 +197,9 @@ struct AppApprovalCard: View {
     let request: AppRequest
     let approval: AppApproval
     let count: Int
+    /// Focus starts on Deny, as on a permission card, so a stray Space or Return never approves (NEON-16).
+    enum Focus: Hashable { case deny, always, once }
+    @FocusState private var focus: Focus?
 
     var body: some View {
         let submitting = model.isSubmitting(.app(request))
@@ -219,7 +223,7 @@ struct AppApprovalCard: View {
                     .font(.ds(.label))
                     .foregroundStyle(SwiftUI.Color.ds.text3)
                     .fixedSize(horizontal: false, vertical: true)
-                if let error = model.replyError, !submitting { ReplyErrorLabel(text: error) }
+                if let error = model.replyError(for: request.id), !submitting { ReplyErrorLabel(text: error) }
                 HStack(spacing: DS.Space.s8) {
                     Spacer(minLength: DS.Space.s8)
                     if submitting { SubmittingIndicator() }
@@ -229,6 +233,7 @@ struct AppApprovalCard: View {
                     .buttonStyle(DSButtonStyle(.outline, hint: AgentShortcut.deny.display))
                     .keyboardShortcut(.deny)
                     .help(denyHelp)
+                    .focused($focus, equals: .deny)
                     if approval.allowsAlways {
                         Button(alwaysTitle) {
                             Task { await model.respond(request, .approve(always: true)) }
@@ -236,18 +241,21 @@ struct AppApprovalCard: View {
                         .buttonStyle(DSButtonStyle(.outline, hint: AgentShortcut.allowAlways.display))
                         .keyboardShortcut(.allowAlways)
                         .help(scopeText)
+                        .focused($focus, equals: .always)
                     }
                     Button("Allow Once") {
                         Task { await model.respond(request, .approve(always: false)) }
                     }
                     .buttonStyle(DSButtonStyle(.primary, hint: AgentShortcut.allowOnce.display))
                     .keyboardShortcut(.allowOnce)
+                    .focused($focus, equals: .once)
                 }
                 .disabled(submitting)
             }
             .padding(.leading, DS.Size.iconBox + DS.Space.s8)
         }
         .focusSection()
+        .defaultFocus($focus, .deny)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Approval needed: \(approval.title)")
     }

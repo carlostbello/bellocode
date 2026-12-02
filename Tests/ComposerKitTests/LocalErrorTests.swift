@@ -29,3 +29,18 @@ import Testing
         window.close()
     }
 }
+
+/// NEON-16: the message field's VoiceOver help names the send key the person chose.
+@MainActor
+@Suite struct ComposerAccessibilityHelpTests {
+    @Test func helpFollowsTheSendKey() {
+        _ = NSApplication.shared
+        let composer = ComposerViewController(configuration: ComposerConfiguration())
+        _ = composer.view
+        #expect(composer.textView.accessibilityHelp()?.hasPrefix("Return sends.") == true)
+        var configuration = composer.configuration
+        configuration.sendKey = .commandReturn
+        composer.configuration = configuration
+        #expect(composer.textView.accessibilityHelp()?.hasPrefix("Command-Return sends. Return adds a line.") == true)
+    }
+}

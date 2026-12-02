@@ -288,6 +288,28 @@ struct PendingRequestStackModelTests {
         #expect(source.appResponses.count == 2)
     }
 
+    /// NEON-16: a card shows only its own reply's failure, never an unrelated thread error (an earlier failed send).
+    @Test func aReplyErrorBelongsToItsRequestOnly() async {
+        let source = FakeSource()
+        source.lastError = .failed("An earlier send failed")
+        let approval = AppRequest(
+            id: "app_ap_1", sessionID: SessionID("ses_parent"),
+            kind: .approval(AppApproval(action: .gitPush, title: "Push", detail: "origin main", scope: "/p", subjectID: "s")),
+            received: Timestamp(milliseconds: 1))
+        source.pendingRequests = [permission("per_1"), .app(approval)]
+        let model = PendingRequestStackModel(source: source, announce: { _ in })
+        #expect(model.replyError(for: "per_1") == nil, "the thread's earlier error is not this card's")
+        #expect(model.replyError(for: "app_ap_1") == nil)
+        source.failAppResponses = true
+        await model.respond(approval, .approve(always: false))
+        #expect(model.replyError(for: "app_ap_1") == EngineError.failed("save failed").userMessage)
+        #expect(model.replyError(for: "per_1") == nil, "another card's failure stays on that card")
+        source.failAppResponses = false
+        source.lastError = nil
+        await model.respond(approval, .approve(always: false))
+        #expect(model.replyError(for: "app_ap_1") == nil, "resolved: its error is gone")
+    }
+
     func permission(_ id: String, session: String = "ses_parent", action: String = "shell") -> PendingRequest {
         .permission(PermissionRequest(
             id: PermissionRequestID(id), sessionID: SessionID(session), action: action, resources: ["ls"],

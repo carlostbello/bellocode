@@ -124,7 +124,7 @@ enum Scenarios {
         guard case .permission(let edit)? = thread.pendingRequests.first else { throw DemoFailure(description: "edit request missing") }
         await h.server.injectHTTPFault(.status(500, method: "POST", pathPrefix: "/api/session/\(sid)/permission/\(edit.id.rawValue)"))
         await model.reply(.once, to: edit)
-        try check(thread.pendingRequests.count == 1 && model.replyError != nil, "a failed reply keeps the request and shows why")
+        try check(thread.pendingRequests.count == 1 && model.replyError(for: edit.id.rawValue) != nil, "a failed reply keeps the request and shows why")
         try await snapshots.capture("requests-reply-failed", width: 720) { PendingRequestStackView(model: model) }
         await model.reply(.once, to: edit)
         try await waitFor("retry succeeded") { thread.pendingRequests.isEmpty }

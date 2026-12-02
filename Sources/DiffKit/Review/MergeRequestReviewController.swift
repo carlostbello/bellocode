@@ -51,7 +51,8 @@ public final class MergeRequestReviewController: NSViewController, DiffViewContr
         titles.spacing = 0
         let spacer = NSView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
-        refreshButton.toolTip = "Refresh (⌘R in the review)"
+        // No ⌘R here: it is the browser's Reload, and the review binds no key for it (NEON-16).
+        refreshButton.toolTip = "Refresh Diff"
         let toolbar = NSStackView(views: [backButton, titles, spacer, refreshButton, discardButton, submitButton])
         toolbar.spacing = DS.Space.s6
         toolbar.alignment = .centerY

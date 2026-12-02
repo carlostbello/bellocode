@@ -165,6 +165,7 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         installContextLine()
 
         controller.sendKey = configuration.sendKey
+        textView.setAccessibilityHelp(Self.accessibilityHelp(sendKey: configuration.sendKey))
         controller.draftSaveDelay = configuration.draftSaveDelay
         controller.currentDraft = { [weak self] in self?.currentDraft() ?? .empty }
         controller.applyDraft = { [weak self] draft in self?.apply(draft) }
@@ -214,7 +215,6 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         textView.smartInsertDeleteEnabled = false
         textView.isContinuousSpellCheckingEnabled = configuration.spellChecking != .off
         textView.setAccessibilityLabel("Message")
-        textView.setAccessibilityHelp("Return sends. Shift-Return adds a line. Type @ to mention a file or / for a command.")
         applyTextStyle(to: textView)
         return textView
     }
@@ -361,7 +361,17 @@ public final class ComposerViewController: NSViewController, NSMenuItemValidatio
         strip.chipViews.forEach { $0.needsDisplay = true }
     }
 
+    /// VoiceOver help for the message field, from the send-key setting (NEON-16).
+    static func accessibilityHelp(sendKey: SendKey) -> String {
+        let keys = switch sendKey {
+        case .returnKey: "Return sends. Shift-Return adds a line."
+        case .commandReturn: "Command-Return sends. Return adds a line."
+        }
+        return keys + " Type @ to mention a file or / for a command."
+    }
+
     private func applyConfiguration() {
+        textView?.setAccessibilityHelp(Self.accessibilityHelp(sendKey: configuration.sendKey))
         controller.sendKey = configuration.sendKey
         controller.draftSaveDelay = configuration.draftSaveDelay
         completion.providers = configuration.completionProviders
