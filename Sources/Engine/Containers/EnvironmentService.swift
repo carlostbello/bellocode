@@ -154,8 +154,16 @@ public final class EnvironmentService {
     @ObservationIgnored var mcpEverRegistered: [String: Set<String>] = [:]
     @ObservationIgnored var mcpSyncRunning: Set<String> = []
     @ObservationIgnored var mcpSyncPending: Set<String> = []
-    /// Consecutive syncs per location that left a removal unconfirmed (retry backoff).
+    /// Consecutive syncs per project that left a removal unconfirmed (retry backoff).
     @ObservationIgnored var mcpRemovalAttempts: [String: Int] = [:]
+    /// Names whose removal opencode has not confirmed yet, per location (the project's `mcpPendingRemoval` is their union).
+    @ObservationIgnored var mcpRemovalPending: [String: Set<String>] = [:]
+    /// The thread locations the app serves, ranked (`setThreadLocations`), and the project folder owning each one that is
+    /// not itself a project folder.
+    @ObservationIgnored var threadLocations: [String] = []
+    @ObservationIgnored var threadLocationOwners: [String: String] = [:]
+    /// Thread locations (not the project folder) where a project's servers are registered or being removed.
+    @ObservationIgnored var mcpExtraLocations: [String: Set<String>] = [:]
     /// Delay before retrying an unconfirmed removal after `attempt` failures (tests shorten it).
     @ObservationIgnored var mcpRemovalRetryDelay: @Sendable (Int) -> Duration = { attempt in .seconds(min(60, 1 << min(attempt, 6))) }
     @ObservationIgnored var serviceForwarders: [String: [String: PortForwarder]] = [:]

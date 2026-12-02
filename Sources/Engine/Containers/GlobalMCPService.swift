@@ -416,7 +416,9 @@ extension EnvironmentService {
             for directory in directories { try? await client.removeMCPServer(server.name, directory: directory) }
         }
         for directory in directories { registeredMCP[directory]?[server.name] = nil }
-        for model in models.values where directories.contains(model.directory) || projectsInUse.contains(model.directory) { syncMCPServers(model) }
+        for model in models.values where projectsInUse.contains(model.directory) || mcpLocations(model).contains(where: directories.contains) {
+            syncMCPServers(model)
+        }
     }
 
     /// The server's recent error output (image: the helper's bounded log; stack: its services' logs; remote: none).

@@ -80,13 +80,14 @@ public enum MCPRouting {
     }
 
     /// The local-server config BelloCode sends for a project server: the routed command, the server's environment
-    /// (non-secret values; forwarded into the exec), and the project as working directory.
+    /// (non-secret values; forwarded into the exec), and the working directory (the project, or the location it is
+    /// registered for, such as a worktree: the helper runs it there when the project's container mounts that folder).
     public static func projectServerConfig(helper: String, project: String, argv: [String], environment: [String: String],
-                                           timeoutMilliseconds: Int? = nil) -> JSONValue {
+                                           timeoutMilliseconds: Int? = nil, cwd: String? = nil) -> JSONValue {
         var config: [String: JSONValue] = [
             "type": .string("local"),
             "command": .array(routedCommand(helper: helper, project: project, argv: argv).map(JSONValue.string)),
-            "cwd": .string(project),
+            "cwd": .string(cwd ?? project),
         ]
         if !environment.isEmpty { config["environment"] = .object(environment.mapValues(JSONValue.string)) }
         if let timeoutMilliseconds { config["timeout"] = .object(["startup": .number(Double(timeoutMilliseconds))]) }
