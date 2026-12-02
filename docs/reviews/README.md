@@ -32,8 +32,21 @@ fixed before the next release unless this index says otherwise.
 | [v1.0.2-glm-final-verification.md](v1.0.2-glm-final-verification.md) | 2026-11-24 | `1dc68ff` | GR3-01 closed; publication scan of the history; R6-01 confirmed | Hold on R6-01 only. R6-01 fixed (below); the BSD `uniq` residual fixed; the snapshot count corrected |
 | [v1.0.2-astra-r6-check.md](v1.0.2-astra-r6-check.md) | 2026-11-24 | `1dc68ff` | AV2-02, R5-01, R5-02 closed; R6-01 (new); documentation | Hold. R6-01 fixed: a refused review comment keeps its editor and text, and marks no line. The feature note's Retry, Edit in Composer and first-send statements qualified; two first-send cases listed below |
 | [v1.0.2-neon-final-verification.md](v1.0.2-neon-final-verification.md) | 2026-11-24 | `60499dc` | Full-app flows and public docs; NV3-01 (crash) | Hold on NV3-01 only. Fixed: a new-thread draft whose window closed while its first send was creating the thread no longer traps. Astra confirmed R6-01 closed at `60499dc` with no new blocker (in its reply; no report was filed). GLM then confirmed R6-01, NV3-01 and the BSD `uniq` fix closed at the `v1.0.2` tag (`3f2cb19`), with nothing in the new commits to remove from the public history (also in its reply) |
+| [v1.0.2-astra-review-and-parity.md](v1.0.2-astra-review-and-parity.md) | 2026-12-01 | `8a46fa4` | A01–A23: 2 blocker, 15 major, 6 minor; T3 Code parity study | All fixed in 1.0.3 (W1–W6, then the verification rounds below). The parity backlog is planned for 1.1 |
+| [v1.0.2-neon-review-and-parity.md](v1.0.2-neon-review-and-parity.md) | 2026-12-01 | `8a46fa4` | NEON-01–17: 7 major, 10 minor; T3 Code parity study | Fixed in 1.0.3 (W5); NEON-03 not reproducible on this macOS and hardened anyway; NEON-12's Steer Now on a parked steer item left hidden (a no-op in opencode) |
+| [v1.0.2-fable-review-and-parity.md](v1.0.2-fable-review-and-parity.md) | 2026-12-01 | `8a46fa4` | F01–F13: 1 blocker, 5 major, 7 minor; T3 Code parity study | All fixed in 1.0.3 (W1, W2, W5, W6, then W7) |
+| [v1.0.3-neon-verification.md](v1.0.3-neon-verification.md) | 2026-12-01 | `ccf5979` | NEON-01–17 status; NV4-01–04 (minor) | Ready to tag. NV4-01–04 fixed in `2c4a889`; agent-initiated steers showing Steering early was later fixed with V12 |
+| [v1.0.3-fable-verification.md](v1.0.3-fable-verification.md) | 2026-12-01 | `ccf5979` | F01, F05, F09 partly; FV01 (blocker), FV02 (major), FV03–FV06 | Hold. Fixed in W7 |
+| [v1.0.3-astra-verification.md](v1.0.3-astra-verification.md) | 2026-12-01 | `2c4a889` | A01–A23 status; V01 (blocker), V02–V13 (major), V12, V14, V15 | Hold. Fixed in W7–W10 and `b184f9f` (V11) |
+| [v1.0.3-fable-reverification.md](v1.0.3-fable-reverification.md) | 2026-12-01 | `713cecb` | FV status; R01 (major), R02–R08 | Hold. Fixed in W12; the run ended at its usage limit after writing the report |
+| [v1.0.3-astra-reverification.md](v1.0.3-astra-reverification.md) | 2026-12-02 | `713cecb` | V/A status; R1–R15 | Hold. Fixed in W11, W13 and W14 |
+| [v1.0.3-fable-release-gate.md](v1.0.3-fable-release-gate.md) | 2026-12-02 | `4b3a8a4` | R01–R08 and earlier IDs fixed; G01–G05 (minor) | Tag. G01–G05 accepted as known limitations (release notes) |
+| [v1.0.3-astra-release-gate.md](v1.0.3-astra-release-gate.md) | 2026-12-02 | `4b3a8a4` | B1–B4 (release blockers); L1–L9 | Hold. B1–B4 fixed in W15 and W16; L1–L9 accepted as known limitations, L7 and L8 being test flakiness |
+| [v1.0.3-astra-blocker-recheck.md](v1.0.3-astra-blocker-recheck.md) | 2026-12-02 | `e7eef8f` | B3 (timed), B4 closed; B1, B2, manual-run history and a nested shared project open | Hold. Fixed in W16 |
+| [v1.0.3-astra-final-recheck.md](v1.0.3-astra-final-recheck.md) | 2026-12-02 | `ca963f3` | All eight blocker reproductions closed; three adjacent cases | Fixed in W17 on the owner's decision to ship after tests, without another review round |
 
-The fixes after 1.0.1 are summarised by area in [RELEASE-NOTES.md](../RELEASE-NOTES.md#102-2026-11-24).
+The fixes after 1.0.1 are summarised by area in [RELEASE-NOTES.md](../RELEASE-NOTES.md#102-2026-11-24); those after
+1.0.2, with the limitations accepted for 1.0.3, in [RELEASE-NOTES.md](../RELEASE-NOTES.md#103-2026-12-02).
 
 ## Open items
 
