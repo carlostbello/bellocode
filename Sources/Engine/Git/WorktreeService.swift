@@ -352,7 +352,9 @@ public struct WorktreeService: Sendable {
     /// submodules keep their repositories in its admin folder is always refused, `force` or not
     /// (`WorktreeError.submoduleRepositories`, nothing touched): `git worktree remove` deletes that folder (B1). That is
     /// decided from the admin folder, never from the checkout, so a missing or moved checkout is refused the same way;
-    /// when the admin folder cannot be identified, removal is refused (`WorktreeError.adminFolderUnknown`).
+    /// when the admin folder cannot be identified, removal is refused (`WorktreeError.adminFolderUnknown`). A checkout
+    /// that is clean now is removed without `--force` even when `force` is set, so Git refuses it as it refuses an
+    /// unforced Remove (for example one holding an embedded submodule repository); `--force` follows a hold only.
     public func remove(directory: String, projectDirectory: String, deleteBranch: Bool, force: Bool) async throws -> RemovedWorktree {
         let project = GitRepository(directory: projectDirectory, runner: runner)
         let known = try await project.worktrees()
@@ -391,7 +393,12 @@ public struct WorktreeService: Sendable {
         do {
             // The worktree's folder lies outside the project: name it as a place git may write (delete) in.
             let remover = GitRepository(directory: projectDirectory, runner: runner, writableRoots: [entry.path])
-            _ = try await remover.git(["worktree", "remove"] + (force ? ["--force"] : []) + [entry.path], timeout: .seconds(120))
+            // `--force` only once the working tree is held: then nothing but the `.git` link is left for Git to delete.
+            // A caller's `force` is consent to hold files, never to let Git delete what the hold does not contain: a
+            // clean checkout keeps Git's own refusal (a populated submodule whose `.git` is a folder in the checkout,
+            // with commits of its own), whatever `force` says. Redo passes the original `force`, so it gets exactly
+            // the checks and the hold of Remove (1.0.3 W17).
+            _ = try await remover.git(["worktree", "remove"] + (held != nil ? ["--force"] : []) + [entry.path], timeout: .seconds(120))
         } catch {
             if let held { try? putBack(held, into: entry.path) }
             throw error
