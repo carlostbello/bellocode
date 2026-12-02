@@ -99,7 +99,7 @@ extension ExtrasHub {
         let subject = AppRequest.makeID("gps")
         pendingGitPushes[subject] = pending
         let title = force ? "Force push \(plan.branch) (rewrites origin/\(plan.branch))" : "Push \(plan.branch) to origin"
-        await core.putAppRequest(
+        try await core.putAppRequest(
             AppRequest(
                 id: AppRequest.makeID("gps"), sessionID: caller.sessionID,
                 kind: .approval(AppApproval(

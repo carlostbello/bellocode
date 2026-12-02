@@ -127,7 +127,12 @@ extension Engine {
                     detail: "Service: \(service)\nProject: \(model.directory)\nThe container restarts (recreated if its definition changed); its data volumes are kept.",
                     scope: model.directory, subjectID: id, allowsAlways: true, digest: SHA256Hex.of(model.directory + "\n" + service))),
                 received: .now)
-            await core.putAppRequest(request)
+            do {
+                try await core.putAppRequest(request)
+            } catch {
+                pendingServiceRestarts[id] = nil
+                return .error(ExtrasError.message(error))
+            }
             return ClientMCPResult(text: "Asked the user to approve restarting “\(service)” (a card shows it). If they allow it, it restarts and you are woken with the result. End your turn now.")
         default:
             return .error("Unknown tool \(call.tool).")

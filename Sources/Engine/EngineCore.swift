@@ -150,6 +150,8 @@ actor EngineCore {
         var cacheWritesDropped = 0
         /// Times the app request rows waiting to be written were compacted into a snapshot (A16).
         var appRequestWritesCompacted = 0
+        /// New app requests refused because `openAppRequestLimit` were open (A16).
+        var appRequestsRefused = 0
         var duplicatesDropped = 0
         /// Events fully reduced and committed (after `events`, which counts receipt).
         var eventsApplied = 0
@@ -2458,9 +2460,23 @@ actor EngineCore {
 // MARK: - App requests (docs/features/orchestration-extras.md)
 
 extension EngineCore {
+    /// Open app requests at most (A16, rule 5). The open set is otherwise unbounded (agents raise cards, and a
+    /// producer's own cap forgets a subject without closing its card), and a write failure copies every open card into
+    /// the retry batch. Kept below `appRequestWriteLimit`, so a compacted batch is always below the compaction
+    /// threshold again and compaction runs at most once per that many changes, never on each.
+    static let openAppRequestLimit = 128
+
     /// Adds one of BelloCode's own requests (secret, app approval) to the pending set: pinned in the thread, counted in
-    /// "Needs you", persisted like the others (no value is ever in it) and kept across resyncs.
-    func putAppRequest(_ request: AppRequest) {
+    /// "Needs you", persisted like the others (no value is ever in it) and kept across resyncs. A new request past
+    /// `openAppRequestLimit` is refused with a reason the caller passes on (the card is not raised, nothing is
+    /// dropped); replacing an open request by its ID is always accepted.
+    func putAppRequest(_ request: AppRequest) throws {
+        if pipeline.state.pending[request.id] == nil,
+           pipeline.state.pending.values.reduce(0, { $0 + ($1.isAppOwned ? 1 : 0) }) >= Self.openAppRequestLimit
+        {
+            statistics.appRequestsRefused += 1
+            throw ExtrasError("\(Self.openAppRequestLimit) requests are already waiting for the person, so this one was not shown. Nothing was done; end your turn and say what you need.")
+        }
         var reduction = Reduction()
         pipeline.state.putPending(.app(request), into: &reduction)
         commitAppRequestChange(reduction)

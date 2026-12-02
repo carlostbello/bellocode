@@ -160,7 +160,7 @@ extension ExtrasHub {
         if caller.permissionMode == .fullAccess, own {
             return ClientMCPResult(text: try await executeGitLabWrite(pending))
         }
-        await raiseGitLabCard(pending, title: "Add a draft review comment", detail: detail, scope: "\(ref.instance) · \(ref.projectPath)")
+        try await raiseGitLabCard(pending, title: "Add a draft review comment", detail: detail, scope: "\(ref.instance) · \(ref.projectPath)")
         return ClientMCPResult(text: "Asked the user to approve this draft comment (a card shows it). Nothing was saved yet; it will be a draft only, never published by you. You are woken with the result; end your turn now.")
     }
 

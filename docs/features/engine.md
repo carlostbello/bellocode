@@ -66,7 +66,11 @@ a write is slow, newer writes coalesce into one pending batch (one entry per row
 (retried with `writeRetryBackoff` until they succeed; `storage == .writeFailing`, "Not saving" in the toolbar) and
 retries opencode cache rows three times before dropping them for a resync. App-owned rows stay bounded while writes
 fail (A16): thread state and projects are one row each, and once more than 256 app request writes and deletions are
-waiting they become one snapshot of the open app requests (`replaceAllAppRequests`), so answered requests do not pile up. Streamed text is persisted when a block
+waiting they become one snapshot of the open app requests (`replaceAllAppRequests`), so answered requests do not pile up.
+The open set is bounded at admission (1.0.3): at most 128 open app requests (`EngineCore.openAppRequestLimit`); a new
+card past that is refused and the agent's tool call says why (nothing is shown or done), while replacing an open card is
+always accepted. 128 is below the 256 threshold, so a snapshot always leaves room and compaction runs at most once per
+128 changes, never on every change. Streamed text is persisted when a block
 ends, on eviction from the 2,048-message memory cache, and at `stop()` (which retries a failing write three times).
 
 ## Sync and coalescing rules
