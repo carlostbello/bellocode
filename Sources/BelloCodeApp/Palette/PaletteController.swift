@@ -64,7 +64,13 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     var loadTodos: (MainWindowController) async -> [PaletteCandidate]? = { await PaletteSourceBuilder.refreshTodos(window: $0) }
     private var messageGroups: [ThreadSearchGroup] = []
     private var messageQuery = ""
-    private var fileQueryDirectory: String?
+    /// The file search last scheduled (directory and text). Results call `refresh`, which asks for the same search
+    /// again; this makes that a no-op instead of a new request (NEON-01).
+    private var fileQuery: FileQuery?
+    private struct FileQuery: Equatable {
+        let directory: String
+        let text: String
+    }
     private var previousResponder: NSResponder?
     private weak var previousWindow: NSWindow?
     private var status: String?
@@ -75,6 +81,8 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     /// keystroke) and items listed by the last local refresh.
     private(set) var sourceBuilds = 0
     private(set) var lastRankedItems = 0
+    /// File searches started (tests: one per distinct query, never one per result).
+    private(set) var fileSearches = 0
 
     static let width: CGFloat = DS.Size.paletteWidth
     static let maxListHeight: CGFloat = 380
@@ -201,7 +209,7 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
         messageGroups = []
         messageQuery = ""
         status = nil
-        fileQueryDirectory = currentDirectory
+        fileQuery = nil
         field.placeholderString = mode.placeholder
         field.stringValue = query
         refresh(selectFirst: true)
@@ -234,6 +242,7 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     func hide(restoreFocus: Bool = true) {
         guard panel.isVisible else { return }
         fileTask?.cancel()
+        fileQuery = nil
         messageTask?.cancel()
         todoTask?.cancel()
         panel.orderOut(nil)
@@ -332,9 +341,15 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
     }
 
     private func scheduleFileSearch(_ text: String) {
+        let request = currentDirectory.flatMap { text.isEmpty ? nil : FileQuery(directory: $0, text: text) }
+        // The same search is pending or answered: keep it (its results call refresh, which lands here again).
+        guard request == nil || request != fileQuery else { return }
         fileTask?.cancel()
-        guard let window, let directory = currentDirectory, !text.isEmpty else { return }
+        fileQuery = request
+        guard let window, let request else { return }
+        let directory = request.directory
         let engine = window.workspace.engine
+        fileSearches += 1
         fileTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(80))
             guard !Task.isCancelled else { return }
@@ -344,6 +359,8 @@ final class PaletteController: NSObject, NSTableViewDataSource, NSTableViewDeleg
                 self.sources.files = PaletteSourceBuilder.fileItems(paths, directory: directory)
                 self.status = nil
                 self.refresh(selectFirst: false)
+                // The list grew or shrank: fit the panel to it, as message results do.
+                self.position(over: self.window?.window)
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 self.status = "Files are unavailable: \((error as? EngineError)?.userMessage ?? "the server did not answer")"

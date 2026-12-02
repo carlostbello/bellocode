@@ -315,6 +315,36 @@ final class RecordingDelivery: NotificationDelivering {
         palette.hide()
     }
 
+    /// NEON-01: a file search's results refresh the list without starting the same search again (no request loop),
+    /// and the panel grows to show them.
+    @Test func paletteFileSearchRunsOncePerQueryAndFitsItsResults() async throws {
+        let shell = try await Shell.start()
+        defer { Task { await shell.stop() } }
+        let controller = shell.controller
+        let palette = controller.palette
+        palette.loadTodos = { _ in [] }
+        let ids = threads(shell)
+        try #require(!ids.isEmpty)
+        #expect(await shell.driver.select(.thread(ids[0])))
+        shell.driver.perform(.quickOpen)
+        let searches = palette.fileSearches
+        palette.setQuery("/Pars")
+        let shortHeight = palette.panel.frame.height
+        #expect(palette.fileSearches == searches + 1)
+        let found = await waitUntil(timeout: .seconds(15)) {
+            palette.rows.contains { row in if case .item(let item) = row { item.title == "Parser.swift" } else { false } }
+        }
+        #expect(found, "Parser.swift listed")
+        await palette.settleSearches()
+        #expect(palette.fileSearches == searches + 1, "the results did not schedule the same search again")
+        #expect(palette.panel.frame.height > shortHeight, "the panel grew to show the results")
+        // A new query is a new search; the same text again is not.
+        palette.setQuery("/Pa")
+        palette.setQuery("/Pa")
+        #expect(palette.fileSearches == searches + 2)
+        palette.hide()
+    }
+
     /// NF20: to-dos fetched after ⌘K opened show in the open palette, and the Browser menu's commands (built-in
     /// browser and shared Chrome) are palette actions.
     @Test func paletteShowsFreshToDosAndBrowserCommands() async throws {
