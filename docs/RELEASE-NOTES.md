@@ -5,6 +5,93 @@ release so far bundles opencode **2.3.2**, is arm64 only, and is ad-hoc signed (
 and opened: [RELEASE.md](RELEASE.md). What the reviews found and how each finding was handled:
 [reviews/README.md](reviews/README.md).
 
+## 1.0.3 (2026-12-02)
+
+A correctness, safety and keyboard-access release. It holds the fixes for the three 1.0.2 code reviews
+([Astra](reviews/v1.0.2-astra-review-and-parity.md) A01–A23, [Fable](reviews/v1.0.2-fable-review-and-parity.md) F01–F13,
+[Neon](reviews/v1.0.2-neon-review-and-parity.md) NEON-01–17) and for everything their verification rounds found
+afterwards (NV4, FV, V, R and B findings; see the [review index](reviews/README.md)), merged on `develop` as W1–W17.
+The same three reports carry a study of parity with the current T3 Code; that backlog is planned for 1.1. 1,994 tests
+and 158 plugin tests pass; the model-driven live tests were again not run (the free model's quota is exhausted).
+
+### Behaviour you will notice
+
+- **Agents in worktrees have BelloCode's tools.** Threads in a git worktree, child agents `delegate_task` moves into one,
+  and projects beyond the eighth now get the app's tools (push, merge requests, secrets, visuals, Chrome) and the
+  project's MCP servers, up to 32 locations. A first prompt in a new location waits up to 10 seconds ("Connecting
+  BelloCode tools…") until opencode lists them (F01, FV01, FV04, R01).
+- **Threads cannot act on broader threads without you.** Ask < Auto-edit < Auto < Full access; a thread with no mode
+  counts as Full access, and rules that are not a mode's are treated conservatively. Sending to or stopping a broader
+  thread asks you, with no "Always"; steering its queue is refused; scheduled tasks are checked when created, edited,
+  run now and at every timed run, and ask again if their destination widened. Threads created before 1.0.3 get the
+  current rules when the app reconnects, keeping their mode and your own later rules (F05, F09, F11, FV02, V08, V11,
+  R9, R10).
+- **Stop means stopped.** After you press Stop, merge-request updates, push and secret results, scheduled messages and
+  other agents' messages are posted but do not restart the thread ("Held, not started"); only its parent agent or your
+  own message or Resume starts it again. A run cut off by quitting is not treated as stopped: opencode resumes it (F04,
+  FV03).
+- **Full-access push asks when unsure.** `git_push` skips its card only when GitLab confirms the branch is neither
+  protected nor the default (F06, V13, R15). Review comments are published one by one, exactly the drafts you
+  confirmed, so GitLab notifies once per comment (A04).
+- **Clones never touch your files.** A clone goes into a private staging folder and is moved into place only into an
+  empty folder; a failed or cancelled clone keeps refusing sends into its empty folder, across relaunches.
+  **Git ▸ Retry Clone** starts it again (A01, A13, V01, V02, R1, R2, NV4-03).
+- **Worktree Undo keeps staged work, and Remove refuses what it cannot bring back.** Undo restores the staged versions
+  (split index too) even after git cleans up; a worktree whose submodule history lives in its git folder is refused,
+  and Redo of a removal refuses a clean checkout instead of forcing it (A03, V03, B1).
+- **Each project's container sees only its own worktrees.** A custom worktree folder gets a subfolder per project;
+  commands and MCP servers go to the project whose repository a worktree belongs to, and the app and the command
+  helper make the same decision, following relative git links as git does; anything ambiguous is refused (V09, R3, R4, B2).
+- **Schedules run once, on time.** Tasks due together all run; one-offs run at most once, even across a crash; every
+  delivery, timed or Run Now, ends with exactly one history entry; Run Now sends only the approved definition; Deny
+  pauses a task an agent switched on (A02, A06,
+  A09, F02, F03, F07, F12, V04, V05, R5, R7, B3).
+- **Keyboard and menus.** Find works in the terminal (⌘F, ⌘G, ⇧⌘G, ⌘E); F6 visits the right panel; ⌘T and ⌘D act only
+  where a terminal is; Thread ▸ Attach Files…, Steer Oldest Queued Message Now (⇧⌘↩) and Remove Latest Queued Message;
+  New Project is a panel that never blocks the app and starts in your first code root; Settings reopens where you left
+  it (NEON-02, NEON-06, NEON-10, NEON-12, NEON-14, NEON-15).
+- **Smaller fixes.** Quick Open no longer re-queries endlessly; composer errors stay until you act; a steered message
+  says "Requesting steer…" until the server answers, across thread switches and windows; browser picks wait for their
+  own thread's composer; Chrome Deny revokes exactly what its card granted, across relaunches; the Docker filter caps
+  trailers; the server's data lock is held until its process exits (NEON-01, NEON-04, NEON-11, A18, A05, V06,
+  NEON-07, A07).
+- **Licence.** BelloCode is now MIT-licensed, and the history's author identity is the owner's GitHub no-reply
+  address.
+
+### Known limitations
+
+These were found in the final review rounds and accepted for 1.0.3
+([Fable's gate](reviews/v1.0.3-fable-release-gate.md), [Astra's gate](reviews/v1.0.3-astra-release-gate.md) and
+[final re-check](reviews/v1.0.3-astra-final-recheck.md)); none loses work or bypasses an approval.
+
+- **Schedules.** If an agent reschedules a one-off task while it waits for re-approval, approving it runs it once
+  immediately as well as at the new time. When three different agents edit one task, its permission ceiling follows
+  the last editor (each edit still needs your approval). The card for an agent's change to a paused task does not say
+  that approving also turns it back on. After a restart, a schedule card that had no room to appear earlier can offer
+  project-wide approval for a destination that needed an individual decision. If run history cannot be saved and
+  BelloCode is then quit, the sent run is recorded at the next launch as interrupted by the quit.
+- **Merge-request notices.** After a lost acknowledgement or a restart, a stopped or busy thread can receive the same
+  merge-request update twice. Recovering merge-request links holds every matching command message in memory while it
+  sorts them.
+- **Delegation.** A `delegate_task` call whose approval is never answered keeps one of its parent's child slots until
+  the server restarts. A child can start without a tool-availability warning when the caller's own tool check times
+  out.
+- **Cards.** When many GitLab requests await approval, an older card can stay visible after its request expired, and
+  the agent must ask again.
+- **Second instance.** A second BelloCode instance that lost the clone lock must be restarted before it can clone after
+  the first one quits.
+- **Caches.** Startup loads the saved git preferences of every configured project, including inactive ones (a few
+  hundred bytes each).
+- **Diagnostics.** An internal plugin diagnostic call does not validate one argument and then never answers; nothing
+  in the app sends that value.
+- **Not verified with a model** (the free model's quota is exhausted): the agent-facing flows (`delegate_task`,
+  `thread_send`, `thread_interrupt`, the cards as a person sees them), how a thread looks after opencode resumes a run
+  cut off by quitting, and whether another agent's queue steer starts a thread you stopped. They were checked through
+  the plugin's code, its tests and the real server's API.
+- **Tests.** Three tests can fail under full-suite load and pass alone (clone cleanup's final ledger read, the stopped
+  app-tool host's mock connection, the egress proxy's use-limits test).
+- **Carried from 1.0.2.** The known limitations listed for 1.0.2 below still apply, except those 1.0.3 fixed.
+
 ## 1.0.2 (2026-11-24)
 
 The first public release. It holds the fixes from the three v1.0.1 final pre-push checks
