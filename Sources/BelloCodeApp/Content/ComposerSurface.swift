@@ -149,10 +149,13 @@ final class ComposerSurfaceController: NSViewController, ComposerSurface {
 
     private func mountControls(thread: ThreadModel) {
         let engine = context.engine
-        let directory = thread.session?.directory ?? context.directory
-        let agents = engine.root.catalog.catalog(for: directory)?.primaryAgents ?? []
+        let fallback = context.directory
         let plan = AppStyle.host(PlanModeToggle(source: thread))
-        let mode = AppStyle.host(PermissionModePicker(source: thread, agents: agents, trigger: modeTrigger))
+        // Read on every render: a catalog that arrives or reloads later updates the agent choices (NEON-08).
+        let agents: @MainActor () -> [AgentEntry] = { [weak engine, weak thread] in
+            engine?.root.catalog.catalog(for: thread?.session?.directory ?? fallback)?.primaryAgents ?? []
+        }
+        let mode = AppStyle.host(PermissionModePicker(source: thread, liveAgents: agents, trigger: modeTrigger))
         let picker = AgentUIFactories.modelPickerModel(
             thread: thread, engine: engine, auth: services.auth, onConnect: { [services] id in services.connectProvider(id) })
         modelPicker = picker
@@ -163,9 +166,10 @@ final class ComposerSurfaceController: NSViewController, ComposerSurface {
     private func mountDraftControls(_ source: DraftAgentSource) {
         let engine = context.engine
         let directory = context.directory
-        let agents = engine.root.catalog.catalog(for: directory)?.primaryAgents ?? []
         let plan = AppStyle.host(PlanModeToggle(source: source))
-        let mode = AppStyle.host(PermissionModePicker(source: source, agents: agents, trigger: modeTrigger))
+        let mode = AppStyle.host(PermissionModePicker(
+            source: source, liveAgents: { [weak engine] in engine?.root.catalog.catalog(for: directory)?.primaryAgents ?? [] },
+            trigger: modeTrigger))
         let picker = ModelPickerModel(
             catalog: { [weak engine] in engine?.root.catalog.catalog(for: directory) },
             current: { [weak source, weak engine] in

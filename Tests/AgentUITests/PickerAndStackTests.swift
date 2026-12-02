@@ -1,4 +1,6 @@
+import AppKit
 import BelloCore
+import SwiftUI
 import Engine
 import Foundation
 import Testing
@@ -93,6 +95,41 @@ struct ModelPickerModelTests {
         #expect(!model.sections.first { $0.title == "Anthropic" }!.rows.contains { $0.model?.modelID == "haiku" })
         model.showsHidden = true
         #expect(model.sections.first { $0.title == "Anthropic" }!.rows.contains { $0.model?.modelID == "haiku" })
+    }
+
+    /// NEON-09: hiding a favourite or recent model removes it from Favourites and Recent too.
+    @Test func hiddenModelsLeaveFavouritesAndRecent() {
+        let box = Box()
+        let model = make(box)
+        model.preferences.update {
+            $0.toggleFavourite("anthropic/sonnet")
+            $0.recordUse(ModelSelection(providerID: "anthropic", modelID: "haiku"))
+            $0.setHidden("anthropic/sonnet", true)
+            $0.setHidden("anthropic/haiku", true)
+        }
+        let titles = model.sections.map(\.title)
+        #expect(!titles.contains("Favourites") && !titles.contains("Recent"), "\(titles)")
+        model.showsHidden = true
+        #expect(model.sections.first { $0.title == "Favourites" }?.rows.contains { $0.model?.modelID == "sonnet" } == true)
+        #expect(model.sections.first { $0.title == "Recent" }?.rows.contains { $0.model?.modelID == "haiku" } == true)
+    }
+
+    /// NEON-08: the permission picker reads the agents on each render, and four or more agents wrap to one per line.
+    @Test func permissionPickerReadsLiveAgentsAndWrapsMany() {
+        final class Agents { var list: [AgentEntry] = [] }
+        let agents = Agents()
+        let picker = PermissionModePicker(source: ThreadSourceStub(), liveAgents: { agents.list })
+        #expect(picker.agents().isEmpty)
+        agents.list = [AgentEntry(id: "review", name: "review", mode: .primary)]
+        #expect(picker.agents().map(\.id) == ["review"], "a later catalog is seen without remounting")
+
+        _ = NSApplication.shared
+        func height(_ count: Int) -> CGFloat {
+            let choices = (0..<count).map { (id: "agent\($0)", name: "Custom agent \($0)", detail: "") }
+            let view = NSHostingView(rootView: AgentChoicesView(choices: choices, agent: nil, chooseAgent: { _ in }).frame(width: 324))
+            return view.fittingSize.height
+        }
+        #expect(height(5) > height(2) * 2, "five long names wrap to one per line instead of clipping")
     }
 
     /// Settings ▸ Models rows: non-model choices first, one of them or a model in effect, both applied through the picker.
@@ -334,4 +371,14 @@ struct PermissionModeOptionTests {
         #expect(PermissionModeOption.option(.autoEdit).allows.contains("edits"))
         #expect(PermissionModeOption.option(.fullAccess).asks.contains("plan agent still cannot edit"))
     }
+}
+
+/// A mode source with no session (the permission picker only reads it).
+@MainActor
+final class ThreadSourceStub: AgentModeSource {
+    var session: Session? { nil }
+    var lastError: EngineError? { nil }
+    func setPermissionMode(_ mode: PermissionMode) async {}
+    func setAgent(_ agent: String) async {}
+    func setModel(_ model: ModelSelection) async {}
 }
