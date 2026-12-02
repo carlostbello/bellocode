@@ -163,7 +163,9 @@ extension EnvironmentService {
     /// A thread of the project is shown: register the global servers there (once; cheap when nothing changed).
     public func projectInUse(_ directory: String) {
         guard isEnabled else { return }
-        let model = project(containing: directory) ?? environment(for: directory)
+        // A location no single project owns registers nothing (W10).
+        if case .ambiguous = owner(of: directory) { return }
+        let model = environment(for: directory)
         let wasIdle = idledOut.remove(model.directory) != nil
         guard projectsInUse.insert(model.directory).inserted || wasIdle else { return }
         guard !globalMCP.servers.isEmpty || !configImageServers.isEmpty else { return }

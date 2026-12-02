@@ -1,0 +1,102 @@
+import BelloCore
+import ContainerKit
+import Foundation
+import Testing
+
+@testable import Engine
+
+/// 1.0.3 W10 (V09 follow-up): every location→project decision for containers and commands goes through repository
+/// ownership. Two real repositories share a custom worktree parent: each worktree belongs to the project whose
+/// repository it checks out, whatever the folder names or path lengths, and a folder there that is nobody's checkout
+/// is refused rather than given to either project.
+@MainActor
+@Suite("Container routing by repository", .serialized, .timeLimit(.minutes(3)))
+struct LocationRoutingTests {
+    struct Repos {
+        let fixture: MCPServiceFixture
+        let other: String
+        let shared: String
+        let projectWorktree: String
+        let otherWorktree: String
+        let notes: String
+    }
+
+    /// The fixture's project (the longer folder name) and a second project, both real repositories, with one worktree
+    /// each in the same custom worktree parent and a plain folder beside them.
+    func makeRepos() async throws -> Repos {
+        let fixture = try await MCPServiceFixture()
+        let shared = fixture.base + "/shared"
+        fixture.service.worktreeParent = { _ in shared }
+        let other = fixture.base + "/web"
+        try FileManager.default.createDirectory(atPath: other, withIntermediateDirectories: true)
+        func git(_ arguments: String..., in directory: String) async throws {
+            _ = try await TempRepo.testRunner.run(arguments, in: directory)
+        }
+        for repository in [fixture.project, other] {
+            try Data("x\n".utf8).write(to: URL(filePath: repository + "/README.md"))
+            try await git("init", "-q", "-b", "main", in: repository)
+            try await git("add", "-A", in: repository)
+            try await git("commit", "-q", "-m", "initial", in: repository)
+        }
+        let projectWorktree = shared + "/feature-a", otherWorktree = shared + "/feature-b"
+        try await git("worktree", "add", "-q", "-b", "a", projectWorktree, in: fixture.project)
+        try await git("worktree", "add", "-q", "-b", "b", otherWorktree, in: other)
+        try FileManager.default.createDirectory(atPath: otherWorktree + "/src", withIntermediateDirectories: true)
+        let notes = shared + "/notes"
+        try FileManager.default.createDirectory(atPath: notes, withIntermediateDirectories: true)
+        _ = fixture.service.environment(for: fixture.project)
+        _ = fixture.service.environment(for: other)
+        return Repos(fixture: fixture, other: other, shared: shared, projectWorktree: projectWorktree, otherWorktree: otherWorktree, notes: notes)
+    }
+
+    @Test func eachWorktreeRoutesToTheProjectWhoseRepositoryItChecksOut() async throws {
+        let repos = try await makeRepos()
+        defer { repos.fixture.stop() }
+        let service = repos.fixture.service
+        #expect(service.project(containing: repos.projectWorktree)?.directory == repos.fixture.project)
+        #expect(service.project(containing: repos.otherWorktree + "/src")?.directory == repos.other,
+                "not the project with the longer folder name")
+        #expect(service.environment(for: repos.otherWorktree).directory == repos.other)
+        #expect(service.policyRoots(for: repos.otherWorktree).first == repos.other)
+        // Project folders are unchanged.
+        #expect(service.project(containing: repos.fixture.project + "/src")?.directory == repos.fixture.project)
+    }
+
+    @Test func aFolderNoSingleProjectOwnsIsRefusedNotGuessed() async throws {
+        let repos = try await makeRepos()
+        defer { repos.fixture.stop() }
+        let service = repos.fixture.service
+        let projects = service.environments.map(\.directory)
+        #expect(service.project(containing: repos.notes) == nil)
+        guard case .ambiguous = service.owner(of: repos.notes) else {
+            Issue.record("a plain folder in the shared parent is nobody's")
+            return
+        }
+        // It never becomes a workspace of its own (the helper would run it in a new container).
+        _ = service.environment(for: repos.notes)
+        #expect(service.environments.map(\.directory) == projects)
+        #expect(!service.helperConfig().workspaces.contains { $0.roots.first == repos.notes })
+        // Commands BelloCode runs for it are refused with the reason.
+        do {
+            _ = try await service.readyContainer(repos.notes)
+            Issue.record("a command for an ambiguous location ran")
+        } catch let error as EnvironmentBlockedError {
+            #expect(error.message.contains("more than one project"))
+        }
+        // The global MCP servers are not registered there for either project.
+        service.projectInUse(repos.notes)
+        #expect(!service.projectsInUse.contains(repos.notes))
+    }
+
+    /// The helper's own decision: with both projects claiming the shared folder as a root, a command in either worktree
+    /// is refused as ambiguous instead of running in whichever project's container sorts first.
+    @Test func theHelperRefusesTheSharedFolderInsteadOfPickingAContainer() async throws {
+        let repos = try await makeRepos()
+        defer { repos.fixture.stop() }
+        let config = repos.fixture.service.helperConfig()
+        #expect(config.workspaces.filter { $0.contains(repos.otherWorktree) }.count == 2, "both claim the shared folder")
+        #expect(config.resolve(directory: repos.otherWorktree) == nil)
+        #expect(config.isAmbiguous(directory: repos.otherWorktree))
+        #expect(config.resolve(directory: repos.other)?.workspace.roots.first == repos.other)
+    }
+}
