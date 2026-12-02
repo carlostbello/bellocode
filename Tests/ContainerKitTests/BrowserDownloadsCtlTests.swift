@@ -21,6 +21,7 @@ struct BrowserDownloadsCtlTests {
         process.executableURL = URL(filePath: "/bin/sh")
         process.arguments = [script.path] + arguments
         process.environment = ["BELLOCODE_DOWNLOADS": folder.path, "PATH": "/usr/bin:/bin"]
+        process.standardInput = FileHandle.nullDevice
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
