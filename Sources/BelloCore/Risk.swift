@@ -13,6 +13,9 @@ public enum RiskCategory: String, Hashable, Sendable, Codable, CaseIterable {
     case outsidePath
     /// Acts on another project's threads.
     case crossProject
+    /// Sends to or stops a thread whose permission mode is broader than the caller's (the plugin's
+    /// `bellocode_broader_thread`, F05).
+    case broaderThread
     /// Changes agent, network, secret or isolation configuration.
     case policyChange
     /// A network request that carries credentials or uploads local data.
@@ -36,6 +39,7 @@ public enum RiskCategory: String, Hashable, Sendable, Codable, CaseIterable {
         case .secretRead: "Read a secret-looking file"
         case .outsidePath: "Touched a path outside the project"
         case .crossProject: "Acted on another project"
+        case .broaderThread: "Acted on a thread with broader permissions"
         case .policyChange: "Changed agent or isolation settings"
         case .credentialNetwork: "Network request with credentials"
         case .destructiveGit: "Destructive git"
@@ -54,6 +58,7 @@ public enum RiskCategory: String, Hashable, Sendable, Codable, CaseIterable {
         case .secretRead: "Reads a secret-looking file"
         case .outsidePath: "Touches a path outside the project"
         case .crossProject: "Acts on another project"
+        case .broaderThread: "Acts on a thread with broader permissions"
         case .policyChange: "Changes agent or isolation settings"
         case .credentialNetwork: "Sends credentials or local data over the network"
         case .destructiveGit: "Destructive git"
@@ -72,6 +77,7 @@ public enum RiskCategory: String, Hashable, Sendable, Codable, CaseIterable {
         case .secretRead: "key"
         case .outsidePath: "folder.badge.questionmark"
         case .crossProject: "arrow.triangle.branch"
+        case .broaderThread: "lock.open"
         case .policyChange: "gearshape"
         case .credentialNetwork: "network"
         case .destructiveGit, .irreversibleDelete: "exclamationmark.triangle"

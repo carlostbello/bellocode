@@ -37,6 +37,40 @@ export function autoEffect(mode: Mode, effect: Effect): { effect: Effect; change
   return { effect, changed: false }
 }
 
+// MARK: - Permission-mode ceiling (F05)
+
+/** BelloCode's four modes, narrowest first (`PermissionMode` in Swift; the order `ExtrasHub.mode` uses). */
+export type PermissionMode = "ask" | "autoEdit" | "auto" | "fullAccess"
+const MODE_ORDER: readonly PermissionMode[] = ["ask", "autoEdit", "auto", "fullAccess"]
+
+/** The approval an agent needs to send to, or stop, a thread whose mode is broader than its own. Never saved. */
+export const BROADER_THREAD_ACTION = "bellocode_broader_thread"
+export const BROADER_THREAD_MESSAGE = "That thread runs with a broader permission mode than this one, so you decide"
+
+/** The card's caution: which modes, when the assert named them. */
+export function broaderThreadMessage(metadata: { targetMode?: unknown; callerMode?: unknown } | null | undefined): string {
+  const target = typeof metadata?.targetMode === "string" ? metadata.targetMode : undefined
+  const caller = typeof metadata?.callerMode === "string" ? metadata.callerMode : undefined
+  if (!target || !caller) return BROADER_THREAD_MESSAGE
+  return `That thread runs in ${target}, broader than this thread's ${caller}: allowing lets this agent drive it, and it acts with its own permissions.`
+}
+
+/** The mode a session's rules begin with (`PermissionModeRules.mode(from:)` in Swift). No rules: ask, as the app
+ *  treats a thread without a mode. */
+export function permissionMode(rules: readonly Rule[] | null | undefined): PermissionMode {
+  const first = rules?.[0]
+  if (!first) return "ask"
+  if (first.action === "*" && first.resource === "*" && first.effect === "allow") return "fullAccess"
+  if (rules!.some((rule) => rule.action === AUTO_MARKER_ACTION)) return "auto"
+  if (first.action === "edit" && first.resource === "*" && first.effect === "allow") return "autoEdit"
+  return "ask"
+}
+
+/** `target` may do more without asking than `caller` (T3 Code's rule: a thread may not drive a broader one). */
+export function isBroader(target: PermissionMode, caller: PermissionMode): boolean {
+  return MODE_ORDER.indexOf(target) > MODE_ORDER.indexOf(caller)
+}
+
 export const AUTO_MESSAGE = "BelloCode Auto reviews this request"
 export const UNKNOWN_MODE_MESSAGE = "BelloCode could not read this thread's permission mode, so you decide"
 

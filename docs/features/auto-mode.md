@@ -29,7 +29,7 @@ things; implement T3's Auto; agents may interrupt other threads; MCP servers alw
   still ask for everything except saved grants (reviewed only once the plugin loads).
 - Non-waking synthetic input (`resume: false`) is parked in the **inbox** until the next run (probe).
 
-## Policy (`RiskPolicy`, version `bellocode-auto-5`, pure and unit-tested; precedence below, a model can override none)
+## Policy (`RiskPolicy`, version `bellocode-auto-6`, pure and unit-tested; precedence below, a model can override none)
 1. **opencode's configured denies** (never reach BelloCode).
 2. **Hard deny** (reply `reject` with the reason): BelloCode/opencode data and config (`~/.config/opencode`,
    `~/.local/share|state/opencode`, `~/Library/Application Support/BelloCode`, `bellocode-exec.json`), `~/Library/Keychains`,
@@ -49,7 +49,7 @@ things; implement T3's Auto; agents may interrupt other threads; MCP servers alw
    option neither knows read as recursive with and without a value, GW02); the same scan for `diff -r`,
    `git diff --no-index` and `git grep --no-index`/`--untracked`/`--no-exclude-standard`; paths outside the project and its worktrees
    after `~`, `..`, `cd` and symlink resolution (`/tmp` exempt for container commands); cross-project
-   (`bellocode_other_project`); agent/MCP/isolation config (`opencode.json*`, `.opencode/`, `.mcp.json`, `.devcontainer/`,
+   (`bellocode_other_project`); sending to or stopping a thread with a broader permission mode (`bellocode_broader_thread`, F05); agent/MCP/isolation config (`opencode.json*`, `.opencode/`, `.mcp.json`, `.devcontainer/`,
    `.git/hooks`, `.git/config`, `git config`, proxy/TLS env vars, firewall tools; written by output redirections or by any
    program that is not read-only, N05); credential-bearing or uploading network
    requests (auth headers, `-u`, userinfo or token query, `-d @file`, `-F file=@`, `scp`/`rsync` to hosts); destructive git
@@ -135,7 +135,13 @@ clears the hold and posts a resuming note that starts a run (opencode then deliv
 continuation, not a rollback. `thread_send` to a held thread is queued, never steered, and admitted with
 `resume: false`, so it never wakes the thread or clears the hold (v1.0.1 GF02). A `thread_send` that arrives while an
 interrupt of that thread is still confirming its stop waits for it and is held the same way, even if the hold record
-could not be written (GV08).
+could not be written (GV08). **The app's own wakes respect the hold and the person's Stop (1.0.3, F04):** a merge-request
+event, a push, secret, service or Chrome result posted to a thread whose last run was stopped, or that an interrupt
+holds, is admitted without starting a run (`EngineCore.postSynthetic`, `WakeHold`): the text waits in the transcript
+and the model reads it when the person resumes the thread or sends a message; a scheduled message into such a thread
+is not sent and its run says why. Only Resume bypasses the gate. The plugin's metadata writes (the hold, the settled
+summary, clearing the hold at a run start) run one at a time per session, and a run start clears only the hold it
+read, never a newer one (F08).
 
 ## Verification
 `make test` (Swift Testing, 1,069 tests; new: RiskPolicy 18, AutoReviewer 8, AutoMode 9 + interrupt 2 + audit store 1);

@@ -30,7 +30,7 @@ extension ThreadModel {
             try await engine?.core.postSynthetic(
                 sessionID,
                 text: "[BelloCode resume] The person resumed this thread after \(who) stopped it (\(record.reason)). Continue the interrupted work.",
-                resume: true)
+                resume: true, honoursHold: false)
             return true
         } catch {
             return false

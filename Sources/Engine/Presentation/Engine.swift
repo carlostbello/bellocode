@@ -184,6 +184,9 @@ public final class Engine {
     var organisationWrite: Task<Void, Never>?
     /// The last pass that hosts the client-MCP tools; each waits for the one before, so passes never interleave.
     private var clientToolsPass: Task<Void, Never>?
+    /// A pass is queued and has not started: further requests join it (it reads the locations when it starts).
+    private var clientToolsQueued = false
+    private var clientToolsCheckPlugin = false
     private var openThreads: [SessionID: ThreadModel] = [:]
     private var trackedTasks: [Int: Task<Void, Never>] = [:]
     private var nextTrackedID = 0
@@ -237,6 +240,7 @@ public final class Engine {
             environments.worktreeParent = { directory in git.cachedPreferences(projectDirectory: directory).parentDirectory(projectDirectory: directory) }
         }
         orchestration = OrchestrationService(core: core, store: store, engine: self)
+        orchestration.locationsNeeded = { [weak self] in self?.hostClientTools(checkPlugin: false) }
         auto = AutoModeService(core: core, store: store, engine: self, reviewerModel: configuration.autoReviewerModel)
         codeRoots = configuration.codeRoots
         // Containerised execution owns the developer's code roots (Settings ▸ Containers ▸ Code roots): it provides them
@@ -551,20 +555,34 @@ public final class Engine {
         environments.serverConnected()
     }
 
-    /// Serves the client-hosted tools (`bellocode_app`, `bellocode_chrome`) for the current projects: on every
-    /// (re)connect, and whenever the project list changes while live (a first project added after connecting). The
-    /// services replace hosts bound to a previous server (a restart moves it to a new port and password).
-    private func hostClientTools(checkPlugin: Bool) {
+    /// Serves the client-hosted tools (`bellocode_app`, `bellocode_chrome`) for every location a thread can run in
+    /// (`OrchestrationService.toolLocations`: the projects and their threads' folders, worktrees included, F01): on every
+    /// (re)connect, when the project list changes, and when a thread appears in, moves to or starts in a location
+    /// without them. Passes run one at a time; requests made while one is queued join it, and it reads the locations
+    /// when it starts. The services replace hosts bound to a previous server (a restart moves it to a new port and
+    /// password).
+    func hostClientTools(checkPlugin: Bool) {
         guard root.connection.isLive else { return }
-        let directories = root.projects.map(\.directory)
-        let orchestration = self.orchestration!
-        let sharedBrowser = self.sharedBrowser!
-        let fallback = configuration.defaultDirectory
+        if checkPlugin { clientToolsCheckPlugin = true }
+        guard !clientToolsQueued else { return }
+        clientToolsQueued = true
         let previous = clientToolsPass
-        let pass = Task {
+        let pass = Task { [weak self] in
             await previous?.value
+            guard let self else { return }
+            self.clientToolsQueued = false
+            let checkPlugin = self.clientToolsCheckPlugin
+            self.clientToolsCheckPlugin = false
+            guard self.root.connection.isLive, let orchestration = self.orchestration, let sharedBrowser = self.sharedBrowser else { return }
+            let projects = self.root.projects.map(\.directory)
+            let wanted = orchestration.toolLocations(projects: projects)
+            orchestration.wantedLocations = Set(wanted)
+            // A thread's folder that no longer exists (a removed worktree) would only make its host retry forever.
+            // Project folders are hosted as they always were.
+            let present = Set(await Self.existingDirectories(wanted.filter { !projects.contains($0) }))
+            let directories = wanted.filter { projects.contains($0) || present.contains($0) }
             // Checked on connect, and again once a location exists if no check could run before.
-            if checkPlugin || orchestration.pluginStatus == .unknown, let first = directories.first ?? fallback {
+            if checkPlugin || orchestration.pluginStatus == .unknown, let first = projects.first ?? self.configuration.defaultDirectory {
                 await orchestration.checkPlugin(directory: first)
             }
             await orchestration.hostAppTools(directories: directories)
@@ -572,6 +590,15 @@ public final class Engine {
         }
         clientToolsPass = pass
         track(pass)
+    }
+
+    /// The directories of `paths` that exist, in order (file-system checks, off the main actor).
+    @concurrent
+    nonisolated static func existingDirectories(_ paths: [String]) async -> [String] {
+        paths.filter { path in
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+        }
     }
 
     private func subscribeRoot() {

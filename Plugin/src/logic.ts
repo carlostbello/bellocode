@@ -317,7 +317,7 @@ export function guidance(input: { readonly depth: number; readonly limits: Limit
       ? "- delegate_task starts a child agent on a self-contained task (give it all context). You are woken with a <subagent> report when it finishes: do not poll, sleep or wait in a loop. task_status / task_cancel manage it; thread_send to the child sends a follow-up."
       : "- You cannot delegate further (depth limit). Do the work yourself.",
     "- create_threads fans work out into new top-level threads the user sees in the sidebar.",
-    "- thread_list, thread_search, thread_read, thread_send, thread_wait, thread_interrupt work with other threads of this project; other projects need the user's approval. thread_interrupt needs a reason, is shown to the user in both threads and is rate-limited.",
+    "- thread_list, thread_search, thread_read, thread_send, thread_wait, thread_interrupt work with other threads of this project; other projects need the user's approval, and so does sending to or stopping a thread whose permission mode is broader than yours. thread_interrupt needs a reason, is shown to the user in both threads and is rate-limited.",
     "- send_to_user shows the user something they must read now (a draft, a decision, a summary).",
     "Use these only when parallel or separate work clearly helps; small tasks are faster done directly.",
     ...extrasGuidance,
@@ -396,4 +396,115 @@ export function describeStop(target: string, report: StopReport, includeSelf: bo
       `the task tree was not fully examined (${report.unexamined} thread(s) not listed), so running tasks may remain; check with thread_list`,
     )
   return parts.join("; ") + "."
+}
+
+// MARK: - Timing and serialisation
+
+/** Resolves after `ms`, or at once when `signal` aborts. The abort listener is removed when the timer fires, so a
+ *  polling loop on one long-lived signal never accumulates listeners (NEON-17). */
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener("abort", onAbort, { once: true })
+  })
+}
+
+/** Runs async work one at a time per key (F08: every read-modify-write of one session's metadata in this server
+ *  process). A failed step does not block the next. Keys are dropped once their chain drains, so it stays bounded by
+ *  the work in flight. */
+export class KeyedLock {
+  private chains = new Map<string, Promise<unknown>>()
+
+  run<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.chains.get(key) ?? Promise.resolve()
+    const next = previous.then(work, work)
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    this.chains.set(key, tail)
+    void tail.then(() => {
+      if (this.chains.get(key) === tail) this.chains.delete(key)
+    })
+    return next
+  }
+
+  get size(): number {
+    return this.chains.size
+  }
+}
+
+// MARK: - Child reservations (A17)
+
+/** Child slots taken by `delegate_task` calls whose child is not yet visible as started. A call reserves before its
+ *  first await, so a later concurrent call for the same parent counts it; a reservation ends when the call fails, when the
+ *  listing shows its child started (it is counted from the listing from then on), or after `ttlMs`. */
+export class ChildReservations {
+  private byParent = new Map<string, Map<number, { child?: string; at: number }>>()
+  private next = 0
+
+  constructor(
+    private readonly ttlMs = 60_000,
+    private readonly now = () => Date.now(),
+  ) {}
+
+  reserve(parent: string): number {
+    this.next += 1
+    const entries = this.byParent.get(parent) ?? new Map()
+    entries.set(this.next, { at: this.now() })
+    this.byParent.set(parent, entries)
+    return this.next
+  }
+
+  attach(parent: string, token: number, child: string): void {
+    const entry = this.byParent.get(parent)?.get(token)
+    if (entry) entry.child = child
+  }
+
+  release(parent: string, token: number): void {
+    const entries = this.byParent.get(parent)
+    if (!entries) return
+    entries.delete(token)
+    if (entries.size === 0) this.byParent.delete(parent)
+  }
+
+  /** Slots held by earlier calls for `parent` (tokens below `except`) beyond what `children`, its current listing,
+   *  already shows started. Only earlier calls count, so two calls never refuse each other: the earlier one goes ahead. */
+  pending(parent: string, children: readonly SessionLike[], except?: number): number {
+    const entries = this.byParent.get(parent)
+    if (!entries) return 0
+    let count = 0
+    for (const [token, entry] of [...entries]) {
+      const listed = entry.child ? children.find((child) => child.id === entry.child) : undefined
+      if (this.now() - entry.at > this.ttlMs || (listed && listed.time?.busy != null)) {
+        entries.delete(token)
+        continue
+      }
+      if (except === undefined || token < except) count += 1
+    }
+    if (entries.size === 0) this.byParent.delete(parent)
+    return count
+  }
+
+  /** Reservations held, for tests. */
+  get size(): number {
+    let total = 0
+    for (const entries of this.byParent.values()) total += entries.size
+    return total
+  }
+}
+
+/** The sessions of `sessions` outside the caller's project, and their distinct directories (the approval's subject). */
+export function otherProjects(caller: SessionLike, sessions: readonly SessionLike[]): { sessions: SessionLike[]; directories: string[] } {
+  const others = sessions.filter((session) => !caller.projectID || session.projectID !== caller.projectID)
+  const directories = [...new Set(others.map((session) => session.location?.directory ?? session.projectID ?? session.id))]
+  return { sessions: others, directories }
 }

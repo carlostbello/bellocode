@@ -374,9 +374,25 @@ public enum PermissionModeRules {
     public static let autoMarker = "bellocode_auto"
 
     /// The session rules for `mode` with the agent's restrictions re-applied last, so a mode never loosens what the
-    /// agent itself denies (plan stays read-only in every mode).
+    /// agent itself denies (plan stays read-only in every mode); the approvals the plugin asserts sit between the two.
     public static func rules(for mode: PermissionMode, agentRules: [PermissionRule]) -> [PermissionRule] {
-        rules(for: mode) + restrictions(of: agentRules)
+        rules(for: mode) + pluginApprovals(for: mode) + restrictions(of: agentRules)
+    }
+
+    /// The plugin's own approvals (`bellocode_other_project`, `bellocode_broader_thread`) ask in Ask and Auto-edit:
+    /// opencode 2.3.2 allows an action no rule names, so without these an agent in those modes would act on other
+    /// projects' threads, or drive a broader thread, without the person (F05, F11; `AppToolHostingRealBinaryTests`).
+    /// After the mode's own rules, so `mode(from:)` still reads the mode; a saved "always" for another project still
+    /// applies. Auto asks for everything already; Full access allows by design.
+    public static func pluginApprovals(for mode: PermissionMode) -> [PermissionRule] {
+        switch mode {
+        case .ask, .autoEdit:
+            [
+                PermissionRule(action: "bellocode_other_project", resource: "*", effect: .ask),
+                PermissionRule(action: "bellocode_broader_thread", resource: "*", effect: .ask),
+            ]
+        case .auto, .fullAccess: []
+        }
     }
 
     /// The actions the modes are about. Only the agent's restrictions on these are re-applied: re-applying every deny

@@ -2404,14 +2404,32 @@ extension EngineCore {
     /// Whether a session is known (scheduler destinations, wake targets).
     func knownSession(_ id: SessionID) -> Session? { pipeline.state.sessions[id] }
 
-    /// A synthetic message (not the person's): opencode admits it durably and starts a run unless `resume` is false.
     /// Transient text from the session's model and context (`session.generate`); history unchanged.
     func generate(_ sessionID: SessionID, prompt: String) async throws -> String {
         try await call { try await $0.generate(sessionID: sessionID.rawValue, prompt: prompt) }
     }
 
-    func postSynthetic(_ sessionID: SessionID, text: String, metadata: JSONValue? = nil, resume: Bool = true) async throws {
-        try await call { try await $0.postSynthetic(sessionID: sessionID.rawValue, text: text, metadata: metadata, resume: resume) }
+    /// A synthetic message (not the person's): opencode admits it durably and starts a run unless `resume` is false.
+    ///
+    /// The one gate for the app's own wakes (F04): a thread under a `WakeHold` (another thread's interrupt, or a stopped
+    /// last run) gets the message without a run, so no wake releases the queue opencode parked after the stop. Only the
+    /// person's own Resume passes `honoursHold: false`. Returns the hold that kept the thread stopped, if any.
+    @discardableResult
+    func postSynthetic(
+        _ sessionID: SessionID, text: String, metadata: JSONValue? = nil, resume: Bool = true, honoursHold: Bool = true
+    ) async throws -> WakeHold? {
+        let hold = resume && honoursHold ? await wakeHold(sessionID) : nil
+        try await call { try await $0.postSynthetic(sessionID: sessionID.rawValue, text: text, metadata: metadata, resume: resume && hold == nil) }
+        if hold != nil { EngineSignposts.log.info("a wake was posted without starting a run: the thread is held") }
+        return hold
+    }
+
+    /// The hold a thread is under now, read from the server (the plugin writes the interrupt hold; the event may lag),
+    /// else from the projection when the server cannot be asked.
+    func wakeHold(_ sessionID: SessionID) async -> WakeHold? {
+        let fresh = try? await call { try await $0.session(sessionID.rawValue) }
+        guard let session = fresh.map(Mapping.session) ?? pipeline.state.sessions[sessionID] else { return nil }
+        return WakeHold.of(session)
     }
 
     /// Merges top-level keys into a session's metadata (read from the server first, so other writers' keys survive).

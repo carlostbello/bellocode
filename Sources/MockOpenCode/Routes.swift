@@ -30,6 +30,8 @@ struct ServerState: Sendable {
     var cascadeStopped: Set<String> = []
     /// Every synthetic text admitted (child reports and BelloCode wakes), for tests (orchestration extras).
     var syntheticLog: [String] = []
+    /// For each entry of `syntheticLog`: admitted with `resume: false` (no run started).
+    var syntheticHeldLog: [Bool] = []
     /// `PUT /session/{id}/environment` variables, by session (in memory only, as on the real server).
     var environments: [String: [String: String]] = [:]
 

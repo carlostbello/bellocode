@@ -259,6 +259,10 @@ struct InterruptResumeTests {
         let target = try await engine.createThread(in: directory, title: "target", permissionMode: .fullAccess)
         let thread = engine.openThread(target.id)
         defer { thread.close() }
+        // As in life, the held thread's last run was stopped (so the app's wake gate holds it, F04).
+        await harness.server.enqueueScript(TurnScript(steps: [.text("working"), .interrupt]), for: target.id.rawValue)
+        _ = try await engine.send("start", to: target.id)
+        #expect(await waitUntilAsync(timeout: .seconds(20)) { await harness.server.session(target.id.rawValue)?.outcome == "interrupted" })
         // What the plugin's thread_interrupt writes on the stopped thread.
         let record: OpenCodeKit.JSONValue = ["by": "ses_caller", "byTitle": "Caller", "reason": "it edits the same file", "at": 1, "requested": "stop", "actual": "stopped", "held": true]
         try await harness.client.updateSession(target.id.rawValue, SessionUpdateRequest(metadata: ["bellocode_interrupt": record]))
@@ -268,6 +272,8 @@ struct InterruptResumeTests {
         try await waitUntil("released") { thread.heldInterrupt == nil }
         let requests = await harness.server.recordedRequests()
         #expect(requests.contains { $0.hasPrefix("POST") && $0.hasSuffix("/synthetic") }, "Resume starts a run with a note")
+        // The person's Resume is the one synthetic message that passes the wake hold (F04).
+        #expect(await harness.server.syntheticDeliveries.last.map { $0.text.hasPrefix("[BelloCode resume]") && !$0.held } == true)
         let stored = try await harness.client.session(target.id.rawValue).metadata
         #expect(stored?["bellocode_interrupt"]?["held"] == false)
     }
