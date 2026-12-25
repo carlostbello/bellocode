@@ -19,8 +19,8 @@ Use the `make` targets; they export the `SWIFTTERM_BUILD_*` values that keep Swi
 
 ```sh
 make fetch          # pinned opencode and ripgrep into Vendor/ (once per checkout)
-make build          # swift build
-make test           # swift test: must pass before you commit
+make build          # debug build
+make test           # every test target: must pass before you commit
 make plugin-test    # the plugin's bun tests, in a container
 make app && make smoke   # assemble build/BelloCode.app and check the bundled server
 ```
