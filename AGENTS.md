@@ -5,9 +5,12 @@ Read [docs/PLAN.md](docs/PLAN.md) first, then the research file for the area you
 
 ## Environment
 
-- Command Line Tools only: use `swift build` and `swift test`. There is no `xcodebuild`, no Xcode project.
+- Command Line Tools only: there is no `xcodebuild`, no Xcode project.
+- Build and test with `make build`, `make test`, `make test FILTER=<regex>`, or `Scripts/swift.sh build|test` for other
+  options. Do not call `swift build` or `swift test` directly: about half of those runs recompile everything on
+  unchanged code (70 s, 600 CPU-seconds). `Scripts/swift.sh` explains why.
 - Prefer `make build` / `make test`: they export the `SWIFTTERM_BUILD_*` values without which SwiftTerm's build plugin
-  can stall forever. When calling `swift` directly, export them as the Makefile does.
+  can stall forever. When calling `Scripts/swift.sh` directly, export them as the Makefile does.
 - `Scripts/make-app.sh` assembles `build/BelloCode.app`. Do not hand-edit the bundle.
 - Tests use Swift Testing (`import Testing`). XCTest is not available with Command Line Tools.
 - A suite that touches sockets, pipes, processes or web views carries `.timeLimit(.minutes(3))` (10 for real-binary suites;

@@ -10,11 +10,13 @@ export SWIFTTERM_BUILD_DIRTY ?= false
 
 .PHONY: build test fetch app release run smoke e2e-containers e2e-exec plugin-test opencode-upgrade opencode-verify browser-verify clean
 
+# Through Scripts/swift.sh: plain `swift build` / `swift test` rebuild everything at random under Command Line Tools.
 build:
-	swift build
+	Scripts/swift.sh build
 
+# FILTER=<regex> runs only the matching tests.
 test:
-	swift test
+	Scripts/swift.sh test $(if $(FILTER),--filter '$(FILTER)')
 
 fetch:
 	Scripts/fetch-opencode.sh
