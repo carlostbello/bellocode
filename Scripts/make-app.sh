@@ -66,11 +66,26 @@ export SWIFTTERM_BUILD_TAG="${SWIFTTERM_BUILD_TAG:-v1.99.3}"
 export SWIFTTERM_BUILD_COMMIT="${SWIFTTERM_BUILD_COMMIT:-282c3c3a932b55c129628876b70f37d993af1615}"
 export SWIFTTERM_BUILD_BRANCH="${SWIFTTERM_BUILD_BRANCH:-HEAD}"
 export SWIFTTERM_BUILD_DIRTY="${SWIFTTERM_BUILD_DIRTY:-false}"
+# Debug builds under Command Line Tools use SwiftPM's native build system. Swift 6.4.0's default one registers that
+# toolchain under two identifiers and picks one at random per run; the identifier is an input of every compile, so about
+# half of all builds recompile everything on unchanged code. Fixed in swift-build's release/6.4.4. The Testing search
+# paths are not needed by the app: they keep the flags equal to those of test builds, so the two share products.
+# Release builds keep the default build system. BELLOCODE_DEFAULT_BUILD_SYSTEM=1 keeps it for debug builds too.
+BUILD_FLAGS=()
+CLT="/Library/Developer/CommandLineTools"
+if [[ "$CONFIG" == "debug" && -z "${BELLOCODE_DEFAULT_BUILD_SYSTEM:-}" \
+      && "${DEVELOPER_DIR:-$(xcode-select -p 2> /dev/null || true)}" == "$CLT" ]]; then
+  TESTING="$CLT/Library/Developer"
+  BUILD_FLAGS=(--build-system native
+    -Xswiftc -F -Xswiftc "$TESTING/Frameworks" -Xlinker -F -Xlinker "$TESTING/Frameworks"
+    -Xlinker -rpath -Xlinker "$TESTING/Frameworks" -Xlinker -rpath -Xlinker "$TESTING/usr/lib")
+fi
+build() { swift build -c "$CONFIG" ${BUILD_FLAGS[@]+"${BUILD_FLAGS[@]}"} "$@"; }
 say "swift build -c $CONFIG"
-swift build -c "$CONFIG" --product BelloCode
-swift build -c "$CONFIG" --product bellocode-exec
-swift build -c "$CONFIG" --product bellocode-opencode
-BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
+build --product BelloCode
+build --product bellocode-exec
+build --product bellocode-opencode
+BIN_DIR="$(build --show-bin-path)"
 [[ -x "$BIN_DIR/BelloCode" ]] || die "swift build produced no executable at $BIN_DIR/BelloCode"
 [[ -x "$BIN_DIR/bellocode-exec" ]] || die "swift build produced no executable at $BIN_DIR/bellocode-exec"
 [[ -x "$BIN_DIR/bellocode-opencode" ]] || die "swift build produced no executable at $BIN_DIR/bellocode-opencode"
